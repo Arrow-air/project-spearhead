@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from ._fastmath import clip_scalar, cross3
-from ._paths import resolved_path
+from ._paths import frozen_lookup, resolved_path
 from .controls import Control
 from .params import AircraftParams
 
@@ -44,6 +44,22 @@ class StaticPerformance:
             field: _interp_apply(at_voltage, voltages, [sample[index] for sample in samples])
             for index, field in enumerate(CURVE_FIELDS)
         }
+
+    def lookup_many(self, voltage_v: float, throttles) -> list[dict[str, float]]:
+        """``[lookup(voltage_v, t) for t in throttles]`` with the voltage located once."""
+        throttle_grid, voltages, rows = self._fast()
+        voltage_ok = np.isfinite(voltage_v) and voltages[0] <= voltage_v <= voltages[-1]
+        if not voltage_ok or any(not np.isfinite(throttle) for throttle in throttles):
+            return [self.lookup(voltage_v, throttle) for throttle in throttles]  # Raises as lookup does.
+        voltage_v = float(voltage_v)
+        at_voltage = _interp_point(voltage_v, voltages)
+        results = []
+        for throttle in throttles:
+            at_throttle = _interp_point(clip_scalar(throttle, 0.0, 1.0), throttle_grid)
+            samples = [[_interp_apply(at_throttle, throttle_grid, column) for column in row] for row in rows]
+            results.append({field: _interp_apply(at_voltage, voltages, [sample[index] for sample in samples])
+                            for index, field in enumerate(CURVE_FIELDS)})
+        return results
 
     def _fast(self):
         """Grid as Python lists, built once: lookups run every physics step."""
@@ -112,6 +128,10 @@ def _load_performance(path: str, modified_ns: int, size: int) -> StaticPerforman
 
 
 def load_static_performance(path: str | Path) -> StaticPerformance:
+    return frozen_lookup(("lift curve", os.fspath(path)), lambda: _load_static_performance_checked(path))
+
+
+def _load_static_performance_checked(path):
     path = resolved_path(path)
     info = os.stat(path)
     return _load_performance(str(path), info.st_mtime_ns, info.st_size)
@@ -166,8 +186,8 @@ def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarra
     force = np.zeros(3)
     moment = np.zeros(3)
     samples = []
-    for position, sign, command in zip(lift.positions_body_m, lift.reaction_torque_signs, commands):
-        sample = curve.lookup(params.battery.voltage_v, command)
+    rotor_samples = curve.lookup_many(params.battery.voltage_v, commands)
+    for position, sign, sample in zip(lift.positions_body_m, lift.reaction_torque_signs, rotor_samples):
         rotor_force = np.array([0.0, 0.0, -sample["thrust_n"]])
         force += rotor_force
         moment += cross3(np.asarray(position) - params.cg_body_xyz, rotor_force)

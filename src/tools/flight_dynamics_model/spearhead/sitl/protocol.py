@@ -13,15 +13,21 @@ class ServoFrame:
 
     @classmethod
     def decode(cls, packet: bytes):
-        channels = {40: (18458, 16), 72: (29569, 32)}.get(len(packet))
-        if channels is None:
+        layout = _SERVO_LAYOUTS.get(len(packet))
+        if layout is None:
             raise ValueError("Servo packet must contain 40 or 72 bytes")
-        magic, rate, count, *pwm = struct.unpack(f"<HHI{channels[1]}H", packet)
-        if magic != channels[0] or not 1 <= rate <= 2000:
+        expected_magic, unpack = layout
+        magic, rate, count, *pwm = unpack(packet)
+        if magic != expected_magic or not 1 <= rate <= 2000:
             raise ValueError("Invalid servo magic or frame rate")
-        if any(value != 0 and not 800 <= value <= 2200 for value in pwm):
-            raise ValueError("PWM outside supported range")
+        for value in pwm:
+            if value != 0 and not 800 <= value <= 2200:
+                raise ValueError("PWM outside supported range")
         return cls(rate, count, tuple(pwm))
+
+
+# Packet length -> (magic, precompiled unpacker) for 16 and 32 channels.
+_SERVO_LAYOUTS = {40: (18458, struct.Struct("<HHI16H").unpack), 72: (29569, struct.Struct("<HHI32H").unpack)}
 
 
 def encode_sensor(sensor: dict) -> bytes:

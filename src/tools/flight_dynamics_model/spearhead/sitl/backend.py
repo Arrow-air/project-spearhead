@@ -260,6 +260,14 @@ class Session:
 
 
 def serve(sock, session, output, stop, *, timeout_s=10., duration_s=None, release_file=None):
+    """Run the lockstep loop; model data files are loaded once for the whole flight."""
+    from .._paths import frozen_data_files
+    with frozen_data_files():
+        return _serve(sock, session, output, stop, timeout_s=timeout_s, duration_s=duration_s,
+                      release_file=release_file)
+
+
+def _serve(sock, session, output, stop, *, timeout_s=10., duration_s=None, release_file=None):
     """Return on duration/stop; fail explicitly on invalid traffic or silence."""
     sock.settimeout(.2)
     last_rx = time.monotonic()

@@ -13,7 +13,7 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from ._fastmath import cross3
-from ._paths import resolved_path
+from ._paths import frozen_lookup, resolved_path
 from .params import AeroDBReference
 
 BODY_COEFFICIENT_COLUMNS = ("cfx", "cfy", "cfz", "cmx", "cmy", "cmz")
@@ -357,6 +357,11 @@ def load_aerodynamic_database_cached(
     path: str | Path,
     reference: AeroDBReference | None = None,
 ) -> AeroDatabase:
+    return frozen_lookup(("aerodb", os.fspath(path), id(reference)),
+                         lambda: _load_aerodynamic_database_checked(path, reference), keep=reference)
+
+
+def _load_aerodynamic_database_checked(path, reference):
     db_path = resolved_path(path)
     stat = os.stat(db_path)
     key = (str(db_path), stat.st_mtime_ns, stat.st_size,

@@ -18,7 +18,7 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from .aerodb import BODY_COEFFICIENT_COLUMNS
-from ._paths import resolved_path
+from ._paths import frozen_lookup, resolved_path
 from .params import AeroDBReference
 
 SURFACES = {"aileron": "da", "elevator": "de", "rudder": "dr"}
@@ -186,6 +186,11 @@ def _cached(path: str, mtime_ns: int, size: int, reference_key: tuple) -> Deflec
 
 
 def load_deflection_database_cached(path: str | Path, reference: AeroDBReference) -> DeflectionDatabase:
+    return frozen_lookup(("deflections", os.fspath(path), id(reference)),
+                         lambda: _load_deflection_database_checked(path, reference), keep=reference)
+
+
+def _load_deflection_database_checked(path, reference):
     path = resolved_path(path)
     stat = os.stat(path)
     key = (reference.rho, reference.V_ref, reference.S, reference.b, reference.c,
