@@ -3,9 +3,11 @@
 from dataclasses import asdict, replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import threading
 import time
 
@@ -37,6 +39,18 @@ def sha256(path):
         for block in iter(lambda: stream.read(1024*1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def fdm_commit():
+    """Model commit for run manifests: the image's build commit, else the Git checkout."""
+    built = os.environ.get("FLIGHT_DECK_VERSION", "")
+    if built and built != "unknown":
+        return built
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=CONFIG_ROOT, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
 
 
 def verify_firmware(path):

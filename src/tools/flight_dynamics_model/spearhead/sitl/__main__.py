@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 from . import sitl_home_argument
-from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_firmware
+from .backend import CONFIG_ROOT, Session, fdm_commit, load_setup, serve, sha256, verify_firmware
 
 
 def telemetry_record(data):
@@ -43,8 +43,7 @@ def run(args):
     output.mkdir(parents=True, exist_ok=False)
     manifest["test_kind"] = "bootstrap_protocol" if args.command == "smoke" else "backend"
     manifest["bootstrap_hold"] = True
-    manifest["fdm_commit"] = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=CONFIG_ROOT, text=True).strip()
+    manifest["fdm_commit"] = fdm_commit()
     manifest["firmware"] = verify_firmware(args.binary)
     if args.command == "smoke":
         manifest["parameter_sha256"] = sha256(CONFIG_ROOT / "plane_4_7_1.parm")

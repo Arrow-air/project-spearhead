@@ -32,6 +32,7 @@ ignores.
 | [Flight Deck guide](docs/flight_deck.md) | Tests, starting conditions (CG, wind, failures), live values and alerts, review, comparison with aircraft logs, Model Lab |
 | [SITL integration](docs/sitl_integration.md) | Firmware pinning, protocol and timing, channels, sensors, startup, command-line runners and pass criteria, recorded files |
 | [Model reference](docs/model_reference.md) | Axes, aerodynamic data and moment reference, aircraft profiles, propulsion, CG and stability analysis, Python and CLI use |
+| [Hosting](docs/hosting.md) | Public web service: Docker image, automatic updates from `main`, public mode, server setup |
 | [Validation summary](docs/validation_summary.md) | What has been checked, results, and what is not validated |
 | [Changes relative to main](docs/update_2026_10_14.md) | What this work adds to the July model, with migration notes |
 

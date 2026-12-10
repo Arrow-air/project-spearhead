@@ -1,0 +1,12 @@
+# Build context is the repository root; send only the model and the
+# aerodynamic data it reads from the information notes.
+*
+!src/tools/flight_dynamics_model/
+!docs/information-note/phase-1/Aerodynamics/
+src/tools/flight_dynamics_model/.sitl/
+src/tools/flight_dynamics_model/artifacts/
+src/tools/flight_dynamics_model/output/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/.DS_Store

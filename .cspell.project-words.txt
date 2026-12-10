@@ -45,6 +45,7 @@ Bitmask
 blox
 Bowden
 Brushless
+buildx
 BVLOS
 callout
 CANH
@@ -135,6 +136,7 @@ freefall
 connectorized
 dimensionalized
 mathbf
+opencontainers
 quadplane
 Pixhawk
 SITL

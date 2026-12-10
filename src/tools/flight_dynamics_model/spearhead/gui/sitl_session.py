@@ -224,11 +224,13 @@ class RunObserver:
 class SITLManager:
     """Shared server-owned runner; browser connections only read cached snapshots."""
 
-    def __init__(self, *, binary=None, root=None, python=None, port=19602, mavlink_port=16360):
+    def __init__(self, *, binary=None, root=None, python=None, port=19602, mavlink_port=16360, rc_in_port=None):
         self.binary = Path(binary or CONFIG_ROOT.parent / ".sitl/arduplane-4.7.1").resolve()
         self.root = Path(root or CONFIG_ROOT.parent / ".sitl/flight-deck").resolve()
         self.python = str(python or sys.executable)
         self.port, self.mavlink_port = port, mavlink_port
+        # None keeps the firmware default (5501); hosted servers give each flight slot its own.
+        self.rc_in_port = rc_in_port
         self.process = self.worker = self.observer = None
         self.lock = threading.RLock()
         self.stopped = False
@@ -283,6 +285,8 @@ class SITLManager:
                 command += ["--perturb-roll", delta, "--perturb-pitch", delta]
             if scenario in ("interactive", "quad_interactive"):
                 command += ["--interactive", "--duration", "600"]
+            if self.rc_in_port is not None:
+                command += ["--rc-in-port", str(self.rc_in_port)]
             if setup is not None:
                 config_path = self.root / (directory.name+".setup.yaml")
                 config_path.write_text(yaml.safe_dump(setup.config(), sort_keys=False))

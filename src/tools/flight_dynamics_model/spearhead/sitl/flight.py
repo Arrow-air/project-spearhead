@@ -13,7 +13,7 @@ import numpy as np
 from ..controls import Control
 from ..dynamics import dynamics
 from . import SITL_HOME, ardupilot_density_ratio, sitl_home_argument
-from .backend import CONFIG_ROOT, Session, default_wall_timeout, load_setup, serve, sha256, verify_firmware
+from .backend import CONFIG_ROOT, Session, fdm_commit, default_wall_timeout, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator_at
 from .ground_control import ModeCommands
@@ -189,7 +189,7 @@ def run(args):
                                       "perturb_pitch_deg": args.perturb_pitch},
                     bootstrap="stationary pitot calibration, logged air-start, normal arm, explicit release",
                     bootstrap_air_start_state=air_start_state.tolist(),
-                    fdm_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=CONFIG_ROOT, text=True).strip())
+                    fdm_commit=fdm_commit())
     if prototype:
         manifest["forward_parameter_set"] = parameter_set
         manifest["forward_trim"] = {"speed_m_s": float(np.linalg.norm(initial[3:6])),
@@ -264,6 +264,8 @@ def run(args):
                            "--home", sitl_home_argument(), "--rate", "200",
                            "--speedup", "1", "--instance", str(args.instance), "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(parameter_path), "--wipe"]
+                if args.rc_in_port is not None:
+                    command += ["--rc-in-port", str(args.rc_in_port)]
                 manifest["sitl_command"] = command
                 (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
                 process = subprocess.Popen(command, cwd=output, stdout=sitl_log, stderr=subprocess.STDOUT)
@@ -512,6 +514,7 @@ def main():
                         help="Saved forward baseline for a PT1.5 trim start; no gain tuning")
     parser.add_argument("--port", type=int, default=19002)
     parser.add_argument("--mavlink-port", type=int, default=15760)
+    parser.add_argument("--rc-in-port", type=int, help="Firmware RC input UDP port; set per concurrent flight")
     parser.add_argument("--instance", type=int, default=0)
     parser.add_argument("--duration", type=float)
     parser.add_argument("--interactive", action="store_true", help="Allow Flight Deck mode commands after bootstrap")

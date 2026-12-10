@@ -11,7 +11,7 @@ import time
 
 import numpy as np
 
-from .backend import CONFIG_ROOT, Session, default_wall_timeout, load_setup, serve, sha256, verify_firmware
+from .backend import CONFIG_ROOT, Session, fdm_commit, default_wall_timeout, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .flight import parameters_match
 from .ground_control import ModeCommands, QUADPLANE_MODES
@@ -151,7 +151,7 @@ def run(args):
                     forced_arm=False, hover_collective_pwm_fraction=collective,
                     hover_firmware_thrust_fraction=params["Q_M_THST_HOVER"],
                     bootstrap="stationary airborne hold; normal arm in QSTABILIZE; spool at hover; explicit release; QHOVER",
-                    fdm_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=CONFIG_ROOT, text=True).strip())
+                    fdm_commit=fdm_commit())
     if plan:
         manifest.update(test_kind="control_doublet", doublet_plan=plan)
     if transition:
@@ -219,6 +219,8 @@ def run(args):
                            "--home", sitl_home_argument(), "--rate", "200", "--speedup", "1",
                            "--sim-port-out", str(args.port), "--base-port", str(args.mavlink_port),
                            "--defaults", str(overlay), "--wipe"]
+                if args.rc_in_port is not None:
+                    command += ["--rc-in-port", str(args.rc_in_port)]
                 manifest["sitl_command"] = command
                 (output / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
                 process = subprocess.Popen(command, cwd=output, stdout=slog, stderr=subprocess.STDOUT)
@@ -392,6 +394,7 @@ def main():
     parser.add_argument("--wall-timeout", type=float, help="Host runtime allowance; leaves physics and controller timing unchanged")
     parser.add_argument("--port", type=int, default=19602)
     parser.add_argument("--mavlink-port", type=int, default=16360)
+    parser.add_argument("--rc-in-port", type=int, help="Firmware RC input UDP port; set per concurrent flight")
     args = parser.parse_args()
     if not np.isfinite(args.duration) or args.duration < 15:
         parser.error("hover duration must be finite and at least 15 seconds")

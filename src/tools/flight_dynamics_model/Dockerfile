@@ -1,0 +1,66 @@
+# Hosted Flight Deck: the Spearhead flight dynamics model, ArduPlane 4.7.1 SITL
+# and the browser interface in one image.
+#
+# Build from the repository root (the model reads aerodynamic data from docs/):
+#
+#   docker build -f src/tools/flight_dynamics_model/Dockerfile -t flight-deck .
+#   docker run --rm -p 8080:8080 -e MAX_FLIGHTS=2 flight-deck
+#
+# The image keeps the repository layout under /repo so relative data paths hold.
+# The firmware stage depends only on the pinned ArduPilot commit, so model and
+# interface changes rebuild in minutes; the firmware build (10-20 min) is cached.
+
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+
+FROM ${PYTHON_IMAGE} AS firmware
+ARG ARDUPILOT_TAG=Plane-4.7.1
+ARG ARDUPILOT_COMMIT=dbe792162d06cab66c3475fd5556bf7a120f119e
+ARG SITL_JOBS=4
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git build-essential ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir empy==3.3.4 pexpect==4.9.0 future
+RUN git clone --depth 1 --branch "$ARDUPILOT_TAG" https://github.com/ArduPilot/ardupilot.git /ardupilot \
+ && test "$(git -C /ardupilot rev-parse HEAD)" = "$ARDUPILOT_COMMIT" \
+ && git -C /ardupilot submodule update --init --recursive --depth 1 \
+      modules/waf modules/mavlink modules/DroneCAN/DSDL \
+      modules/DroneCAN/pydronecan modules/DroneCAN/dronecan_dsdlc \
+      modules/DroneCAN/libcanard modules/littlefs modules/gtest modules/lwip
+WORKDIR /ardupilot
+RUN ./waf configure --board sitl --no-submodule-update \
+ && ./waf plane -j "$SITL_JOBS" \
+ && strip build/sitl/bin/arduplane
+
+FROM ${PYTHON_IMAGE}
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    PYTHONPATH=/repo/src/tools/flight_dynamics_model \
+    MAX_FLIGHTS=1 \
+    MAX_FLIGHT_MINUTES=15 \
+    IDLE_STOP_SECONDS=60
+WORKDIR /repo/src/tools/flight_dynamics_model
+COPY src/tools/flight_dynamics_model/requirements.txt src/tools/flight_dynamics_model/requirements-gui.txt \
+     src/tools/flight_dynamics_model/requirements-sitl.txt ./
+RUN pip install --no-cache-dir -r requirements-gui.txt -r requirements-sitl.txt
+COPY --from=firmware /ardupilot/build/sitl/bin/arduplane .sitl/arduplane-4.7.1
+COPY docs/information-note/phase-1/Aerodynamics /repo/docs/information-note/phase-1/Aerodynamics
+COPY src/tools/flight_dynamics_model ./
+# Refuse an image whose firmware does not identify as the pinned build, and
+# check that every aircraft profile loads with its aerodynamic data.
+RUN python -c "from spearhead.sitl.backend import verify_firmware; print(verify_firmware('.sitl/arduplane-4.7.1'))" \
+ && python -c "from spearhead.gui.flight_setup import AIRCRAFT; from spearhead.aircraft import load_aircraft_config; [load_aircraft_config(n, aerodynamics='tail_update_2026_10_07') for n in AIRCRAFT]; print('aircraft profiles load')"
+ARG GIT_SHA=unknown
+ENV FLIGHT_DECK_VERSION=${GIT_SHA}
+RUN useradd --create-home --uid 10001 flightdeck \
+ && mkdir -p /data \
+ && chown flightdeck /data
+USER flightdeck
+VOLUME /data
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/embed', timeout=4)"
+CMD ["sh", "-c", "exec python -m spearhead.gui --host 0.0.0.0 --port 8080 --no-show --public \
+  --sitl-binary .sitl/arduplane-4.7.1 --recordings-root /data/flight-deck \
+  --max-flights \"$MAX_FLIGHTS\" --max-flight-minutes \"$MAX_FLIGHT_MINUTES\" \
+  --idle-stop-seconds \"$IDLE_STOP_SECONDS\""]

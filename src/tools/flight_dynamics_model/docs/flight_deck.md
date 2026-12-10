@@ -18,8 +18,10 @@ flight clearance.
 | **Review** | Overview, Messages, Flight plots, Technical details, Compare with aircraft; Recorded flights |
 | **Analyze** | Model Lab (model only, no firmware) and the CG window |
 
-The page is at `/` (`/sitl` and `/embed` show the same page). One server runs one flight at a
+The page is at `/` (`/sitl` and `/embed` show the same page). A local server runs one flight at a
 time; closing the tab does not stop it. **Stop flight** ends the firmware and FDM processes.
+A hosted server (`--public`) gives every visitor their own session and a flight queue; see
+[Hosting](hosting.md).
 
 ## Starting points and tests
 

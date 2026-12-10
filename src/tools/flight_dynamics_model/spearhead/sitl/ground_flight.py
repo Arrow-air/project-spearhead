@@ -141,6 +141,8 @@ def run(args):
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1", "--home", sitl_home_argument(),
                            "--rate", "200", "--speedup", "1", "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(overlay), "--wipe"]
+                if args.rc_in_port is not None:
+                    command += ["--rc-in-port", str(args.rc_in_port)]
                 manifest["sitl_command"] = command
                 (output / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
                 process = subprocess.Popen(command, cwd=output, stdout=slog, stderr=subprocess.STDOUT)
@@ -262,6 +264,7 @@ def main():
     parser.add_argument("--duration", type=float, default=60, help="Hover dwell; climb/landing are additional")
     parser.add_argument("--port", type=int, default=19602)
     parser.add_argument("--mavlink-port", type=int, default=16360)
+    parser.add_argument("--rc-in-port", type=int, help="Firmware RC input UDP port; set per concurrent flight")
     args = parser.parse_args()
     if not np.isfinite(args.duration) or not 15 <= args.duration <= 600:
         parser.error("Hover dwell must be 15–600 seconds")
