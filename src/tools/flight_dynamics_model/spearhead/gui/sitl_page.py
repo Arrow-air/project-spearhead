@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import time
 
+from ..sitl import FIRMWARE_VERSION
 from .flight_deck import attitude_html
 from .plotting import _flight_deck_base_figure
 from .flight_setup import (AIRCRAFT, POINTS, MANEUVERS, MIN_DURATION, FlightSetup,
@@ -538,8 +539,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     ui.label("Choose a flight. Follow the aircraft. Understand the result.").classes("fd-muted text-sm")
                     with ui.row().classes("items-center gap-1 fd-firmware-note"):
                         ui.icon("memory", size="16px")
-                        ui.label("Ardupilot 4.7.1")
-                        info_note(ui, "ArduPilot firmware information", "Runs the official ArduPlane 4.7.1 executable on " + ("the simulation server" if public else "this computer") + " using Software-in-the-Loop (SITL). ArduPilot runs its state estimator, flight modes and controllers, and supplies the motor and servo outputs. The Spearhead model supplies simulated sensors and aircraft physics. Binary identity and firmware version are checked before flight; the exact commit and binary hash are recorded. The aircraft model remains provisional.")
+                        ui.label(f"ArduPilot {FIRMWARE_VERSION}")
+                        info_note(ui, "ArduPilot firmware information", f"Runs the official ArduPlane {FIRMWARE_VERSION} executable on " + ("the simulation server" if public else "this computer") + " using Software-in-the-Loop (SITL). ArduPilot runs its state estimator, flight modes and controllers, and supplies the motor and servo outputs. The Spearhead model supplies simulated sensors and aircraft physics. Binary identity and firmware version are checked before flight; the exact commit and binary hash are recorded. The aircraft model remains provisional.")
                     cg_summary = ui.label("").classes("fd-muted text-xs")
                 with ui.column().classes("items-end gap-1"):
                     status = ui.label("READY").classes("fd-session-status")
@@ -1057,7 +1058,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             status.text = view["status"]
             manifest = view.get("manifest") or {}
             displayed_aircraft = manifest.get("aircraft") or current_models[aircraft.value]
-            aircraft_readout.text = "ArduPlane 4.7.1 · October AeroDB · Provisional simulation"
+            aircraft_readout.text = f"ArduPlane {FIRMWARE_VERSION} · October AeroDB · Provisional simulation"
             if MODEL_VERSION:
                 aircraft_readout.text += f" · Model {MODEL_VERSION[:7]}"
             if manifest:

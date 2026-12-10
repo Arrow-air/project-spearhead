@@ -1,4 +1,4 @@
-"""Official ArduPlane 4.7.1 QuadPlane hover with four independent KDE motors."""
+"""Official ArduPlane QuadPlane hover with four independent KDE motors."""
 
 import argparse
 from dataclasses import asdict
@@ -20,7 +20,7 @@ from ..propulsion import load_static_performance, lift_propulsion
 
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
 
-from . import SITL_HOME, ardupilot_density_ratio, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
 
 GROUND_HOME = SITL_HOME
 
@@ -28,9 +28,9 @@ PARAMETER_RENAMES = {"Q_P_JERK_NE": "Q_P_NE_JERK", "Q_P_JERK_D": "Q_P_D_JERK"}
 
 
 def hover_thrust_setting(actuator, spin_min=.15, spin_max=.95, expo=.75, air_density_ratio=1.):
-    """Inverse 4.7.1 motor linearization at fixed voltage, not PWM percentage.
+    """Inverse ArduPlane 4.7 motor linearization at fixed voltage, not PWM percentage.
 
-    4.7.1 divides VTOL throttle by the AHRS air-density ratio before linearization, so
+    ArduPlane 4.7 divides VTOL throttle by the AHRS air-density ratio before linearization, so
     the parameter that reproduces a physical actuator command is thrust*ratio.
     """
     ratio = (actuator-spin_min)/(spin_max-spin_min)
@@ -65,7 +65,7 @@ def quad_throttle_pwm(mode, hover_thrust, *, minimum=1000, maximum=2000, dead_zo
     electric pusher. This helper does not validate a transition or tune throttle.
     This is a pilot input only. Firmware remains the owner of all motor outputs.
     """
-    # 4.7.1 RC_Channel::pwm_to_range_dz removes the low-end deadzone.
+    # ArduPlane 4.7 RC_Channel::pwm_to_range_dz removes the low-end deadzone.
     # Q_THROTTLE_EXPO=0, so get_pilot_throttle returns that normalized range.
     low = minimum + dead_zone
     return round(low+(maximum-low)*hover_thrust) if mode in (17, 23) else 1500
@@ -139,7 +139,7 @@ def run(args):
     params.update(SERVO3_FUNCTION=70, SERVO3_MIN=mapping.pusher.minimum,
                   SERVO3_MAX=mapping.pusher.maximum, SERVO3_TRIM=mapping.pusher.minimum)
     overlay = output / "quad.parm"
-    overlay.write_text((CONFIG_ROOT / "plane_4_7_1.parm").read_text()+"\n"+
+    overlay.write_text((CONFIG_ROOT / PARAMETER_FILE).read_text()+"\n"+
                        "\n".join(f"{key} {value}" for key, value in params.items())+"\n")
     manifest.update(firmware=firmware, test_kind="interactive_session" if interactive else "quad_hover", interactive=interactive,
                     scenario_options={"duration_s": args.duration},
@@ -262,7 +262,7 @@ def run(args):
                             if armed_at is not None and not msg.base_mode & 128:
                                 raise RuntimeError("Firmware disarmed")
                         elif kind == "AUTOPILOT_VERSION":
-                            if msg.flight_sw_version != 0x040701ff:
+                            if msg.flight_sw_version != FIRMWARE_SW_VERSION:
                                 raise RuntimeError("Unexpected firmware version")
                             version = True
                         elif kind == "PARAM_VALUE" and msg.param_id in critical:

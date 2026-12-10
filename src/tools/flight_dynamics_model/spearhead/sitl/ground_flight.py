@@ -1,4 +1,4 @@
-"""Normally armed ArduPlane 4.7.1 ground takeoff, VTOL loiter and landing."""
+"""Normally armed ArduPlane ground takeoff, VTOL loiter and landing."""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ import numpy as np
 from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .flight import parameters_match
-from . import ardupilot_density_ratio, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
 from .quad import GROUND_HOME, quad_parameters, ground_home_matches
 
 
@@ -93,7 +93,7 @@ def run(args):
                   Q_GUIDED_MODE=1, Q_OPTIONS=65536, Q_NAVALT_MIN=2,
                   Q_WP_SPD_UP=1, Q_WP_SPD_DN=1, Q_LAND_FINAL_SPD=.5, TERRAIN_ENABLE=0)
     overlay = output / "quad.parm"
-    overlay.write_text((CONFIG_ROOT / "plane_4_7_1.parm").read_text()+"\n"+
+    overlay.write_text((CONFIG_ROOT / PARAMETER_FILE).read_text()+"\n"+
                        "\n".join(f"{key} {value}" for key, value in params.items())+"\n")
     mission = GroundMission(manifest["config"]["altitude_m"], args.duration)
     manifest.update(firmware=firmware, test_kind="quad_ground", interactive=False,
@@ -180,7 +180,7 @@ def run(args):
                                 disarmed = True; set_phase("LANDED")
                                 break
                         elif kind == "AUTOPILOT_VERSION":
-                            if msg.flight_sw_version != 0x040701ff:
+                            if msg.flight_sw_version != FIRMWARE_SW_VERSION:
                                 raise RuntimeError("Unexpected firmware version")
                             version = True
                         elif kind == "PARAM_VALUE" and msg.param_id in params:

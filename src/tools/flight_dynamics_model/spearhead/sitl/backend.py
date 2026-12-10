@@ -14,7 +14,7 @@ import time
 import numpy as np
 import yaml
 
-from . import DATASET, FIRMWARE_COMMIT, FIRMWARE_TAG
+from . import DATASET, FIRMWARE_COMMIT, FIRMWARE_TAG, FIRMWARE_VERSION
 from .actuators import ActuatorMap, Channel
 from .physics import Physics, full_trim
 from .protocol import ServoFrame, encode_sensor
@@ -55,8 +55,8 @@ def fdm_commit():
 
 def verify_firmware(path):
     identity = re.findall(rb"ArduPlane V[^\x00\r\n]{1,90}", Path(path).read_bytes())
-    expected = b"ArduPlane V4.7.1 (dbe79216)"
-    if expected not in identity or any(item not in (expected, b"ArduPlane V4.7.1") for item in identity):
+    expected = f"ArduPlane V{FIRMWARE_VERSION} ({FIRMWARE_COMMIT[:8]})".encode()
+    if expected not in identity or any(item not in (expected, f"ArduPlane V{FIRMWARE_VERSION}".encode()) for item in identity):
         raise ValueError(f"SITL executable must identify as {expected.decode()}")
     return {"tag": FIRMWARE_TAG, "source_commit": FIRMWARE_COMMIT,
             "identity": expected.decode(), "binary_sha256": sha256(path)}
@@ -70,7 +70,7 @@ def load_setup(path=None):
     if not isinstance(config, dict) or not required <= set(config) or set(config)-required-{"control_deflection_policy", "flight_regime", "ground_contact", "hover_trim", "wind", "failure", "pusher"}:
         raise ValueError("Invalid SITL configuration fields")
     if config["firmware"] != FIRMWARE_TAG or config["aerodynamics"] != DATASET:
-        raise ValueError("This integration requires Plane-4.7.1 and the new AeroDB")
+        raise ValueError(f"This integration requires {FIRMWARE_TAG} and the new AeroDB")
     cg = np.asarray(config["cg_body_xyz_m"], dtype=float)
     if cg.shape != (3,) or not np.isfinite(cg).all():
         raise ValueError("CG must contain three finite values")
@@ -206,7 +206,7 @@ class Session:
         released = self.release_requested.is_set() and self.physics.hold
         if released:
             self.physics.hold = False
-        # JSON 4.7.1 advertises its adaptive rate (which tends toward the
+        # ArduPlane 4.7 JSON advertises its adaptive rate (which tends toward the
         # controller rate). Sensor timestamps own the external physics clock.
         failure = getattr(self.physics, "failure", None)
         commanded = control

@@ -8,7 +8,7 @@
 <text x="48" y="111" class="body">Flight control and aircraft physics in one shared simulation loop.</text>
 <rect x="48" y="151" width="362" height="184" rx="10" fill="#242526" stroke="#5b8dee" stroke-width="1.2"/>
 <text x="72" y="182" class="eyebrow">FLIGHT CONTROL</text>
-<text x="72" y="222" class="title">ArduPilot 4.7.1</text>
+<text x="72" y="222" class="title">ArduPilot 4.7.3</text>
 <text x="72" y="263" class="body">Estimates state and controls flight.</text>
 <text x="72" y="288" class="body">Produces motor and servo outputs.</text>
 <rect x="670" y="151" width="362" height="184" rx="10" fill="#242526" stroke="#5b8dee" stroke-width="1.2"/>

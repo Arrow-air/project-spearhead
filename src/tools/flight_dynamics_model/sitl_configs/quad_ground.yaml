@@ -1,5 +1,5 @@
 # PT1.5 flat-ground start; landing gear constants are provisional.
-firmware: Plane-4.7.1
+firmware: Plane-4.7.3
 aircraft: pt15
 aerodynamics: tail_update_2026_10_07
 flight_regime: ground

@@ -1,4 +1,4 @@
-"""Real 4.7.1 arming, surface direction and hold-free fixed-wing scenarios."""
+"""Real ArduPlane arming, surface direction and hold-free fixed-wing scenarios."""
 
 import argparse
 import json
@@ -12,7 +12,7 @@ import numpy as np
 
 from ..controls import Control
 from ..dynamics import dynamics
-from . import SITL_HOME, ardupilot_density_ratio, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
 from .backend import CONFIG_ROOT, Session, fdm_commit, default_wall_timeout, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator_at
@@ -180,7 +180,7 @@ def run(args):
         params.update({key: value for key, value in forward_params.items() if not key.startswith(
             ("RC", "FLTMODE", "ARMING", "AHRS", "EK3"))})
     parameter_path = output / "flight.parm"
-    parameter_path.write_text((CONFIG_ROOT / "plane_4_7_1.parm").read_text() + "\n" +
+    parameter_path.write_text((CONFIG_ROOT / PARAMETER_FILE).read_text() + "\n" +
                               "\n".join(f"{k} {v}" for k, v in params.items()) + "\n")
     manifest.update(firmware=firmware, test_kind=args.scenario, interactive=interactive, parameter_overlay=params,
                     parameter_sha256=sha256(parameter_path), forced_arm=False,
@@ -311,7 +311,7 @@ def run(args):
                                 raise RuntimeError("Firmware disarmed during test")
                         elif kind == "AUTOPILOT_VERSION":
                             version = msg.flight_sw_version
-                            if version != 0x040701ff:
+                            if version != FIRMWARE_SW_VERSION:
                                 raise RuntimeError("Unexpected firmware version")
                         elif kind == "PARAM_VALUE" and msg.param_id in critical:
                             observed[msg.param_id] = msg.param_value

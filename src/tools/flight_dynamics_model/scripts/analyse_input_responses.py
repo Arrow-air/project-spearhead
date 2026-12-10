@@ -247,6 +247,16 @@ def fw(name, surface, axis):
     return o, series
 
 
+def firmware_label():
+    """Firmware named in the analysed runs' manifests, e.g. "ArduPlane 4.7.3"."""
+    tags = set()
+    for manifest in RUNS.glob("*/manifest.json"):
+        tag = json.loads(manifest.read_text()).get("config", {}).get("firmware")
+        if tag:
+            tags.add(tag.replace("Plane-", "ArduPlane "))
+    return " / ".join(sorted(tags)) or "ArduPlane"
+
+
 def main():
     results = {"hover": {}, "forward_22": {}}
     hv = {}
@@ -287,7 +297,7 @@ def main():
         a_.set_xlim(8, 25); a_.grid(alpha=.3); a_.axvspan(10, 14, color="0.9", zorder=0)
     for a_ in axs[1]:
         a_.set_xlabel("time after release (s)")
-    fig.suptitle("PT1.5 hover input responses, ArduPlane 4.7.1 SITL, CG x −0.040 m, 21 kg")
+    fig.suptitle(f"PT1.5 hover input responses, {firmware_label()} SITL, CG x −0.040 m, 21 kg")
     fig.tight_layout(); fig.savefig(OUT/"hover_input_responses.png", dpi=130)
 
     fig, axs = plt.subplots(2, 2, figsize=(11, 7), sharex=True)

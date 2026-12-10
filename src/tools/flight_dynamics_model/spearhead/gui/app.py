@@ -1794,7 +1794,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="port for the local GUI server")
     parser.add_argument("--reload", action="store_true", help="reload the GUI when source files change")
     parser.add_argument("--no-show", action="store_true", help="do not open a browser window automatically")
-    parser.add_argument("--sitl-binary", help="pinned ArduPlane 4.7.1 executable")
+    parser.add_argument("--sitl-binary", help="pinned ArduPlane executable (default .sitl/arduplane-<version>)")
     parser.add_argument("--sitl-python", help="Python with requirements-sitl installed; defaults to GUI Python")
     parser.add_argument("--sitl-port", type=int, default=19602)
     parser.add_argument("--sitl-mavlink-port", type=int, default=16360)

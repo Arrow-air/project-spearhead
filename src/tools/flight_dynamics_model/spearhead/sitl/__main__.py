@@ -11,7 +11,7 @@ import time
 
 import numpy as np
 
-from . import sitl_home_argument
+from . import FIRMWARE_SW_VERSION, FIRMWARE_TAG, PARAMETER_FILE, sitl_home_argument
 from .backend import CONFIG_ROOT, Session, fdm_commit, load_setup, serve, sha256, verify_firmware
 
 
@@ -46,7 +46,7 @@ def run(args):
     manifest["fdm_commit"] = fdm_commit()
     manifest["firmware"] = verify_firmware(args.binary)
     if args.command == "smoke":
-        manifest["parameter_sha256"] = sha256(CONFIG_ROOT / "plane_4_7_1.parm")
+        manifest["parameter_sha256"] = sha256(CONFIG_ROOT / PARAMETER_FILE)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
     stop = threading.Event()
     session = Session(physics, mapping)
@@ -80,7 +80,7 @@ def run(args):
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1",
                            "--home", sitl_home_argument(), "--speedup", "1", "--rate", "200",
                            "--sim-port-out", str(args.port), "--base-port", str(args.mavlink_port),
-                           "--defaults", str(CONFIG_ROOT / "plane_4_7_1.parm"), "--wipe"]
+                           "--defaults", str(CONFIG_ROOT / PARAMETER_FILE), "--wipe"]
                 process = subprocess.Popen(command, cwd=output, stdout=sitl_log, stderr=subprocess.STDOUT)
                 manifest["sitl_command"] = command
                 (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -124,7 +124,7 @@ def run(args):
                     raise RuntimeError("; ".join(errors))
                 if physics.time < args.duration:
                     raise RuntimeError("Incomplete sensor exchange")
-                if version is None or (version >> 8) != 0x040701 or (version & 255) != 255:
+                if version != FIRMWARE_SW_VERSION:
                     raise RuntimeError(f"MAVLink firmware version mismatch: {version}")
                 required = ["HEARTBEAT", "ATTITUDE", "GLOBAL_POSITION_INT", "SERVO_OUTPUT_RAW"]
                 if any(messages[k] == 0 for k in required):
@@ -192,7 +192,7 @@ def main():
     if not np.isfinite(args.duration) or args.duration <= 0:
         parser.error("duration must be positive and finite")
     if args.command != "validate" and not args.binary:
-        parser.error("serve/smoke requires an explicitly selected 4.7.1 --binary")
+        parser.error(f"serve/smoke requires an explicitly selected {FIRMWARE_TAG} --binary")
     if args.command != "serve" and args.release_file:
         parser.error("release-file is supported only by serve; smoke always holds")
     run(args)
