@@ -1,0 +1,57 @@
+---
+title: Simulator
+sidebar_label: Simulator
+sidebar_position: 7
+description: Fly the provisional Spearhead PT1.5 model with ArduPlane SITL in the browser
+---
+
+import {useEffect, useRef, useState} from 'react';
+
+export const FLIGHT_DECK_URL = 'https://sim.arrowair.com/embed';
+
+export function FlightDeck() {
+  const frame = useRef(null);
+  const [height, setHeight] = useState(1200);
+  useEffect(() => {
+    const origin = new URL(FLIGHT_DECK_URL).origin;
+    const onMessage = (event) => {
+      const message = event.data;
+      if (event.origin !== origin || event.source !== frame.current?.contentWindow) return;
+      if (message?.type === 'arrow-flight-deck:size' && Number.isFinite(message.height)) {
+        setHeight(Math.max(400, Math.min(5000, Math.ceil(message.height))));
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+  return (
+    <iframe
+      ref={frame}
+      src={FLIGHT_DECK_URL}
+      title="Spearhead Flight Deck"
+      referrerPolicy="origin"
+      loading="lazy"
+      style={{display: 'block', width: '100%', height, border: 0, borderRadius: 8, background: '#00030a'}}
+    />
+  );
+}
+
+# Simulator
+
+The Flight Deck runs the official ArduPlane firmware in software-in-the-loop (SITL)
+against the Spearhead flight dynamics model. Choose a flight, follow the aircraft and review
+the result. The simulator always runs the latest model from the `main` branch; the model
+commit is shown under **Technical details**.
+
+The PT1.5 model is provisional: the CG is a target, inertia and damping are estimates and
+propwash is not modelled. Results support test planning and software checks; they are not
+flight clearance. See the
+[validation summary](https://github.com/Arrow-air/project-spearhead/blob/main/src/tools/flight_dynamics_model/docs/validation_summary.md).
+
+A limited number of flights run at the same time. When the simulator is busy you join a queue
+and watch a running flight until yours starts. Your flight stops shortly after you leave the
+page. To run the simulator on your own computer, including comparisons with aircraft logs,
+follow the
+[setup guide](https://github.com/Arrow-air/project-spearhead/blob/main/src/tools/flight_dynamics_model/docs/setup_guide.md).
+
+<FlightDeck />

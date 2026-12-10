@@ -240,7 +240,7 @@ def test_manager_rejects_unknown_scenario_and_wrong_firmware(tmp_path):
     with pytest.raises(ValueError, match="supported"):
         manager.start("shell command")
     manager.binary.write_bytes(b"ArduPlane V4.8.0-dev (a4d4ec06)\x00")
-    with pytest.raises(ValueError, match="4.7.1"):
+    with pytest.raises(ValueError, match="4.7.3"):
         manager.start("fbwa")
     assert manager.process is None
     assert not manager.root.exists()
@@ -366,3 +366,21 @@ def test_diagnostic_plots_use_physical_units_and_hide_low_speed_alpha():
     assert figures['Pitch rate'].data[0].y[0] == pytest.approx(-12)
     assert figures['Pusher'].data[0].y[0] == 30
     assert sorted(s.y0 for s in figures['Surface travel'].layout.shapes if s.x0 != s.x1) == [-20,20]  # release marker is vertical
+
+
+
+@pytest.mark.parametrize("firmware,opens", [("Plane-4.7.1", True), ("Plane-4.7.3", True), ("Plane-4.7.0", False)])
+def test_recordings_from_supported_firmware_open(tmp_path, firmware, opens):
+    directory = tmp_path / "saved"
+    directory.mkdir()
+    append(directory / "truth.jsonl", truth())
+    (directory / "manifest.json").write_text(json.dumps({
+        "config": {"firmware": firmware, "aerodynamics": "tail_update_2026_10_07"},
+        "parameter_overlay": {"PTCH_TRIM_DEG": 0}}))
+    (directory / "report.json").write_text('{"passed":true}')
+    manager = SITLManager(root=tmp_path)
+    if opens:
+        manager.load_completed("saved")
+    else:
+        with pytest.raises(ValueError, match="Recording requires"):
+            manager.load_completed("saved")

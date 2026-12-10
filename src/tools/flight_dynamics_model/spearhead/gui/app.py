@@ -60,6 +60,8 @@ DEFAULT_PORT = 8080
 _pages_registered = False
 _flight_deck_session: FlightDeckSession | None = None
 _sitl_manager = None
+_flight_pool = None
+_public = False
 
 
 def get_example_scenarios() -> list[Path]:
@@ -671,16 +673,16 @@ def _render_page_shell(ui) -> None:
     path = ui.context.client.request.url.path
     if path == "/embed":
         return
+    nav = [("Flight Deck", "/", path in ("/", "/sitl"))]
+    if not _public:
+        nav += [("Analyze", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
+                ("Scenarios", "/scenario-library", path == "/scenario-library")]
     with ui.header().classes("items-center justify-between fd-arrow-header text-white"):
         with ui.row().classes("items-center gap-2"):
             ui.html('<img src="https://www.arrowair.com/images/arrow-flint_logo-lockup-white2x.png" alt="Arrow" style="width:118px;height:36px;object-fit:contain">')
             ui.label("SPEARHEAD").classes("fd-brand-caption")
         with ui.row().classes("items-center fd-nav"):
-            for label, target, active in [
-                ("Flight Deck", "/", path in ("/", "/sitl")),
-                ("Analyze", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
-                ("Scenarios", "/scenario-library", path == "/scenario-library"),
-            ]:
+            for label, target, active in nav:
                 link = ui.link(label, target)
                 if active:
                     link.props('aria-current="page"')
@@ -1721,15 +1723,21 @@ def create_app() -> None:
     nicegui_app.add_static_file(url_path="/embed-preview", local_file=Path(__file__).with_name("embed_preview.html"))
     nicegui_app.add_static_files(url_path="/flight-deck-assets", local_directory=Path(__file__).with_name("assets"))
     from .sitl_page import register_sitl_page
-    from .sitl_session import SITLManager
-    global _sitl_manager
-    if _sitl_manager is None:
-        _sitl_manager = SITLManager()
-    register_sitl_page(ui, _sitl_manager, _render_page_shell)
+    from .session_pool import FlightPool
+    global _flight_pool
+    if _flight_pool is None:
+        _flight_pool = FlightPool(shared=True) if _sitl_manager is None else _shared_pool(_sitl_manager)
+    register_sitl_page(ui, _flight_pool, _render_page_shell, public=_public)
+    _flight_pool.start_housekeeping()
     async def close_sitl():
         import asyncio
-        await asyncio.to_thread(_sitl_manager.close)
+        await asyncio.to_thread(_flight_pool.close)
     nicegui_app.on_shutdown(close_sitl)
+    _pages_registered = True
+    if _public:
+        # Hosted servers expose only the Flight Deck: the analysis pages share one
+        # global session and accept scenario uploads.
+        return
     _register_flight_deck_page(ui)
     _register_analyze_page(ui)
     _register_scenario_page(ui)
@@ -1739,17 +1747,44 @@ def create_app() -> None:
     _pages_registered = True
 
 
+def _shared_pool(manager):
+    """Wrap an existing single manager (tests, embedding) as the local shared session."""
+    from .session_pool import FlightPool
+    pool = FlightPool(shared=True, binary=manager.binary, python=manager.python, root=manager.root,
+                      port=manager.port, mavlink_port=manager.mavlink_port,
+                      manager_factory=lambda **_: manager)
+    return pool
+
+
 def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool = False, show: bool = True,
-            sitl_binary=None, sitl_python=None, sitl_port=19602, sitl_mavlink_port=16360) -> None:
-    """Run the NiceGUI app."""
+            sitl_binary=None, sitl_python=None, sitl_port=19602, sitl_mavlink_port=16360,
+            public: bool = False, max_flights: int = 1, max_flight_minutes: float = 15,
+            idle_stop_s: float = 60, recordings_root=None) -> None:
+    """Run the NiceGUI app.
+
+    ``public=True`` is for a hosted server: one session per browser, at most
+    ``max_flights`` flights at once with a queue, flights stopped after
+    ``max_flight_minutes`` of wall time or ``idle_stop_s`` after their page
+    closes, no aircraft-log comparison and only the Flight Deck page.
+    """
     ui = _require_nicegui()
-    global _sitl_manager
-    from .sitl_session import SITLManager
+    global _flight_pool, _public
+    from .session_pool import FlightPool
     if not _pages_registered:
-        _sitl_manager = SITLManager(binary=sitl_binary, python=sitl_python,
-                                    port=sitl_port, mavlink_port=sitl_mavlink_port)
+        _public = public
+        _flight_pool = FlightPool(shared=not public, max_flights=max_flights if public else 1,
+                                  binary=sitl_binary, python=sitl_python, root=recordings_root,
+                                  port=sitl_port, mavlink_port=sitl_mavlink_port,
+                                  max_flight_wall_s=60*max_flight_minutes if public else None,
+                                  idle_stop_s=idle_stop_s if public else None)
     create_app()
-    ui.run(title="Spearhead Flight Dynamics Model", host=host, port=port, reload=reload, show=show)
+    options = {}
+    if public:
+        import os
+        import secrets
+        # Signs the browser-id cookie that keeps a visitor's session across reloads.
+        options["storage_secret"] = os.environ.get("FLIGHT_DECK_STORAGE_SECRET") or secrets.token_hex(32)
+    ui.run(title="Spearhead Flight Dynamics Model", host=host, port=port, reload=reload, show=show, **options)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1759,10 +1794,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="port for the local GUI server")
     parser.add_argument("--reload", action="store_true", help="reload the GUI when source files change")
     parser.add_argument("--no-show", action="store_true", help="do not open a browser window automatically")
-    parser.add_argument("--sitl-binary", help="pinned ArduPlane 4.7.1 executable")
+    parser.add_argument("--sitl-binary", help="pinned ArduPlane executable (default .sitl/arduplane-<version>)")
     parser.add_argument("--sitl-python", help="Python with requirements-sitl installed; defaults to GUI Python")
     parser.add_argument("--sitl-port", type=int, default=19602)
     parser.add_argument("--sitl-mavlink-port", type=int, default=16360)
+    hosted = parser.add_argument_group("hosted server")
+    hosted.add_argument("--public", action="store_true",
+                        help="hosted mode: a session per browser, a flight queue, no log comparison, Flight Deck only")
+    hosted.add_argument("--max-flights", type=int, default=1, help="flights that may run at once (about one CPU core each)")
+    hosted.add_argument("--max-flight-minutes", type=float, default=15, help="wall-clock limit per flight, startup included")
+    hosted.add_argument("--idle-stop-seconds", type=float, default=60, help="stop a flight this long after its page closes")
+    hosted.add_argument("--recordings-root", help="where flights are recorded (default .sitl/flight-deck)")
     return parser
 
 
@@ -1773,7 +1815,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         run_gui(host=args.host, port=args.port, reload=args.reload, show=not args.no_show,
                 sitl_binary=args.sitl_binary, sitl_python=args.sitl_python,
-                sitl_port=args.sitl_port, sitl_mavlink_port=args.sitl_mavlink_port)
+                sitl_port=args.sitl_port, sitl_mavlink_port=args.sitl_mavlink_port,
+                public=args.public, max_flights=args.max_flights,
+                max_flight_minutes=args.max_flight_minutes, idle_stop_s=args.idle_stop_seconds,
+                recordings_root=args.recordings_root)
     except RuntimeError as exc:
         parser.exit(1, f"{exc}\n")
     return 0

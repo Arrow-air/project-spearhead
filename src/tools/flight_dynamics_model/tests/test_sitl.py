@@ -176,8 +176,8 @@ def test_real_loopback_udp_round_trip_and_timeout(setup, tmp_path):
             worker.join(timeout=2)
 
 
-@pytest.mark.parametrize("identity", ["ArduPlane V4.8.0-dev (a4d4ec06)",
-                                      "ArduPlane V4.7.0 (1511f271)", "ArduPlane V4.7.1 (00000000)"])
+@pytest.mark.parametrize("identity", ["ArduPlane V4.8.0-dev (a4d4ec06)", "ArduPlane V4.7.0 (1511f271)",
+                                      "ArduPlane V4.7.1 (dbe79216)", "ArduPlane V4.7.3 (00000000)"])
 def test_wrong_firmware_rejected(tmp_path, identity):
     binary = tmp_path / "arduplane"
     binary.write_bytes(identity.encode() + b"\0")
@@ -187,8 +187,8 @@ def test_wrong_firmware_rejected(tmp_path, identity):
 
 def test_pinned_firmware_identity(tmp_path):
     binary = tmp_path / "arduplane"
-    binary.write_bytes(b"ArduPlane V4.7.1 (dbe79216)\0ArduPlane V4.7.1\0")
-    assert verify_firmware(binary)["tag"] == "Plane-4.7.1"
+    binary.write_bytes(b"ArduPlane V4.7.3 (d9c5097c)\0ArduPlane V4.7.3\0")
+    assert verify_firmware(binary)["tag"] == "Plane-4.7.3"
 
 
 def test_optional_mavlink_nan_preserved_as_unavailable():

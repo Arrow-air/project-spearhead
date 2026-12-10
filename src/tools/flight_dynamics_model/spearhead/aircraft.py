@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from ._fastmath import clip_scalar
 import yaml
 
 FDM_ROOT = Path(__file__).resolve().parents[1]
@@ -126,7 +128,7 @@ class PusherSystem:
 
     def duty(self, throttle: float, voltage_v: float) -> float:
         """Voltage fraction applied to the motor for a commanded throttle."""
-        throttle = float(np.clip(throttle, 0, 1))
+        throttle = clip_scalar(throttle, 0, 1)
         if self.throttle_duty_map is None:
             return throttle
         table = self.throttle_duty_map

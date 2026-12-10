@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import csv
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
+from ._fastmath import clip_scalar, cross3
+from ._paths import frozen_lookup, resolved_path
 from .controls import Control
 from .params import AircraftParams
 
@@ -31,15 +35,73 @@ class StaticPerformance:
             raise ValueError(f"Lift voltage {voltage_v} V is outside the curve range {self.voltages[0]}–{self.voltages[-1]} V")
         if not np.isfinite(throttle):
             raise ValueError("Lift throttle must be finite")
-        throttle = float(np.clip(throttle, 0.0, 1.0))
-        samples = np.array([
-            [np.interp(throttle, self.throttles, values[:, column]) for column in range(len(CURVE_FIELDS))]
-            for values in self.values
-        ])
+        throttle = clip_scalar(throttle, 0.0, 1.0)
+        throttles, voltages, rows = self._fast()
+        at_throttle = _interp_point(throttle, throttles)
+        samples = [[_interp_apply(at_throttle, throttles, column) for column in row] for row in rows]
+        at_voltage = _interp_point(float(voltage_v), voltages)
         return {
-            field: float(np.interp(voltage_v, self.voltages, samples[:, column]))
-            for column, field in enumerate(CURVE_FIELDS)
+            field: _interp_apply(at_voltage, voltages, [sample[index] for sample in samples])
+            for index, field in enumerate(CURVE_FIELDS)
         }
+
+    def lookup_many(self, voltage_v: float, throttles) -> list[dict[str, float]]:
+        """``[lookup(voltage_v, t) for t in throttles]`` with the voltage located once."""
+        throttle_grid, voltages, rows = self._fast()
+        voltage_ok = np.isfinite(voltage_v) and voltages[0] <= voltage_v <= voltages[-1]
+        if not voltage_ok or any(not np.isfinite(throttle) for throttle in throttles):
+            return [self.lookup(voltage_v, throttle) for throttle in throttles]  # Raises as lookup does.
+        voltage_v = float(voltage_v)
+        at_voltage = _interp_point(voltage_v, voltages)
+        results = []
+        for throttle in throttles:
+            at_throttle = _interp_point(clip_scalar(throttle, 0.0, 1.0), throttle_grid)
+            samples = [[_interp_apply(at_throttle, throttle_grid, column) for column in row] for row in rows]
+            results.append({field: _interp_apply(at_voltage, voltages, [sample[index] for sample in samples])
+                            for index, field in enumerate(CURVE_FIELDS)})
+        return results
+
+    def _fast(self):
+        """Grid as Python lists, built once: lookups run every physics step."""
+        cached = self.__dict__.get("_fast_grid")
+        if cached is None:
+            cached = (self.throttles.astype(float).tolist(), self.voltages.astype(float).tolist(),
+                      [[values[:, column].astype(float).tolist() for column in range(len(CURVE_FIELDS))]
+                       for values in self.values])
+            object.__setattr__(self, "_fast_grid", cached)
+        return cached
+
+
+def _interp_point(x, xp):
+    """Locate x on increasing xp the way numpy.interp does (scalar x)."""
+    if x == xp[-1]:
+        return x, -1
+    if x < xp[0]:
+        return x, -2
+    if x > xp[-1]:
+        return x, -3
+    j = bisect_right(xp, x) - 1
+    return x, j
+
+
+def _interp_apply(located, xp, fp):
+    """numpy.interp's arithmetic for one located point; bit-identical results."""
+    x, j = located
+    if j == -1:
+        return fp[-1]
+    if j == -2:
+        return fp[0]
+    if j == -3:
+        return fp[-1]
+    if xp[j] == x:
+        return fp[j]
+    slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j])
+    result = slope*(x - xp[j]) + fp[j]
+    if result != result:  # NaN in one direction: try the other, as numpy does.
+        result = slope*(x - xp[j + 1]) + fp[j + 1]
+        if result != result and fp[j] == fp[j + 1]:
+            result = fp[j]
+    return result
 
 
 @lru_cache(maxsize=8)
@@ -66,8 +128,12 @@ def _load_performance(path: str, modified_ns: int, size: int) -> StaticPerforman
 
 
 def load_static_performance(path: str | Path) -> StaticPerformance:
-    path = Path(path).resolve()
-    info = path.stat()
+    return frozen_lookup(("lift curve", os.fspath(path)), lambda: _load_static_performance_checked(path))
+
+
+def _load_static_performance_checked(path):
+    path = resolved_path(path)
+    info = os.stat(path)
     return _load_performance(str(path), info.st_mtime_ns, info.st_size)
 
 
@@ -95,7 +161,7 @@ def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s:
     if params.pusher_installed and params.pusher_system is not None:
         system = params.pusher_system
         if system.position_body_m is not None:
-            moment += np.cross(np.asarray(system.position_body_m)-params.cg_body_xyz, force)
+            moment += cross3(np.asarray(system.position_body_m)-params.cg_body_xyz, force)
         moment[0] += system.reaction_torque_sign*sample["torque_nm"]
     return force, moment
 
@@ -120,11 +186,11 @@ def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarra
     force = np.zeros(3)
     moment = np.zeros(3)
     samples = []
-    for position, sign, command in zip(lift.positions_body_m, lift.reaction_torque_signs, commands):
-        sample = curve.lookup(params.battery.voltage_v, command)
+    rotor_samples = curve.lookup_many(params.battery.voltage_v, commands)
+    for position, sign, sample in zip(lift.positions_body_m, lift.reaction_torque_signs, rotor_samples):
         rotor_force = np.array([0.0, 0.0, -sample["thrust_n"]])
         force += rotor_force
-        moment += np.cross(np.asarray(position) - params.cg_body_xyz, rotor_force)
+        moment += cross3(np.asarray(position) - params.cg_body_xyz, rotor_force)
         moment[2] += sign * sample["torque_nm"]
         samples.append(sample)
     return force, moment, samples

@@ -1,11 +1,13 @@
 """Web Flight Deck for the external ArduPlane runner, without a second FDM."""
 
 import asyncio
+import os
 from collections import deque
 import math
 from pathlib import Path
 import time
 
+from ..sitl import FIRMWARE_VERSION
 from .flight_deck import attitude_html
 from .plotting import _flight_deck_base_figure
 from .flight_setup import (AIRCRAFT, POINTS, MANEUVERS, MIN_DURATION, FlightSetup,
@@ -474,13 +476,29 @@ def sitl_figures(snapshot):
     return figures
 
 
-def register_sitl_page(ui, manager, render_shell):
+# Commit the hosted image was built from (set by the Dockerfile); empty for local runs.
+MODEL_VERSION = os.environ.get("FLIGHT_DECK_VERSION", "") if os.environ.get("FLIGHT_DECK_VERSION") != "unknown" else ""
+
+
+def visitor_id(pool):
+    """Session key: one shared session locally, one per browser on a hosted server."""
+    if getattr(pool, "shared", True):
+        return "local"
+    from nicegui import app
+    return app.storage.browser["id"]
+
+
+def register_sitl_page(ui, pool, render_shell, *, public=False):
+    """Register the Flight Deck. ``pool`` is a FlightPool or, for tests, a single SITLManager."""
+    from .session_pool import QueuedError
+    sessions = pool.session if hasattr(pool, "session") else (lambda owner: pool)
     current_models = {name: aircraft_summary(load_aircraft_config(name, aerodynamics="tail_update_2026_10_07"))
                       for name in AIRCRAFT}
     @ui.page("/embed")
     @ui.page("/")
     @ui.page("/sitl")
     def sitl_page():
+        manager = sessions(visitor_id(pool))
         render_shell(ui)
         preset = FlightSetup(**(manager.snapshot(include_history=False).get("flight_setup") or {}))
         with ui.dialog() as history_dialog, ui.card().classes("fd-panel text-slate-200 w-full max-w-xl p-5 gap-4"):
@@ -521,8 +539,8 @@ def register_sitl_page(ui, manager, render_shell):
                     ui.label("Choose a flight. Follow the aircraft. Understand the result.").classes("fd-muted text-sm")
                     with ui.row().classes("items-center gap-1 fd-firmware-note"):
                         ui.icon("memory", size="16px")
-                        ui.label("Ardupilot 4.7.1")
-                        info_note(ui, "ArduPilot firmware information", "Runs the official ArduPlane 4.7.1 executable on this computer using Software-in-the-Loop (SITL). ArduPilot runs its state estimator, flight modes and controllers, and supplies the motor and servo outputs. The Spearhead model supplies simulated sensors and aircraft physics. Binary identity and firmware version are checked before flight; the exact commit and binary hash are recorded. The aircraft model remains provisional.")
+                        ui.label(f"ArduPilot {FIRMWARE_VERSION}")
+                        info_note(ui, "ArduPilot firmware information", f"Runs the official ArduPlane {FIRMWARE_VERSION} executable on " + ("the simulation server" if public else "this computer") + " using Software-in-the-Loop (SITL). ArduPilot runs its state estimator, flight modes and controllers, and supplies the motor and servo outputs. The Spearhead model supplies simulated sensors and aircraft physics. Binary identity and firmware version are checked before flight; the exact commit and binary hash are recorded. The aircraft model remains provisional.")
                     cg_summary = ui.label("").classes("fd-muted text-xs")
                 with ui.column().classes("items-end gap-1"):
                     status = ui.label("READY").classes("fd-session-status")
@@ -540,6 +558,8 @@ def register_sitl_page(ui, manager, render_shell):
                             ui.label(title).classes("font-medium text-sm")
                             ui.label(detail).classes("fd-muted text-xs fd-step-detail")
                     workflow_steps.append(step)
+            queue_banner = ui.label("").classes("w-full fd-panel p-3 text-sm text-amber-200").props('role="status" aria-live="polite"')
+            queue_banner.set_visibility(False)
             with ui.expansion("Plan your flight", value=True, icon="flight_takeoff").classes("w-full fd-panel fd-plan").props('header-class="fd-plan-header"') as plan_panel:
                 with ui.column().classes("w-full gap-3"):
                     with ui.element("div").classes("fd-setup-grid"):
@@ -646,6 +666,7 @@ def register_sitl_page(ui, manager, render_shell):
                     plots_tab = ui.tab("Flight plots", icon="show_chart")
                     model_tab = ui.tab("Technical details", icon="tune")
                     compare_tab = ui.tab("Compare with aircraft", icon="compare_arrows")
+                    compare_tab.set_visibility(not public)
                 with ui.tab_panels(detail_tabs, value=overview_tab).props("animated=false").classes("w-full bg-transparent text-slate-200"):
                     with ui.tab_panel(overview_tab).classes("p-4 gap-3"):
                         ui.label("Understanding this flight").classes("fd-section-title")
@@ -734,6 +755,8 @@ def register_sitl_page(ui, manager, render_shell):
             try:
                 await asyncio.to_thread(manager.start_configured, selected_setup())
                 plan_panel.value = False
+            except QueuedError as exc:
+                ui.notify(str(exc), type="info", timeout=8000)
             except Exception as exc:
                 ui.notify(str(exc), type="negative")
             finally:
@@ -752,6 +775,8 @@ def register_sitl_page(ui, manager, render_shell):
         displayed_directory = [None]
 
         async def compare_file(path):
+            if public:
+                return  # Hosted servers never read server-side paths or keep uploaded logs.
             from nicegui import run
             from ..flight_log import compare_log_with_run
             from pathlib import Path as _Path
@@ -785,6 +810,8 @@ def register_sitl_page(ui, manager, render_shell):
             compare_table.set_visibility(True)
 
         async def compare_uploaded(event):
+            if public:
+                return
             target_dir = manager.root / "aircraft_logs"
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / Path(event.file.name).name
@@ -906,14 +933,21 @@ def register_sitl_page(ui, manager, render_shell):
         def refresh():
             view = manager.snapshot(include_history=False)
             active = view["active"]
+            spectating = bool(view.get("spectating"))
+            queued = bool(view.get("queue_position"))
+            own_active = active and not spectating
+            queue_banner.set_visibility(queued)
+            if queued:
+                queue_banner.text = view["queue_text"] + (" Meanwhile you are watching a flight that is running now."
+                                                          if spectating else "")
             clock_speed = pace.update(view, time.monotonic())
             pace_panel.set_visibility(clock_speed is not None)
             if clock_speed is not None:
                 pace_readout.text = f"Simulation speed · {clock_speed:.2f}× real time"
-            locked = active or launch_pending[0]
+            locked = active or launch_pending[0] or queued
             activity = ({"title": "Preparing your flight", "detail": "Validating the setup and starting the local simulator.",
                          "elapsed_s": time.monotonic()-launch_started[0], "estimate": "Usually 1–2 min before flight · may take longer"}
-                        if launch_pending[0] else startup_activity(view))
+                        if launch_pending[0] else None if spectating else startup_activity(view))
             startup_panel.set_visibility(activity is not None)
             if activity:
                 startup_title.text = activity["title"]
@@ -926,7 +960,7 @@ def register_sitl_page(ui, manager, render_shell):
             plan_panel.props('label="Plan your next flight"' if not active and view.get("run_id") else 'label="Plan your flight"')
             # Show the actual recipe when a shared session or recording changes.
             # After synchronization, completed-run fields can be edited for a new flight.
-            if view.get("flight_setup") and setup_run[0] != view.get("run_id"):
+            if view.get("flight_setup") and setup_run[0] != view.get("run_id") and not spectating:
                 recipe = FlightSetup(**view["flight_setup"]).validate()
                 syncing_setup[0] = True
                 try:
@@ -960,8 +994,9 @@ def register_sitl_page(ui, manager, render_shell):
                 plan_summary.text = "Check the flight settings below."
             setup_error.set_visibility(bool(setup_error.text))
             start.set_enabled(not locked and not setup_error.text)
-            stop.set_enabled(active)
-            stop.set_visibility(active)
+            stop.text = "Leave queue" if queued and not own_active else "Stop flight"
+            stop.set_enabled(own_active or queued)
+            stop.set_visibility(own_active or queued)
             for field in (aircraft, initial_point, maneuver, duration, altitude, cg_case, transition_parameters,
                           wind_speed, wind_from, gust, failure, failure_time, pusher):
                 field.set_enabled(not locked)
@@ -1012,7 +1047,8 @@ def register_sitl_page(ui, manager, render_shell):
                                    "Frozen parameters; trim is recomputed for the selected CG.")
             if maneuver.value in MIN_DURATION:
                 setup_hint.text += f" This maneuver sequence needs at least {MIN_DURATION[maneuver.value]} s."
-            setup_hint.text += " Closing this tab keeps the run active; Stop flight ends it."
+            setup_hint.text += (" Your flight stops shortly after you close this page." if public else
+                                " Closing this tab keeps the run active; Stop flight ends it.")
             recording.set_enabled(not locked)
             open_recording.set_enabled(not locked and recording.value is not None)
             history_button.set_enabled(not locked)
@@ -1022,7 +1058,9 @@ def register_sitl_page(ui, manager, render_shell):
             status.text = view["status"]
             manifest = view.get("manifest") or {}
             displayed_aircraft = manifest.get("aircraft") or current_models[aircraft.value]
-            aircraft_readout.text = "ArduPlane 4.7.1 · October AeroDB · Provisional simulation"
+            aircraft_readout.text = f"ArduPlane {FIRMWARE_VERSION} · October AeroDB · Provisional simulation"
+            if MODEL_VERSION:
+                aircraft_readout.text += f" · Model {MODEL_VERSION[:7]}"
             if manifest:
                 aircraft_readout.text += " · Displaying " + manifest.get("aircraft", {}).get("label", "recorded aircraft")
             aircraft_readout.text += " · " + displayed_aircraft.get("aero_database_version", "version unknown")
@@ -1091,7 +1129,7 @@ def register_sitl_page(ui, manager, render_shell):
                        and view.get("mode_controls_ready", True))
             mode_select.set_enabled(enabled and not pending)
             apply_mode.set_enabled(enabled and not pending)
-            mode_controls.set_visibility(bool(view.get("interactive")))
+            mode_controls.set_visibility(bool(view.get("interactive")) and not spectating)
             command_text = command.get("text", "")
             if command.get("status") in ("rejected", "timeout"):
                 target = MODE_NAMES.get(command.get("mode"), "Mode")
@@ -1121,11 +1159,15 @@ def register_sitl_page(ui, manager, render_shell):
             title, detail, tone, step_index = flight_story(view)
             if launch_pending[0]:
                 title, detail, tone, step_index = "Preparing your flight", activity["detail"], "neutral", 1
+            if spectating:
+                title = "Watching another visitor's flight · " + title.replace("your flight", "the flight")
+                step_index = 0
             flight_title.text, flight_detail.text = title, detail
             readiness_panel.set_visibility(bool(view.get("run_id")) or active)
             flight_panel.classes(remove="fd-result-neutral fd-result-success fd-result-error fd-result-warning", add=f"fd-result-{tone}")
             flight_panel.set_visibility(bool(view.get("run_id")) or active or launch_pending[0])
-            display_scope.text = "SAVED RECORDING" if historical else "LIVE SIMULATION" if active else "FLIGHT STATUS"
+            display_scope.text = ("WATCHING · READ-ONLY" if spectating else "SAVED RECORDING" if historical
+                                  else "LIVE SIMULATION" if active else "FLIGHT STATUS")
             for index, step in enumerate(workflow_steps):
                 step.classes(replace="nicegui-row fd-workflow-step items-center gap-3 " + ("fd-step-current" if index == step_index else "fd-step-done" if index < step_index else ""))
                 if index == step_index:

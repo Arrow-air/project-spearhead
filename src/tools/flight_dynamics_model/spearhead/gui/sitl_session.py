@@ -15,6 +15,7 @@ import uuid
 
 import yaml
 
+from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE
 from ..sitl.backend import CONFIG_ROOT, verify_firmware
 from ..sitl.ground_control import MODE_NAMES, session_modes
 from .ground_status import StatusTexts, firmware_health
@@ -224,11 +225,13 @@ class RunObserver:
 class SITLManager:
     """Shared server-owned runner; browser connections only read cached snapshots."""
 
-    def __init__(self, *, binary=None, root=None, python=None, port=19602, mavlink_port=16360):
-        self.binary = Path(binary or CONFIG_ROOT.parent / ".sitl/arduplane-4.7.1").resolve()
+    def __init__(self, *, binary=None, root=None, python=None, port=19602, mavlink_port=16360, rc_in_port=None):
+        self.binary = Path(binary or CONFIG_ROOT.parent / ".sitl" / FIRMWARE_BINARY).resolve()
         self.root = Path(root or CONFIG_ROOT.parent / ".sitl/flight-deck").resolve()
         self.python = str(python or sys.executable)
         self.port, self.mavlink_port = port, mavlink_port
+        # None keeps the firmware default (5501); hosted servers give each flight slot its own.
+        self.rc_in_port = rc_in_port
         self.process = self.worker = self.observer = None
         self.lock = threading.RLock()
         self.stopped = False
@@ -283,6 +286,8 @@ class SITLManager:
                 command += ["--perturb-roll", delta, "--perturb-pitch", delta]
             if scenario in ("interactive", "quad_interactive"):
                 command += ["--interactive", "--duration", "600"]
+            if self.rc_in_port is not None:
+                command += ["--rc-in-port", str(self.rc_in_port)]
             if setup is not None:
                 config_path = self.root / (directory.name+".setup.yaml")
                 config_path.write_text(yaml.safe_dump(setup.config(), sort_keys=False))
@@ -410,9 +415,9 @@ class SITLManager:
                        for tail in [observer.truth_tail, observer.telemetry_tail]):
                     break
             manifest = observer.manifest or {}
-            if (manifest.get("config", {}).get("firmware") != "Plane-4.7.1"
+            if (manifest.get("config", {}).get("firmware") not in RECORDING_FIRMWARE
                     or manifest.get("config", {}).get("aerodynamics") != "tail_update_2026_10_07"):
-                raise ValueError("Recording requires 4.7.1 and the October AeroDB")
+                raise ValueError(f"Recording requires {' or '.join(RECORDING_FIRMWARE)} and the October AeroDB")
             self.observer = observer
             self.pending_command = None
             self.stopped, self.error = False, None
