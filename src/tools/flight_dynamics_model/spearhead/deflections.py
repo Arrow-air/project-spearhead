@@ -9,6 +9,7 @@ Surface interactions and aerodynamic rate derivatives are not measured here.
 from __future__ import annotations
 
 import csv
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +18,7 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from .aerodb import BODY_COEFFICIENT_COLUMNS
+from ._paths import resolved_path
 from .params import AeroDBReference
 
 SURFACES = {"aileron": "da", "elevator": "de", "rudder": "dr"}
@@ -184,8 +186,8 @@ def _cached(path: str, mtime_ns: int, size: int, reference_key: tuple) -> Deflec
 
 
 def load_deflection_database_cached(path: str | Path, reference: AeroDBReference) -> DeflectionDatabase:
-    path = Path(path).resolve()
-    stat = path.stat()
+    path = resolved_path(path)
+    stat = os.stat(path)
     key = (reference.rho, reference.V_ref, reference.S, reference.b, reference.c,
            tuple(reference.moment_center_body_xyz.tolist()))
     return _cached(str(path), stat.st_mtime_ns, stat.st_size, key)

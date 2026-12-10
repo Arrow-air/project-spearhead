@@ -7,8 +7,11 @@ provisional, and the original derivative model is available as a fallback.
 
 from pathlib import Path
 
+import os
+
 import numpy as np
 
+from ._fastmath import clip_scalar
 from .aerodb import dimensional_body_force_moment, load_aerodynamic_database_cached
 from .controls import Control
 from .deflections import load_deflection_database_cached
@@ -121,7 +124,7 @@ def aero_model_adb(
     V_raw = np.linalg.norm(v_b)
     V = max(V_raw, params.Vmin)
     alpha = np.arctan2(w, u)
-    beta = np.arcsin(np.clip(v / V, -1.0, 1.0))
+    beta = np.arcsin(clip_scalar(v / V, -1.0, 1.0))
     qbar = 0.5 * params.rho * V_raw**2
 
     adb_path = Path(params.aero_database_path)
@@ -188,8 +191,7 @@ def aero_model(
     params: AircraftParams,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float | str | dict[str, float]]]:
     """Compute aerodynamic loads from the selected database when available."""
-    adb_path = Path(params.aero_database_path)
-    if params.use_aero_database and adb_path.exists():
+    if params.use_aero_database and os.path.exists(params.aero_database_path):
         return aero_model_adb(v_b, omega_b, control, params)
 
     F_aero_b, M_aero_b, info = aero_model_placeholder(v_b, omega_b, control, params)
