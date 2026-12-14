@@ -2,8 +2,8 @@
 #
 # Pull requests: run the model tests and build the image (nothing is published).
 # main: also publish ghcr.io/arrow-air/spearhead-flight-deck with the tags
-# "main" and the commit SHA. The simulation server follows the "main" tag and
-# updates itself, so nobody redeploys by hand.
+# "main" and the commit SHA, then call the Openship deploy hook so
+# sim.arrowair.com pulls the new "main" image. Nobody redeploys by hand.
 
 name: Flight Deck image
 
@@ -109,5 +109,17 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=Spearhead Flight Deck (flight dynamics model, ArduPlane 4.7.1 SITL)
+            org.opencontainers.image.description=Spearhead Flight Deck (flight dynamics model and ArduPlane SITL)
           cache-from: type=gha,scope=flight-deck
+      - name: Deploy to sim.arrowair.com
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          DEPLOY_HOOK_URL: ${{ secrets.OPENSHIP_DEPLOY_HOOK_URL }}
+          DEPLOY_HOOK_TOKEN: ${{ secrets.OPENSHIP_DEPLOY_HOOK_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_HOOK_URL" ]; then
+            echo "OPENSHIP_DEPLOY_HOOK_URL is not set; skipping the deploy call"
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error --max-time 60 --retry 3 --retry-all-errors \
+            --request POST --header "Authorization: Bearer $DEPLOY_HOOK_TOKEN" "$DEPLOY_HOOK_URL"

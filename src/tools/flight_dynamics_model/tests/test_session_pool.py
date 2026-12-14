@@ -24,6 +24,7 @@ class FakeManager:
         self.process = None
         self.started = []
         self.error = None
+        self.observer = None
 
     def start_configured(self, setup):
         self.process = FakeProcess()
@@ -161,3 +162,56 @@ def test_visitor_cannot_start_two_flights(tmp_path):
     a.start_configured(SETUP)
     with pytest.raises(RuntimeError, match="already active"):
         a.start_configured(SETUP)
+
+
+def _recording(owner_dir, name, age_s, size, now):
+    import os
+    run = owner_dir / name
+    run.mkdir(parents=True)
+    (run / "truth.jsonl").write_bytes(b"x" * size)
+    (owner_dir / f"{name}.console.log").write_text("log")
+    (owner_dir / f"{name}.session.json").write_text("{}")
+    for path in [run / "truth.jsonl", run, owner_dir / f"{name}.console.log", owner_dir / f"{name}.session.json"]:
+        os.utime(path, (now - age_s, now - age_s))
+    return run
+
+
+def test_old_recordings_are_pruned_with_their_files(tmp_path):
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_age_s=3600)
+    owner = tmp_path / "visitors" / "abc"
+    old = _recording(owner, "20261201-000000-old", age_s=7200, size=10, now=now)
+    fresh = _recording(owner, "20261211-000000-new", age_s=60, size=10, now=now)
+    assert hosted.prune_recordings(now=now) == [old.name]
+    assert not old.exists() and not (owner / f"{old.name}.console.log").exists()
+    assert fresh.exists() and (owner / f"{fresh.name}.session.json").exists()
+
+
+def test_size_limit_removes_oldest_first_and_keeps_runs_in_use(tmp_path):
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_bytes=2500)
+    owner = tmp_path / "visitors" / "abc"
+    oldest = _recording(owner, "run-1", age_s=300, size=1000, now=now)
+    middle = _recording(owner, "run-2", age_s=200, size=1000, now=now)
+    newest = _recording(owner, "run-3", age_s=100, size=1000, now=now)
+    session = hosted.session("viewer")
+    session.manager.observer = type("Observer", (), {"directory": oldest})()  # open on a page
+    removed = hosted.prune_recordings(now=now)
+    assert removed == [middle.name]
+    assert oldest.exists() and newest.exists()
+
+
+def test_empty_visitor_folders_are_removed(tmp_path):
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_age_s=10)
+    owner = tmp_path / "visitors" / "gone"
+    _recording(owner, "run-1", age_s=100, size=1, now=now)
+    hosted.prune_recordings(now=now)
+    assert not owner.exists()
+
+
+def test_local_pool_never_prunes(tmp_path):
+    now = 1_800_000_000.0
+    local = pool(tmp_path, shared=True, max_flights=1, recordings_max_age_s=1)
+    run = _recording(tmp_path / "visitors" / "abc", "run-1", age_s=100, size=1, now=now)
+    assert local.prune_recordings(now=now) == [] and run.exists()

@@ -1759,13 +1759,16 @@ def _shared_pool(manager):
 def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool = False, show: bool = True,
             sitl_binary=None, sitl_python=None, sitl_port=19602, sitl_mavlink_port=16360,
             public: bool = False, max_flights: int = 1, max_flight_minutes: float = 15,
-            idle_stop_s: float = 60, recordings_root=None) -> None:
+            idle_stop_s: float = 60, recordings_root=None, keep_recordings_hours: float | None = None,
+            recordings_max_gb: float | None = None) -> None:
     """Run the NiceGUI app.
 
     ``public=True`` is for a hosted server: one session per browser, at most
     ``max_flights`` flights at once with a queue, flights stopped after
     ``max_flight_minutes`` of wall time or ``idle_stop_s`` after their page
-    closes, no aircraft-log comparison and only the Flight Deck page.
+    closes, no aircraft-log comparison and only the Flight Deck page. Visitor
+    recordings older than ``keep_recordings_hours`` or beyond ``recordings_max_gb``
+    in total are deleted, oldest first.
     """
     ui = _require_nicegui()
     global _flight_pool, _public
@@ -1776,7 +1779,9 @@ def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool 
                                   binary=sitl_binary, python=sitl_python, root=recordings_root,
                                   port=sitl_port, mavlink_port=sitl_mavlink_port,
                                   max_flight_wall_s=60*max_flight_minutes if public else None,
-                                  idle_stop_s=idle_stop_s if public else None)
+                                  idle_stop_s=idle_stop_s if public else None,
+                                  recordings_max_age_s=None if keep_recordings_hours is None else 3600*keep_recordings_hours,
+                                  recordings_max_bytes=None if recordings_max_gb is None else int(1e9*recordings_max_gb))
     create_app()
     options = {}
     if public:
@@ -1805,6 +1810,8 @@ def build_parser() -> argparse.ArgumentParser:
     hosted.add_argument("--max-flight-minutes", type=float, default=15, help="wall-clock limit per flight, startup included")
     hosted.add_argument("--idle-stop-seconds", type=float, default=60, help="stop a flight this long after its page closes")
     hosted.add_argument("--recordings-root", help="where flights are recorded (default .sitl/flight-deck)")
+    hosted.add_argument("--keep-recordings-hours", type=float, help="hosted mode: delete visitor recordings older than this")
+    hosted.add_argument("--recordings-max-gb", type=float, help="hosted mode: delete the oldest visitor recordings beyond this total")
     return parser
 
 
@@ -1818,7 +1825,8 @@ def main(argv: list[str] | None = None) -> int:
                 sitl_port=args.sitl_port, sitl_mavlink_port=args.sitl_mavlink_port,
                 public=args.public, max_flights=args.max_flights,
                 max_flight_minutes=args.max_flight_minutes, idle_stop_s=args.idle_stop_seconds,
-                recordings_root=args.recordings_root)
+                recordings_root=args.recordings_root, keep_recordings_hours=args.keep_recordings_hours,
+                recordings_max_gb=args.recordings_max_gb)
     except RuntimeError as exc:
         parser.exit(1, f"{exc}\n")
     return 0

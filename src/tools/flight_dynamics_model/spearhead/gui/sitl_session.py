@@ -339,6 +339,7 @@ class SITLManager:
                         if event and event.get("command_id") == self.pending_command["command_id"]:
                             self.pending_command = event
                         self.cached["command"] = deepcopy(self.pending_command)
+                        self._snapshot_copies = {}
                 if not active:
                     return
                 time.sleep(.1)
@@ -357,11 +358,30 @@ class SITLManager:
             stream.seek(max(0, path.stat().st_size-1600))
             return stream.read().decode(errors="replace") or "SITL runner exited without a report"
 
+    @property
+    def cached(self):
+        return self._cached
+
+    @cached.setter
+    def cached(self, value):
+        self._cached = value
+        self._snapshot_copies = {}
+
     def snapshot(self, *, include_history=True):
+        """A copy of the current view, made once per change of the view.
+
+        Open pages ask ten times a second; a finished flight does not change, so
+        it is copied once instead of on every request. Callers get their own
+        top-level dict and may set keys on it; the nested data is shared and
+        read-only.
+        """
         with self.lock:
-            if include_history:
-                return deepcopy(self.cached)
-            return deepcopy({**self.cached, "history": self.cached["history"][-600:], "estimates": []})
+            copy = self._snapshot_copies.get(include_history)
+            if copy is None:
+                source = (self.cached if include_history else
+                          {**self.cached, "history": self.cached["history"][-600:], "estimates": []})
+                copy = self._snapshot_copies[include_history] = deepcopy(source)
+            return dict(copy)
 
     def set_mode(self, mode):
         """Queue only to this manager's current interactive simulation runner."""
@@ -385,6 +405,7 @@ class SITLManager:
             self.pending_command = {"command_id": ident, "mode": mode, "status": "queued",
                                     "text": f"Queued {MODE_NAMES[mode]}"}
             self.cached["command"] = deepcopy(self.pending_command)
+            self._snapshot_copies = {}
             return ident
 
     def _recording_paths(self):

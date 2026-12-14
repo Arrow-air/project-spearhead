@@ -39,7 +39,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/repo/src/tools/flight_dynamics_model \
     MAX_FLIGHTS=1 \
     MAX_FLIGHT_MINUTES=15 \
-    IDLE_STOP_SECONDS=60
+    IDLE_STOP_SECONDS=60 \
+    KEEP_RECORDINGS_HOURS=168 \
+    RECORDINGS_MAX_GB=5
 WORKDIR /repo/src/tools/flight_dynamics_model
 COPY src/tools/flight_dynamics_model/requirements.txt src/tools/flight_dynamics_model/requirements-gui.txt \
      src/tools/flight_dynamics_model/requirements-sitl.txt ./
@@ -64,4 +66,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
 CMD ["sh", "-c", "exec python -m spearhead.gui --host 0.0.0.0 --port 8080 --no-show --public \
   --sitl-binary .sitl/arduplane --recordings-root /data/flight-deck \
   --max-flights \"$MAX_FLIGHTS\" --max-flight-minutes \"$MAX_FLIGHT_MINUTES\" \
-  --idle-stop-seconds \"$IDLE_STOP_SECONDS\""]
+  --idle-stop-seconds \"$IDLE_STOP_SECONDS\" \
+  --keep-recordings-hours \"$KEEP_RECORDINGS_HOURS\" --recordings-max-gb \"$RECORDINGS_MAX_GB\""]

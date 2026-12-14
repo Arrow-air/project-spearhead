@@ -384,3 +384,18 @@ def test_recordings_from_supported_firmware_open(tmp_path, firmware, opens):
     else:
         with pytest.raises(ValueError, match="Recording requires"):
             manager.load_completed("saved")
+
+
+def test_snapshot_is_copied_once_per_change(tmp_path):
+    manager = SITLManager(root=tmp_path)
+    manager.cached = {**manager.cached, "history": [{"time_s": 1.0}], "status": "PASSED"}
+    first, second = manager.snapshot(), manager.snapshot()
+    assert first == second and first is not second            # own top-level dict per caller
+    assert first["history"] is second["history"]              # nested data copied once
+    assert first["history"] is not manager.cached["history"]  # and not the live object
+    first["status"] = "changed by a caller"
+    assert manager.snapshot()["status"] == "PASSED"
+    manager.cached = {**manager.cached, "status": "FAILED"}
+    assert manager.snapshot()["status"] == "FAILED"            # a new view is copied again
+    trimmed = manager.snapshot(include_history=False)
+    assert trimmed["estimates"] == [] and trimmed["history"] == [{"time_s": 1.0}]

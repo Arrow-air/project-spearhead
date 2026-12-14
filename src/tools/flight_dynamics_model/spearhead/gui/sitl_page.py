@@ -746,12 +746,15 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         run_label = ui.label("").classes("fd-muted text-xs break-all")
 
         launch_pending = [False]
+
+        busy = [True]
         launch_started = [None]
 
         async def start_clicked():
             launch_pending[0] = True
             launch_started[0] = time.monotonic()
             refresh()
+            refresh_timer.interval = .1
             try:
                 await asyncio.to_thread(manager.start_configured, selected_setup())
                 plan_panel.value = False
@@ -936,6 +939,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             spectating = bool(view.get("spectating"))
             queued = bool(view.get("queue_position"))
             own_active = active and not spectating
+            busy[0] = active or queued or launch_pending[0]
             queue_banner.set_visibility(queued)
             if queued:
                 queue_banner.text = view["queue_text"] + (" Meanwhile you are watching a flight that is running now."
@@ -1320,4 +1324,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         # The passive observer publishes at 10 Hz. Hidden plots are not rebuilt,
         # and an unchanged attitude sample is not sent to the browser again.
         detail_tabs.on_value_change(lambda: refresh())
-        ui.timer(.1, refresh)
+
+        def tick():
+            refresh()
+            # 10 Hz while a flight runs, launches or waits in the queue; 1 Hz otherwise.
+            # Edits refresh at once through their own change handlers.
+            refresh_timer.interval = .1 if busy[0] else 1.
+        refresh_timer = ui.timer(.1, tick)

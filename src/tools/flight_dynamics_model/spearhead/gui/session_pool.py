@@ -13,6 +13,8 @@ share a UDP or TCP port.
 
 from copy import deepcopy
 import hashlib
+from pathlib import Path
+import shutil
 import threading
 import time
 
@@ -83,6 +85,7 @@ class FlightPool:
     def __init__(self, *, shared=True, max_flights=1, binary=None, python=None, root=None,
                  port=19602, mavlink_port=16360, rc_in_port=17501, max_flight_wall_s=None,
                  idle_stop_s=None, queue_timeout_s=15.0, forget_after_s=3600.0,
+                 recordings_max_age_s=None, recordings_max_bytes=None, prune_every_s=600.0,
                  manager_factory=SITLManager, clock=time.monotonic):
         if max_flights < 1:
             raise ValueError("max_flights must be at least 1")
@@ -92,6 +95,8 @@ class FlightPool:
         self.max_flight_wall_s, self.idle_stop_s = max_flight_wall_s, idle_stop_s
         self.queue_timeout_s, self.forget_after_s = queue_timeout_s, forget_after_s
         self.factory, self.clock = manager_factory, clock
+        self.recordings_max_age_s, self.recordings_max_bytes = recordings_max_age_s, recordings_max_bytes
+        self.prune_every_s, self._last_prune = prune_every_s, None
         self.lock = threading.RLock()
         self.sessions = {}
         self.slots = [None]*max_flights  # owner id per slot, or None
@@ -210,15 +215,69 @@ class FlightPool:
                             and now-session.last_seen > self.forget_after_s):
                         del self.sessions[owner]
 
+    def prune_recordings(self, now=None):
+        """Delete visitor recordings past the age or total-size limit, oldest first.
+
+        Only hosted servers (``shared=False``) with a limit set prune. A run that
+        is flying or open on a visitor's page is kept. Returns the removed run ids.
+        """
+        if self.shared or (self.recordings_max_age_s is None and self.recordings_max_bytes is None):
+            return []
+        visitors = self.root / "visitors"
+        if not visitors.is_dir():
+            return []
+        with self.lock:
+            in_use = {Path(session.manager.observer.directory).resolve() for session in self.sessions.values()
+                      if getattr(session.manager, "observer", None) is not None}
+            live_roots = {Path(session.manager.root).resolve() for session in self.sessions.values()}
+        runs = []
+        for owner in visitors.iterdir():
+            if not owner.is_dir():
+                continue
+            for run in owner.iterdir():
+                if not run.is_dir():
+                    continue
+                companions = [path for path in owner.glob(run.name + ".*") if path.is_file()]
+                files = [path for path in run.rglob("*") if path.is_file()] + companions
+                size = sum(path.stat().st_size for path in files)
+                last_write = max([run.stat().st_mtime] + [path.stat().st_mtime for path in files])
+                runs.append((last_write, run, companions, size))
+        runs.sort(key=lambda item: item[0])
+        now = time.time() if now is None else now
+        total = sum(item[3] for item in runs)
+        removed = []
+        for last_write, run, companions, size in runs:
+            too_old = self.recordings_max_age_s is not None and now - last_write > self.recordings_max_age_s
+            too_big = self.recordings_max_bytes is not None and total > self.recordings_max_bytes
+            if not (too_old or too_big) or run.resolve() in in_use:
+                continue
+            shutil.rmtree(run, ignore_errors=True)
+            for path in companions:
+                path.unlink(missing_ok=True)
+            total -= size
+            removed.append(run.name)
+        for owner in visitors.iterdir():
+            if owner.is_dir() and owner.resolve() not in live_roots and not any(owner.iterdir()):
+                owner.rmdir()
+        if removed:
+            print(f"Flight Deck: removed {len(removed)} old recordings; {total/1e6:.0f} MB kept", flush=True)
+        return removed
+
     def start_housekeeping(self, interval_s=.5):
         if self._thread is not None:
             return
         def loop():
-            while not self._stop_event.wait(interval_s):
+            while True:
                 try:
+                    now = time.monotonic()
+                    if self._last_prune is None or now - self._last_prune >= self.prune_every_s:
+                        self._last_prune = now
+                        self.prune_recordings()
                     self.tick()
                 except Exception:
                     pass  # Housekeeping must never take the server down.
+                if self._stop_event.wait(interval_s):
+                    return
         self._thread = threading.Thread(target=loop, daemon=True, name="flight-pool")
         self._thread.start()
 
