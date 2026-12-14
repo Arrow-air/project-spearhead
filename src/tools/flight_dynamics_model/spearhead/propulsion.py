@@ -85,7 +85,7 @@ def _interp_point(x, xp):
 
 
 def _interp_apply(located, xp, fp):
-    """numpy.interp's arithmetic for one located point; bit-identical results."""
+    """numpy.interp's arithmetic for one located point (bit-identical on x86-64)."""
     x, j = located
     if j == -1:
         return fp[-1]

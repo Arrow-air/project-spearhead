@@ -13,14 +13,25 @@ share a UDP or TCP port.
 
 from copy import deepcopy
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import threading
 import time
+import traceback
+import uuid
 
 from .sitl_session import SITLManager
 
 PORT_STRIDE = 20  # SITL serial ports use base-port .. base-port+14.
+
+
+def log(message):
+    print(f"Flight Deck: {message}", flush=True)
+
+
+def log_exception(message):
+    log(message + "\n" + traceback.format_exc().rstrip())
 
 
 class QueuedError(RuntimeError):
@@ -86,6 +97,7 @@ class FlightPool:
                  port=19602, mavlink_port=16360, rc_in_port=17501, max_flight_wall_s=None,
                  idle_stop_s=None, queue_timeout_s=15.0, forget_after_s=3600.0,
                  recordings_max_age_s=None, recordings_max_bytes=None, prune_every_s=600.0,
+                 min_free_bytes=None, page_open_s=300.0, orphan_after_s=3600.0,
                  manager_factory=SITLManager, clock=time.monotonic):
         if max_flights < 1:
             raise ValueError("max_flights must be at least 1")
@@ -96,8 +108,13 @@ class FlightPool:
         self.queue_timeout_s, self.forget_after_s = queue_timeout_s, forget_after_s
         self.factory, self.clock = manager_factory, clock
         self.recordings_max_age_s, self.recordings_max_bytes = recordings_max_age_s, recordings_max_bytes
-        self.prune_every_s, self._last_prune = prune_every_s, None
+        self.prune_every_s, self.min_free_bytes = prune_every_s, min_free_bytes
+        # A finished recording counts as open while its page was seen this recently.
+        self.page_open_s, self.orphan_after_s = page_open_s, orphan_after_s
         self.lock = threading.RLock()
+        # Held while a recording is chosen for viewing and while one is moved for
+        # deletion, so a recording is never deleted between those two steps.
+        self.recordings_lock = threading.RLock()
         self.sessions = {}
         self.slots = [None]*max_flights  # owner id per slot, or None
         self.queue = []                  # owner ids, first in line first
@@ -105,9 +122,12 @@ class FlightPool:
                                     port=port, mavlink_port=mavlink_port)
         self.root = root_manager.root
         if shared:
+            root_manager.recordings_lock = self.recordings_lock
             self.sessions["local"] = OwnerSession(self, "local", root_manager)
         self._stop_event = threading.Event()
-        self._thread = None
+        self._prune_request = threading.Event()
+        self._thread = self._prune_thread = None
+        self._last_tick_error = None
 
     # Sessions -----------------------------------------------------------
     def session(self, owner):
@@ -119,6 +139,7 @@ class FlightPool:
                 manager = self.factory(binary=self.binary, python=self.python,
                                        root=self.root / "visitors" / digest,
                                        port=self.base[0], mavlink_port=self.base[1])
+                manager.recordings_lock = self.recordings_lock
                 existing = self.sessions[key] = OwnerSession(self, key, manager)
             existing.touch()
             return existing
@@ -133,8 +154,21 @@ class FlightPool:
             session = self.sessions.get(owner)
             if owner is not None and (session is None or not session.active()):
                 self.slots[index] = None
+                self._prune_request.set()  # A finished flight may have pushed the total over.
+
+    def check_disk_space(self):
+        """Refuse a new hosted flight when the recordings disk is nearly full."""
+        if self.shared or self.min_free_bytes is None:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(self.root).free
+        if free < self.min_free_bytes:
+            self._prune_request.set()
+            log(f"only {free/1e9:.1f} GB free; new flights refused until space is freed")
+            raise RuntimeError("The simulation server is low on disk space. Please try again later.")
 
     def _launch(self, session, setup, slot):
+        self.check_disk_space()
         manager = session.manager
         if not self.shared:  # Local runs keep the ports they were configured with.
             manager.port, manager.mavlink_port, manager.rc_in_port = self.ports(slot)
@@ -207,87 +241,187 @@ class FlightPool:
                 try:
                     self._launch(session, session.queued_setup, free[0])
                 except Exception as exc:  # Report on that visitor's page; keep the queue moving.
-                    session.manager.error = str(exc)
                     session.queued_setup = None
+                    report = getattr(session.manager, "report_error", None)
+                    if report is not None:
+                        report(str(exc))
+                    else:
+                        session.manager.error = str(exc)
+                    log(f"queued flight could not start: {exc}")
             if not self.shared:
                 for owner, session in list(self.sessions.items()):
                     if (owner not in self.slots and owner not in self.queue and not session.active()
                             and now-session.last_seen > self.forget_after_s):
                         del self.sessions[owner]
 
+    def _open_recordings(self, now):
+        """Run folders that are flying, or finished and on a page seen recently."""
+        with self.lock:
+            return {Path(session.manager.observer.directory).resolve() for session in self.sessions.values()
+                    if getattr(session.manager, "observer", None) is not None
+                    and (session.active() or now - session.last_seen <= self.page_open_s)}
+
+    def _empty_trash(self, trash):
+        if not trash.is_dir():
+            return
+        for entry in trash.iterdir():
+            errors = []
+            shutil.rmtree(entry, onerror=lambda function, path, info: errors.append(f"{path}: {info[1]}"))
+            if errors:
+                log(f"could not delete {entry.name} yet ({len(errors)} errors, first: {errors[0]}); will retry")
+
+    def _move_to_trash(self, trash, owner, run, members):
+        """Move a run folder and its side files out of view; False if the folder could not move."""
+        target = trash / f"{owner.name}-{run}-{uuid.uuid4().hex[:6]}"
+        target.mkdir(parents=True)
+        folder = owner / run
+        if folder.is_dir():
+            try:
+                os.rename(folder, target / run)
+            except OSError as exc:
+                log(f"could not remove recording {run}: {exc}")
+                target.rmdir()
+                return False
+        for path in members:
+            if path != folder:
+                try:
+                    os.rename(path, target / path.name)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    log(f"could not remove {path.name}: {exc}")
+        return True
+
     def prune_recordings(self, now=None):
         """Delete visitor recordings past the age or total-size limit, oldest first.
 
         Only hosted servers (``shared=False``) with a limit set prune. A run that
-        is flying or open on a visitor's page is kept. Returns the removed run ids.
+        is flying, or finished and on a page seen within ``page_open_s``, is kept.
+        Side files of runs whose folder was never created are deleted after
+        ``orphan_after_s``. Returns the removed run ids.
         """
         if self.shared or (self.recordings_max_age_s is None and self.recordings_max_bytes is None):
             return []
-        visitors = self.root / "visitors"
+        visitors, trash = self.root / "visitors", self.root / ".trash"
+        self._empty_trash(trash)  # Leftovers of an earlier pass.
         if not visitors.is_dir():
             return []
-        with self.lock:
-            in_use = {Path(session.manager.observer.directory).resolve() for session in self.sessions.values()
-                      if getattr(session.manager, "observer", None) is not None}
-            live_roots = {Path(session.manager.root).resolve() for session in self.sessions.values()}
-        runs = []
+        wall_now = time.time() if now is None else now
+        runs = []  # (last write, owner folder, run id, member paths, bytes, has folder)
         for owner in visitors.iterdir():
             if not owner.is_dir():
                 continue
-            for run in owner.iterdir():
-                if not run.is_dir():
-                    continue
-                companions = [path for path in owner.glob(run.name + ".*") if path.is_file()]
-                files = [path for path in run.rglob("*") if path.is_file()] + companions
-                size = sum(path.stat().st_size for path in files)
-                last_write = max([run.stat().st_mtime] + [path.stat().st_mtime for path in files])
-                runs.append((last_write, run, companions, size))
+            groups = {}
+            for path in owner.iterdir():
+                groups.setdefault(path.name.split(".", 1)[0], []).append(path)
+            for run, members in groups.items():
+                folder = owner / run
+                files = [path for path in members if path.is_file()]
+                if folder.is_dir():
+                    files += [path for path in folder.rglob("*") if path.is_file()]
+                try:
+                    size = sum(path.stat().st_size for path in files)
+                    last_write = max([path.stat().st_mtime for path in files + members])
+                except (FileNotFoundError, ValueError):
+                    continue  # Changed while scanning; the next pass sees it.
+                runs.append((last_write, owner, run, members, size, folder.is_dir()))
         runs.sort(key=lambda item: item[0])
-        now = time.time() if now is None else now
-        total = sum(item[3] for item in runs)
-        removed = []
-        for last_write, run, companions, size in runs:
-            too_old = self.recordings_max_age_s is not None and now - last_write > self.recordings_max_age_s
+        total = sum(item[4] for item in runs)
+        removed, kept_open = [], 0
+        for last_write, owner, run, members, size, has_folder in runs:
+            age = wall_now - last_write
+            too_old = self.recordings_max_age_s is not None and age > self.recordings_max_age_s
             too_big = self.recordings_max_bytes is not None and total > self.recordings_max_bytes
-            if not (too_old or too_big) or run.resolve() in in_use:
+            orphan = not has_folder and age > self.orphan_after_s
+            if not (too_old or too_big or orphan):
                 continue
-            shutil.rmtree(run, ignore_errors=True)
-            for path in companions:
-                path.unlink(missing_ok=True)
+            with self.recordings_lock:  # Viewing a recording takes the same lock.
+                if (owner / run).resolve() in self._open_recordings(self.clock()):
+                    kept_open += size
+                    continue
+                if not self._move_to_trash(trash, owner, run, members):
+                    continue
             total -= size
-            removed.append(run.name)
+            removed.append(run)
+        self._empty_trash(trash)
+        with self.lock:
+            live_roots = {Path(session.manager.root).resolve() for session in self.sessions.values()}
+            for session in self.sessions.values():
+                invalidate = getattr(session.manager, "invalidate_recordings", None)
+                if removed and invalidate is not None:
+                    invalidate()
         for owner in visitors.iterdir():
-            if owner.is_dir() and owner.resolve() not in live_roots and not any(owner.iterdir()):
-                owner.rmdir()
+            try:
+                if owner.is_dir() and owner.resolve() not in live_roots and not any(owner.iterdir()):
+                    owner.rmdir()
+            except OSError:
+                pass  # A visitor started a flight meanwhile.
         if removed:
-            print(f"Flight Deck: removed {len(removed)} old recordings; {total/1e6:.0f} MB kept", flush=True)
+            log(f"removed {len(removed)} old recordings; {total/1e6:.0f} MB kept")
+        if self.recordings_max_bytes is not None and total > self.recordings_max_bytes:
+            log(f"recordings use {total/1e6:.0f} MB, above the {self.recordings_max_bytes/1e6:.0f} MB limit; "
+                f"{kept_open/1e6:.0f} MB are flying or open on a page and were kept")
         return removed
 
     def start_housekeeping(self, interval_s=.5):
+        """Queue and limit checks every ``interval_s``; recording cleanup on its own thread."""
         if self._thread is not None:
             return
-        def loop():
-            while True:
+        def housekeeping():
+            while not self._stop_event.is_set():
                 try:
-                    now = time.monotonic()
-                    if self._last_prune is None or now - self._last_prune >= self.prune_every_s:
-                        self._last_prune = now
-                        self.prune_recordings()
                     self.tick()
-                except Exception:
-                    pass  # Housekeeping must never take the server down.
-                if self._stop_event.wait(interval_s):
+                    self._last_tick_error = None
+                except Exception as exc:  # Housekeeping must never take the server down.
+                    if repr(exc) != self._last_tick_error:  # Log each new problem once.
+                        self._last_tick_error = repr(exc)
+                        log_exception("housekeeping failed")
+                self._stop_event.wait(interval_s)
+        def cleanup():
+            wait = 0.0
+            while not self._stop_event.is_set():
+                self._prune_request.wait(wait)
+                self._prune_request.clear()
+                if self._stop_event.is_set():
                     return
-        self._thread = threading.Thread(target=loop, daemon=True, name="flight-pool")
+                try:
+                    self.prune_recordings()
+                    wait = self.prune_every_s
+                except Exception:
+                    log_exception("recording cleanup failed; retrying in 60 s")
+                    wait = min(60.0, self.prune_every_s)
+        self._thread = threading.Thread(target=housekeeping, daemon=True, name="flight-pool")
         self._thread.start()
+        if not self.shared and (self.recordings_max_age_s is not None or self.recordings_max_bytes is not None):
+            self._prune_thread = threading.Thread(target=cleanup, daemon=True, name="flight-recordings")
+            self._prune_thread.start()
 
     def close(self):
         self._stop_event.set()
+        self._prune_request.set()
         with self.lock:
             sessions = list(self.sessions.values())
             self.queue.clear()
         for session in sessions:
             session.manager.stop()
+
+    def health(self):
+        """Cheap status for the container health check: never builds a page or a session."""
+        with self.lock:
+            running = sum(owner is not None for owner in self.slots)
+            queued = len(self.queue)
+        writable = True
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            probe = self.root / f".health-{uuid.uuid4().hex[:8]}"
+            probe.write_bytes(b"ok")
+            probe.unlink()
+        except OSError:
+            writable = False
+        free = shutil.disk_usage(self.root).free if self.root.exists() else None
+        return {"ok": writable, "recordings_writable": writable,
+                "free_gb": None if free is None else round(free/1e9, 1),
+                "running_flights": running, "max_flights": self.max_flights, "queued": queued}
 
     # Views --------------------------------------------------------------
     def spectated(self, session):

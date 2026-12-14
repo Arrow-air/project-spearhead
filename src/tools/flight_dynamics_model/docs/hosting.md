@@ -20,7 +20,11 @@ the Flight Deck under **Technical details**.
 
 The deploy call needs two repository secrets, `OPENSHIP_DEPLOY_HOOK_URL` and
 `OPENSHIP_DEPLOY_HOOK_TOKEN` (sent as `Authorization: Bearer`). While the URL is empty the step
-is skipped; if the hook answers with an error after three retries, the workflow fails.
+is skipped; a URL without a token, or any answer other than HTTP 2xx (redirects included) after
+three retries, fails the workflow. The image is already published at that point.
+
+The smoke test starts the image and requires `/healthz` to report writable recordings and the
+commit being built, and `/embed` to render.
 
 The iframe page is [`docs/simulator.mdx`](../../../../docs/simulator.mdx) in this repository;
 the website imports it with the other Spearhead docs. Nothing in the website repository needs
@@ -54,16 +58,29 @@ docker run --rm -p 8080:8080 -e MAX_FLIGHTS=2 flight-deck
 | Variable | Default | Meaning |
 |---|---|---|
 | `MAX_FLIGHTS` | 1 | Flights that run at the same time. Each needs about one CPU core |
-| `MAX_FLIGHT_MINUTES` | 15 | Wall-clock limit per flight, startup included |
+| `MAX_FLIGHT_MINUTES` | 25 | Wall-clock limit per flight, startup included |
 | `IDLE_STOP_SECONDS` | 60 | A flight stops this long after its page is closed |
 | `KEEP_RECORDINGS_HOURS` | 168 | Visitor recordings older than this are deleted |
 | `RECORDINGS_MAX_GB` | 5 | Beyond this total, the oldest visitor recordings are deleted |
+| `MIN_FREE_GB` | 2 | No new flight starts while the recordings disk has less free space |
 | `FLIGHT_DECK_STORAGE_SECRET` | random per start | Signs the visitor cookie; set it so visitors keep their session across restarts |
 
-Recordings are written to `/data/flight-deck`; a 60 s flight writes about 60 MB. Mount a volume
-there to keep them across restarts; each visitor sees only their own recordings. The server
-checks the two recording limits at start and every 10 minutes and deletes the oldest
-recordings first; a recording that is flying or open on a page is kept.
+`MAX_FLIGHT_MINUTES`, `KEEP_RECORDINGS_HOURS`, `RECORDINGS_MAX_GB` and `MIN_FREE_GB` take a
+positive number or `off`; zero, negative and non-numeric values stop the server at start. The
+25 min default leaves room for a 600 s flight at 0.73× real time plus startup.
+
+Recordings are written to `/data/flight-deck`; a 60 s flight writes about 60 MB, and a flight
+is at most 600 s. Mount a volume there to keep them across restarts; each visitor sees only
+their own recordings. The server applies the recording limits at start, after every flight
+and every 10 minutes, oldest recordings first. It keeps a recording that is flying, or
+finished and shown on a page seen in the last 5 minutes, so the total can exceed
+`RECORDINGS_MAX_GB` by the recordings in use (logged as a warning). Side files of a flight
+that failed before writing a recording are deleted after an hour. A recording that cannot be
+deleted is logged and kept intact, and cleanup errors are logged and retried after a minute.
+
+`/healthz` returns the firmware, model commit, running and queued flights, free disk space and
+whether recordings can be written (HTTP 503 if not). The image's health check uses it; it never
+creates a visitor session.
 
 ## Public mode
 
@@ -83,8 +100,9 @@ Concurrent flights use separate port blocks (FDM, MAVLink and RC input ports off
 slot), so firmware instances never share a port.
 
 An open page refreshes ten times a second while a flight runs, launches or waits in the queue,
-and once a second otherwise; the flight data behind it is copied once per change. An open page
-showing a finished flight costs about 0.004 of a 2.3 GHz core.
+and once a second otherwise; the flight data behind it is copied once per change, and the list
+of recorded flights is read from disk at most every 5 s (and when a flight starts or ends). An
+open page showing a finished flight costs about 0.004 of a 2.3 GHz core.
 
 ## Server
 

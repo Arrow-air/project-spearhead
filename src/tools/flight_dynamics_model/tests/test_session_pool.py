@@ -25,8 +25,14 @@ class FakeManager:
         self.started = []
         self.error = None
         self.observer = None
+        self.fail_start = None
+
+    def report_error(self, message):
+        self.error = message
 
     def start_configured(self, setup):
+        if self.fail_start:
+            raise RuntimeError(self.fail_start)
         self.process = FakeProcess()
         self.started.append((setup.scenario, self.port, self.mavlink_port, self.rc_in_port))
         return self.root / f"run-{len(self.started)}"
@@ -41,7 +47,7 @@ class FakeManager:
     def snapshot(self, *, include_history=True):
         active = self.process is not None and self.process.returncode is None
         return {"active": active, "run_id": len(self.started) or None, "status": "FLYING" if active else "READY",
-                "notifications": []}
+                "notifications": [], "error": self.error}
 
     def set_mode(self, mode):
         return mode
@@ -215,3 +221,169 @@ def test_local_pool_never_prunes(tmp_path):
     local = pool(tmp_path, shared=True, max_flights=1, recordings_max_age_s=1)
     run = _recording(tmp_path / "visitors" / "abc", "run-1", age_s=100, size=1, now=now)
     assert local.prune_recordings(now=now) == [] and run.exists()
+
+
+class Observer:
+    def __init__(self, directory):
+        self.directory = directory
+
+
+def test_visitor_managers_share_the_pool_recordings_lock(tmp_path):
+    hosted = pool(tmp_path)
+    assert hosted.session("a").manager.recordings_lock is hosted.recordings_lock
+
+
+def test_recording_opened_while_cleanup_runs_is_kept(tmp_path):
+    import threading
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_age_s=3600)
+    owner = tmp_path / "visitors" / "abc"
+    run = _recording(owner, "run-1", age_s=7200, size=10, now=now)
+    viewer = hosted.session("viewer")
+    removed = []
+    with hosted.recordings_lock:  # A visitor is opening the recording (SITLManager.load_completed).
+        cleanup = threading.Thread(target=lambda: removed.extend(hosted.prune_recordings(now=now)))
+        cleanup.start()
+        cleanup.join(.3)
+        assert cleanup.is_alive()  # Cleanup waits for the opening to finish.
+        viewer.manager.observer = Observer(run)
+    cleanup.join(5)
+    assert removed == [] and run.exists() and (owner / "run-1.session.json").exists()
+
+
+def test_recording_on_a_page_closed_long_ago_is_no_longer_protected(tmp_path):
+    now, clock = 1_800_000_000.0, Clock()
+    hosted = pool(tmp_path, recordings_max_age_s=3600, page_open_s=300, clock=clock)
+    run = _recording(tmp_path / "visitors" / "abc", "run-1", age_s=7200, size=10, now=now)
+    hosted.session("viewer").manager.observer = Observer(run)
+    clock.t = 100
+    assert hosted.prune_recordings(now=now) == []
+    clock.t = 400
+    assert hosted.prune_recordings(now=now) == ["run-1"]
+
+
+def test_failed_delete_keeps_the_recording_and_its_files(tmp_path, monkeypatch, capsys):
+    import os
+    from spearhead.gui import session_pool
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_bytes=2500)
+    owner = tmp_path / "visitors" / "abc"
+    runs = [_recording(owner, f"run-{i}", age_s=400 - 100*i, size=1000, now=now) for i in (1, 2, 3)]
+    real_rename = os.rename
+    def rename(source, target):
+        if str(source) == str(runs[0]):
+            raise PermissionError(13, "Permission denied")
+        return real_rename(source, target)
+    monkeypatch.setattr(session_pool.os, "rename", rename)
+    assert hosted.prune_recordings(now=now) == ["run-2"]  # run-1 still counts towards the total
+    assert runs[0].exists() and (owner / "run-1.session.json").exists() and (owner / "run-1.console.log").exists()
+    assert not runs[1].exists() and runs[2].exists()
+    assert "could not remove recording run-1" in capsys.readouterr().out
+
+
+def test_side_files_of_runs_that_never_started_are_removed_later(tmp_path):
+    import os
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_age_s=30*24*3600, orphan_after_s=3600)
+    owner = tmp_path / "visitors" / "abc"
+    owner.mkdir(parents=True)
+    for name, age in [("old", 7200), ("new", 60)]:
+        for suffix in (".setup.yaml", ".session.json", ".console.log"):
+            path = owner / f"run-{name}{suffix}"
+            path.write_text("x")
+            os.utime(path, (now - age, now - age))
+    assert hosted.prune_recordings(now=now) == ["run-old"]
+    assert sorted(path.name for path in owner.iterdir()) == [
+        "run-new.console.log", "run-new.session.json", "run-new.setup.yaml"]
+
+
+def test_over_limit_warning_names_recordings_kept_in_use(tmp_path, capsys):
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_bytes=500)
+    run = _recording(tmp_path / "visitors" / "abc", "run-1", age_s=100, size=1000, now=now)
+    hosted.session("viewer").manager.observer = Observer(run)
+    assert hosted.prune_recordings(now=now) == []
+    assert "above the 0 MB limit" in capsys.readouterr().out
+
+
+def test_queued_flight_that_cannot_start_reports_on_its_page(tmp_path):
+    hosted = pool(tmp_path, max_flights=1)
+    a, b = hosted.session("a"), hosted.session("b")
+    a.start_configured(SETUP)
+    with pytest.raises(QueuedError):
+        b.start_configured(SETUP)
+    b.manager.fail_start = "No such file or directory: arduplane"
+    a.manager.finish()
+    hosted.tick()
+    assert hosted.queue == [] and b.snapshot()["error"] == "No such file or directory: arduplane"
+
+
+def test_low_disk_space_refuses_new_flights_and_requests_cleanup(tmp_path, monkeypatch):
+    import collections
+    from spearhead.gui import session_pool
+    hosted = pool(tmp_path, min_free_bytes=2_000_000_000)
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setattr(session_pool.shutil, "disk_usage", lambda path: usage(10, 9, 1_000_000_000))
+    with pytest.raises(RuntimeError, match="low on disk space"):
+        hosted.session("a").start_configured(SETUP)
+    assert hosted._prune_request.is_set()
+    monkeypatch.setattr(session_pool.shutil, "disk_usage", lambda path: usage(10, 5, 5_000_000_000))
+    hosted.session("a").start_configured(SETUP)
+
+
+def test_finished_flight_requests_cleanup(tmp_path):
+    hosted = pool(tmp_path)
+    a = hosted.session("a")
+    a.start_configured(SETUP)
+    hosted.tick()
+    assert not hosted._prune_request.is_set()
+    a.manager.finish()
+    hosted.tick()
+    assert hosted._prune_request.is_set()
+
+
+def test_failed_cleanup_is_logged_and_retried(tmp_path, capsys):
+    import time as _time
+    hosted = pool(tmp_path, recordings_max_age_s=3600, prune_every_s=600)
+    calls = []
+    def broken(now=None):
+        calls.append(1)
+        raise OSError("disk went away")
+    hosted.prune_recordings = broken
+    hosted.start_housekeeping(interval_s=.05)
+    for _ in range(100):
+        if calls:
+            break
+        _time.sleep(.02)
+    hosted.close()
+    hosted._prune_thread.join(2)
+    output = capsys.readouterr().out
+    assert calls and "recording cleanup failed; retrying in 60 s" in output and "disk went away" in output
+
+
+def test_health_reports_flights_and_writable_recordings(tmp_path, monkeypatch):
+    from pathlib import Path
+    hosted = pool(tmp_path, max_flights=1)
+    hosted.session("a").start_configured(SETUP)
+    with pytest.raises(QueuedError):
+        hosted.session("b").start_configured(SETUP)
+    status = hosted.health()
+    assert status["ok"] and status["running_flights"] == 1 and status["queued"] == 1
+    def read_only(self, data):
+        raise PermissionError(13, "Read-only file system")
+    monkeypatch.setattr(Path, "write_bytes", read_only)
+    assert hosted.health()["ok"] is False
+    assert len(hosted.sessions) == 2  # The check never creates a visitor session.
+
+
+@pytest.mark.parametrize("text,value", [("168", 168.0), ("0.5", 0.5), ("off", None), ("OFF", None)])
+def test_limit_options_accept_positive_numbers_or_off(text, value):
+    from spearhead.gui.app import build_parser
+    assert build_parser().parse_args(["--keep-recordings-hours", text]).keep_recordings_hours == value
+
+
+@pytest.mark.parametrize("text", ["0", "-1", "nan", "inf", "", "five"])
+def test_limit_options_reject_zero_negative_and_non_numbers(text):
+    from spearhead.gui.app import build_parser
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--recordings-max-gb", text])

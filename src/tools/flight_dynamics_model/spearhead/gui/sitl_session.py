@@ -234,6 +234,11 @@ class SITLManager:
         self.rc_in_port = rc_in_port
         self.process = self.worker = self.observer = None
         self.lock = threading.RLock()
+        # A hosted FlightPool replaces this with its own lock, which its recording
+        # cleanup also holds; see FlightPool.prune_recordings.
+        self.recordings_lock = threading.RLock()
+        self._recordings = None  # (time listed, {run id: label}); see completed_runs
+        self._labels = {}
         self.stopped = False
         self.error = None
         self.pending_command = None
@@ -314,6 +319,7 @@ class SITLManager:
                                                 stdout=log, stderr=subprocess.STDOUT,
                                                 start_new_session=True)
             self.cached = self.observer.snapshot(active=True)
+            self.invalidate_recordings()
             self.worker = threading.Thread(target=self._watch, daemon=True)
             self.worker.start()
             return directory
@@ -341,6 +347,7 @@ class SITLManager:
                         self.cached["command"] = deepcopy(self.pending_command)
                         self._snapshot_copies = {}
                 if not active:
+                    self.invalidate_recordings()  # The finished run now has a report.
                     return
                 time.sleep(.1)
         except Exception as exc:
@@ -351,6 +358,12 @@ class SITLManager:
             self.stop()
             with self.lock:
                 self.cached = self.observer.snapshot(active=False, stopped=True, error=self.error)
+
+    def report_error(self, message):
+        """Show an error on the page without a run (e.g. a queued flight that could not start)."""
+        with self.lock:
+            self.error = message
+            self.cached = {**self.cached, "error": message, "status": "ERROR"}
 
     def _console_error(self):
         path = self.root / (self.observer.directory.name+".console.log")
@@ -418,17 +431,38 @@ class SITLManager:
                 for path in sorted(root.glob("*/report.json"), reverse=True)
                 if path.parent.resolve().parent == root.resolve()}
 
-    def completed_runs(self):
-        return {key: recording_label(key, directory) for key, directory in self._recording_paths().items()}
+    def invalidate_recordings(self):
+        self._recordings = None
+
+    def completed_runs(self, max_age_s=5.0):
+        """Run id -> label of the finished recordings.
+
+        The page asks on every refresh, so the list is kept for ``max_age_s``
+        (runs started or finished here, and cleanup, refresh it at once) and
+        each label is read from its manifest only once.
+        """
+        cached = self._recordings
+        if cached is not None and time.monotonic() - cached[0] < max_age_s:
+            return dict(cached[1])
+        paths = self._recording_paths()
+        labels = {}
+        for key, directory in paths.items():
+            if (key, directory) not in self._labels:
+                self._labels[(key, directory)] = recording_label(key, directory)
+            labels[key] = self._labels[(key, directory)]
+        self._labels = {(key, directory): self._labels[(key, directory)] for key, directory in paths.items()}
+        self._recordings = (time.monotonic(), labels)
+        return dict(labels)
 
     def load_completed(self, run_id):
         """Passively view a finished managed session or local CLI diagnostic."""
-        with self.lock:
+        with self.recordings_lock, self.lock:
             if self.process is not None and self.process.poll() is None:
                 raise RuntimeError("Stop the active run before opening a recording")
             directory = self._recording_paths().get(run_id)
             if directory is None:
-                raise ValueError("Unknown recorded SITL run")
+                self.invalidate_recordings()
+                raise ValueError("Unknown recorded SITL run; it may have been removed")
             observer = RunObserver(directory)
             while True:
                 observer.poll()

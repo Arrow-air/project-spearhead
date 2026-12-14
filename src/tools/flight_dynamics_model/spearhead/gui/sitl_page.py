@@ -480,6 +480,17 @@ def sitl_figures(snapshot):
 MODEL_VERSION = os.environ.get("FLIGHT_DECK_VERSION", "") if os.environ.get("FLIGHT_DECK_VERSION") != "unknown" else ""
 
 
+def recording_versions(manifest):
+    """Firmware and model version labels of the flight shown: the recording's own when it has them."""
+    manifest = manifest or {}
+    firmware = manifest.get("firmware")
+    tag = (firmware.get("tag") if isinstance(firmware, dict) else None) or (manifest.get("config") or {}).get("firmware")
+    firmware_text = f"ArduPlane {tag.removeprefix('Plane-')}" if tag else f"ArduPlane {FIRMWARE_VERSION}"
+    commit = manifest.get("fdm_commit") if manifest else MODEL_VERSION
+    model_text = commit[:7] if commit and commit != "unknown" else ""
+    return firmware_text, model_text
+
+
 def visitor_id(pool):
     """Session key: one shared session locally, one per browser on a hosted server."""
     if getattr(pool, "shared", True):
@@ -595,7 +606,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         start = ui.button("Start flight", icon="play_arrow")
                         ui.space()
                         ui.label("Startup runs before the flight clock begins.").classes("fd-muted text-xs")
-                        info_note(ui, "Flight timing information", "Startup usually takes 1–2 minutes before the flight clock starts. Flight duration is simulated time; real time depends on computer speed. Closing this tab keeps the simulator running. Stop flight ends the run.")
+                        info_note(ui, "Flight timing information", "Startup usually takes 1–2 minutes before the flight clock starts. Flight duration is simulated time; real time depends on computer speed. " + ("Your flight stops shortly after you close this page. Stop flight ends it at once." if public else "Closing this tab keeps the simulator running. Stop flight ends the run."))
                     setup_error = ui.label("").classes("text-amber-200 text-sm").props('role="status"')
             with ui.row().classes("w-full fd-startup items-center gap-3 p-3") as startup_panel:
                 ui.spinner(size="24px", color="light-blue-3")
@@ -1062,9 +1073,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             status.text = view["status"]
             manifest = view.get("manifest") or {}
             displayed_aircraft = manifest.get("aircraft") or current_models[aircraft.value]
-            aircraft_readout.text = f"ArduPlane {FIRMWARE_VERSION} · October AeroDB · Provisional simulation"
-            if MODEL_VERSION:
-                aircraft_readout.text += f" · Model {MODEL_VERSION[:7]}"
+            firmware_text, model_text = recording_versions(manifest)
+            aircraft_readout.text = f"{firmware_text} · October AeroDB · Provisional simulation"
+            if model_text:
+                aircraft_readout.text += f" · Model {model_text}"
             if manifest:
                 aircraft_readout.text += " · Displaying " + manifest.get("aircraft", {}).get("label", "recorded aircraft")
             aircraft_readout.text += " · " + displayed_aircraft.get("aero_database_version", "version unknown")

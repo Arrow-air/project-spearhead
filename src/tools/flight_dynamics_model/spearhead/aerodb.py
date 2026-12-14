@@ -215,7 +215,7 @@ class AeroDatabase:
         # Scalar fast path used every physics step. RegularGridInterpolator spends
         # most of a single-point call validating input, so the same bilinear formula
         # is evaluated here directly on Python floats, in the order scipy's
-        # evaluate_linear_2d uses (identical results; see test_aerodb_fast_path).
+        # evaluate_linear_2d uses (bit-identical on x86-64; see test_fastmath).
         fast = self.alpha_grid_deg.size >= 2 and self.beta_grid_deg.size >= 2
         object.__setattr__(self, "_fast", None if not fast else (
             self.alpha_grid_deg.astype(float).tolist(),

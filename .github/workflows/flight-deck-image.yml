@@ -79,8 +79,11 @@ jobs:
         run: |
           docker run -d --name flight-deck -p 8080:8080 flight-deck:ci
           for attempt in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8080/embed > /dev/null; then
-              echo "Flight Deck answered after ${attempt} attempts"
+            if health=$(curl -fsS http://127.0.0.1:8080/healthz); then
+              echo "Flight Deck answered after ${attempt} attempts: ${health}"
+              # The page renders, recordings are writable and the image reports this commit.
+              curl -fsS http://127.0.0.1:8080/embed > /dev/null
+              echo "${health}" | jq -e --arg sha "${{ github.sha }}" '.ok and .model == $sha'
               docker rm -f flight-deck
               exit 0
             fi
@@ -121,5 +124,15 @@ jobs:
             echo "OPENSHIP_DEPLOY_HOOK_URL is not set; skipping the deploy call"
             exit 0
           fi
-          curl --fail-with-body --silent --show-error --max-time 60 --retry 3 --retry-all-errors \
-            --request POST --header "Authorization: Bearer $DEPLOY_HOOK_TOKEN" "$DEPLOY_HOOK_URL"
+          if [ -z "$DEPLOY_HOOK_TOKEN" ]; then
+            echo "::error::OPENSHIP_DEPLOY_HOOK_URL is set but OPENSHIP_DEPLOY_HOOK_TOKEN is empty"
+            exit 1
+          fi
+          status=$(curl --silent --show-error --max-time 60 --retry 3 --retry-all-errors \
+            --output response.txt --write-out '%{http_code}' \
+            --request POST --header "Authorization: Bearer $DEPLOY_HOOK_TOKEN" "$DEPLOY_HOOK_URL")
+          cat response.txt; echo
+          case "$status" in
+            2??) echo "Deploy hook accepted the update (HTTP $status)" ;;
+            *) echo "::error::Deploy hook answered HTTP $status"; exit 1 ;;
+          esac

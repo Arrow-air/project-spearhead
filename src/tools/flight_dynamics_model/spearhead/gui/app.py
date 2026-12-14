@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -1728,6 +1730,15 @@ def create_app() -> None:
     if _flight_pool is None:
         _flight_pool = FlightPool(shared=True) if _sitl_manager is None else _shared_pool(_sitl_manager)
     register_sitl_page(ui, _flight_pool, _render_page_shell, public=_public)
+
+    @nicegui_app.get("/healthz")
+    def healthz():
+        from fastapi.responses import JSONResponse
+        from ..sitl import FIRMWARE_TAG
+        status = _flight_pool.health()
+        status.update(firmware=FIRMWARE_TAG, model=os.environ.get("FLIGHT_DECK_VERSION") or None)
+        return JSONResponse(status, status_code=200 if status["ok"] else 503)
+
     _flight_pool.start_housekeeping()
     async def close_sitl():
         import asyncio
@@ -1758,9 +1769,9 @@ def _shared_pool(manager):
 
 def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool = False, show: bool = True,
             sitl_binary=None, sitl_python=None, sitl_port=19602, sitl_mavlink_port=16360,
-            public: bool = False, max_flights: int = 1, max_flight_minutes: float = 15,
+            public: bool = False, max_flights: int = 1, max_flight_minutes: float = 25,
             idle_stop_s: float = 60, recordings_root=None, keep_recordings_hours: float | None = None,
-            recordings_max_gb: float | None = None) -> None:
+            recordings_max_gb: float | None = None, min_free_gb: float | None = None) -> None:
     """Run the NiceGUI app.
 
     ``public=True`` is for a hosted server: one session per browser, at most
@@ -1768,8 +1779,13 @@ def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool 
     ``max_flight_minutes`` of wall time or ``idle_stop_s`` after their page
     closes, no aircraft-log comparison and only the Flight Deck page. Visitor
     recordings older than ``keep_recordings_hours`` or beyond ``recordings_max_gb``
-    in total are deleted, oldest first.
+    in total are deleted, oldest first, and no flight starts while the disk has
+    less than ``min_free_gb`` free. ``None`` turns a limit off.
     """
+    for name, value in [("max_flight_minutes", max_flight_minutes), ("keep_recordings_hours", keep_recordings_hours),
+                        ("recordings_max_gb", recordings_max_gb), ("min_free_gb", min_free_gb)]:
+        if value is not None and not (math.isfinite(value) and value > 0):
+            raise RuntimeError(f"{name} must be a positive number (or off), not {value}")
     ui = _require_nicegui()
     global _flight_pool, _public
     from .session_pool import FlightPool
@@ -1778,10 +1794,11 @@ def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool 
         _flight_pool = FlightPool(shared=not public, max_flights=max_flights if public else 1,
                                   binary=sitl_binary, python=sitl_python, root=recordings_root,
                                   port=sitl_port, mavlink_port=sitl_mavlink_port,
-                                  max_flight_wall_s=60*max_flight_minutes if public else None,
+                                  max_flight_wall_s=60*max_flight_minutes if public and max_flight_minutes else None,
                                   idle_stop_s=idle_stop_s if public else None,
                                   recordings_max_age_s=None if keep_recordings_hours is None else 3600*keep_recordings_hours,
-                                  recordings_max_bytes=None if recordings_max_gb is None else int(1e9*recordings_max_gb))
+                                  recordings_max_bytes=None if recordings_max_gb is None else int(1e9*recordings_max_gb),
+                                  min_free_bytes=None if min_free_gb is None else int(1e9*min_free_gb))
     create_app()
     options = {}
     if public:
@@ -1807,12 +1824,30 @@ def build_parser() -> argparse.ArgumentParser:
     hosted.add_argument("--public", action="store_true",
                         help="hosted mode: a session per browser, a flight queue, no log comparison, Flight Deck only")
     hosted.add_argument("--max-flights", type=int, default=1, help="flights that may run at once (about one CPU core each)")
-    hosted.add_argument("--max-flight-minutes", type=float, default=15, help="wall-clock limit per flight, startup included")
+    hosted.add_argument("--max-flight-minutes", type=positive_or_off, default=25,
+                        help="wall-clock limit per flight, startup included (or 'off')")
     hosted.add_argument("--idle-stop-seconds", type=float, default=60, help="stop a flight this long after its page closes")
     hosted.add_argument("--recordings-root", help="where flights are recorded (default .sitl/flight-deck)")
-    hosted.add_argument("--keep-recordings-hours", type=float, help="hosted mode: delete visitor recordings older than this")
-    hosted.add_argument("--recordings-max-gb", type=float, help="hosted mode: delete the oldest visitor recordings beyond this total")
+    hosted.add_argument("--keep-recordings-hours", type=positive_or_off,
+                        help="hosted mode: delete visitor recordings older than this (or 'off')")
+    hosted.add_argument("--recordings-max-gb", type=positive_or_off,
+                        help="hosted mode: delete the oldest visitor recordings beyond this total (or 'off')")
+    hosted.add_argument("--min-free-gb", type=positive_or_off,
+                        help="hosted mode: refuse new flights while the recordings disk has less free (or 'off')")
     return parser
+
+
+def positive_or_off(text):
+    """A positive, finite number, or 'off' (None) to turn the limit off."""
+    if text.strip().lower() == "off":
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a positive number or 'off', not {text!r}") from None
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"expected a positive number or 'off', not {text!r}")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1826,7 +1861,7 @@ def main(argv: list[str] | None = None) -> int:
                 public=args.public, max_flights=args.max_flights,
                 max_flight_minutes=args.max_flight_minutes, idle_stop_s=args.idle_stop_seconds,
                 recordings_root=args.recordings_root, keep_recordings_hours=args.keep_recordings_hours,
-                recordings_max_gb=args.recordings_max_gb)
+                recordings_max_gb=args.recordings_max_gb, min_free_gb=args.min_free_gb)
     except RuntimeError as exc:
         parser.exit(1, f"{exc}\n")
     return 0

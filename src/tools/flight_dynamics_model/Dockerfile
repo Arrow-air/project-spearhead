@@ -38,10 +38,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OPENBLAS_NUM_THREADS=1 \
     PYTHONPATH=/repo/src/tools/flight_dynamics_model \
     MAX_FLIGHTS=1 \
-    MAX_FLIGHT_MINUTES=15 \
+    MAX_FLIGHT_MINUTES=25 \
     IDLE_STOP_SECONDS=60 \
     KEEP_RECORDINGS_HOURS=168 \
-    RECORDINGS_MAX_GB=5
+    RECORDINGS_MAX_GB=5 \
+    MIN_FREE_GB=2
 WORKDIR /repo/src/tools/flight_dynamics_model
 COPY src/tools/flight_dynamics_model/requirements.txt src/tools/flight_dynamics_model/requirements-gui.txt \
      src/tools/flight_dynamics_model/requirements-sitl.txt ./
@@ -62,9 +63,10 @@ USER flightdeck
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/embed', timeout=4)"
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4)"
 CMD ["sh", "-c", "exec python -m spearhead.gui --host 0.0.0.0 --port 8080 --no-show --public \
   --sitl-binary .sitl/arduplane --recordings-root /data/flight-deck \
   --max-flights \"$MAX_FLIGHTS\" --max-flight-minutes \"$MAX_FLIGHT_MINUTES\" \
   --idle-stop-seconds \"$IDLE_STOP_SECONDS\" \
-  --keep-recordings-hours \"$KEEP_RECORDINGS_HOURS\" --recordings-max-gb \"$RECORDINGS_MAX_GB\""]
+  --keep-recordings-hours \"$KEEP_RECORDINGS_HOURS\" --recordings-max-gb \"$RECORDINGS_MAX_GB\" \
+  --min-free-gb \"$MIN_FREE_GB\""]

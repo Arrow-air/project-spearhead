@@ -399,3 +399,84 @@ def test_snapshot_is_copied_once_per_change(tmp_path):
     assert manager.snapshot()["status"] == "FAILED"            # a new view is copied again
     trimmed = manager.snapshot(include_history=False)
     assert trimmed["estimates"] == [] and trimmed["history"] == [{"time_s": 1.0}]
+
+
+def test_opening_a_recording_waits_for_recording_cleanup(tmp_path):
+    import threading
+    manager = SITLManager(root=tmp_path)
+    errors = []
+    def open_recording():
+        try:
+            manager.load_completed("missing")
+        except ValueError as exc:
+            errors.append(str(exc))
+    with manager.recordings_lock:  # Held by FlightPool.prune_recordings while it moves a run.
+        opener = threading.Thread(target=open_recording)
+        opener.start()
+        opener.join(.3)
+        assert opener.is_alive()
+    opener.join(5)
+    assert errors and "may have been removed" in errors[0]
+
+
+def test_queued_start_error_reaches_the_page_snapshot(tmp_path):
+    manager = SITLManager(root=tmp_path)
+    manager.snapshot()
+    manager.report_error("No such file or directory")
+    view = manager.snapshot()
+    assert view["error"] == "No such file or directory" and view["status"] == "ERROR"
+
+
+def _finished_recording(root, name, aircraft="pt15"):
+    directory = root / name
+    directory.mkdir(parents=True)
+    (directory / "manifest.json").write_text(json.dumps({"aircraft": {"id": aircraft}}))
+    (directory / "report.json").write_text("{}")
+    return directory
+
+
+def test_recording_list_is_cached_and_labels_read_once(tmp_path, monkeypatch):
+    from spearhead.gui import sitl_session
+    calls = []
+    real_label = sitl_session.recording_label
+    monkeypatch.setattr(sitl_session, "recording_label", lambda key, directory: calls.append(key) or real_label(key, directory))
+    manager = SITLManager(root=tmp_path)
+    _finished_recording(tmp_path, "run-1")
+    assert list(manager.completed_runs()) == ["run-1"]
+    _finished_recording(tmp_path, "run-2")
+    assert list(manager.completed_runs()) == ["run-1"]  # Within the cache window.
+    manager.invalidate_recordings()
+    assert sorted(manager.completed_runs()) == ["run-1", "run-2"]
+    assert sorted(manager.completed_runs(max_age_s=0)) == ["run-1", "run-2"]
+    assert sorted(calls) == ["run-1", "run-2"]  # Each manifest read once.
+
+
+def test_recording_shows_its_own_firmware_and_model_versions():
+    from spearhead.gui.sitl_page import recording_versions
+    from spearhead.sitl import FIRMWARE_VERSION
+    old = {"firmware": {"tag": "Plane-4.7.1"}, "config": {"firmware": "Plane-4.7.1"}, "fdm_commit": "562d2ca7f6dfd133"}
+    assert recording_versions(old) == ("ArduPlane 4.7.1", "562d2ca")
+    assert recording_versions({"config": {"firmware": "Plane-4.7.3"}, "fdm_commit": "unknown"}) == ("ArduPlane 4.7.3", "")
+    assert recording_versions(None)[0] == f"ArduPlane {FIRMWARE_VERSION}"
+
+
+def test_page_helpers_do_not_modify_the_shared_snapshot(tmp_path):
+    from spearhead.gui.sitl_page import arming_badge, flight_story, startup_activity, transition_metrics
+    directory = tmp_path / "saved"
+    directory.mkdir()
+    for t in range(1, 40):
+        row = truth(t/10, hold=t < 5)
+        row["state"][3:6] = [20, 0, 2]
+        append(directory / "truth.jsonl", row)
+    (directory / "manifest.json").write_text(json.dumps({
+        "config": {"firmware": "Plane-4.7.3", "aerodynamics": "tail_update_2026_10_07"},
+        "parameter_overlay": {"PTCH_TRIM_DEG": 0}, "trim_control": {"de": 0},
+        "control_model": {"assumed_travel_deg": {"elevator": 20, "aileron": 20, "rudder": 20}}}))
+    (directory / "report.json").write_text('{"passed":true}')
+    manager = SITLManager(root=tmp_path)
+    manager.load_completed("saved")
+    for view in [manager.snapshot(), manager.snapshot(include_history=False)]:
+        before = json.dumps(view, sort_keys=True, default=str)
+        for helper in (arming_badge, startup_activity, flight_story, transition_metrics, sitl_figures):
+            helper(view)
+        assert json.dumps(view, sort_keys=True, default=str) == before
