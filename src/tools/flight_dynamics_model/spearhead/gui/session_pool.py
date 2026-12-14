@@ -15,6 +15,7 @@ from copy import deepcopy
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
@@ -24,6 +25,10 @@ import uuid
 from .sitl_session import SITLManager
 
 PORT_STRIDE = 20  # SITL serial ports use base-port .. base-port+14.
+# Only names the Flight Deck creates are ever deleted: a visitor folder is the
+# first 16 hex digits of a hash, a run is "YYYYmmdd-HHMMSS-<8 hex>" (SITLManager.start).
+VISITOR_FOLDER = re.compile(r"[0-9a-f]{16}")
+RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 
 
 def log(message):
@@ -272,9 +277,11 @@ class FlightPool:
 
     def _move_to_trash(self, trash, owner, run, members):
         """Move a run folder and its side files out of view; False if the folder could not move."""
+        folder = owner / run
+        if not RUN_ID.fullmatch(run) or folder.parent != owner or folder.resolve().parent != owner.resolve():
+            raise ValueError(f"refusing to delete {folder}: not a recording")
         target = trash / f"{owner.name}-{run}-{uuid.uuid4().hex[:6]}"
         target.mkdir(parents=True)
-        folder = owner / run
         if folder.is_dir():
             try:
                 os.rename(folder, target / run)
@@ -309,11 +316,13 @@ class FlightPool:
         wall_now = time.time() if now is None else now
         runs = []  # (last write, owner folder, run id, member paths, bytes, has folder)
         for owner in visitors.iterdir():
-            if not owner.is_dir():
+            if not owner.is_dir() or not VISITOR_FOLDER.fullmatch(owner.name):
                 continue
             groups = {}
             for path in owner.iterdir():
-                groups.setdefault(path.name.split(".", 1)[0], []).append(path)
+                run = path.name.split(".", 1)[0]
+                if RUN_ID.fullmatch(run):  # Anything else (hidden files, stray names) is left alone.
+                    groups.setdefault(run, []).append(path)
             for run, members in groups.items():
                 folder = owner / run
                 files = [path for path in members if path.is_file()]
@@ -352,7 +361,8 @@ class FlightPool:
                     invalidate()
         for owner in visitors.iterdir():
             try:
-                if owner.is_dir() and owner.resolve() not in live_roots and not any(owner.iterdir()):
+                if (VISITOR_FOLDER.fullmatch(owner.name) and owner.is_dir() and owner.resolve() not in live_roots
+                        and not any(owner.iterdir())):
                     owner.rmdir()
             except OSError:
                 pass  # A visitor started a flight meanwhile.

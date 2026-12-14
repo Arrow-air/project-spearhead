@@ -1,5 +1,6 @@
 """Hosted Flight Deck sessions: isolation, flight limit, queue and port blocks."""
 
+import os
 import pytest
 
 from spearhead.gui.flight_setup import FlightSetup
@@ -170,6 +171,13 @@ def test_visitor_cannot_start_two_flights(tmp_path):
         a.start_configured(SETUP)
 
 
+OWNER = "0123456789abcdef"  # Visitor folders are 16 hex digits.
+
+
+def run_id(n):
+    return f"20261214-12000{n}-0000000{n}"
+
+
 def _recording(owner_dir, name, age_s, size, now):
     import os
     run = owner_dir / name
@@ -185,9 +193,9 @@ def _recording(owner_dir, name, age_s, size, now):
 def test_old_recordings_are_pruned_with_their_files(tmp_path):
     now = 1_800_000_000.0
     hosted = pool(tmp_path, recordings_max_age_s=3600)
-    owner = tmp_path / "visitors" / "abc"
-    old = _recording(owner, "20261201-000000-old", age_s=7200, size=10, now=now)
-    fresh = _recording(owner, "20261211-000000-new", age_s=60, size=10, now=now)
+    owner = tmp_path / "visitors" / OWNER
+    old = _recording(owner, "20261201-000000-0000aaaa", age_s=7200, size=10, now=now)
+    fresh = _recording(owner, "20261211-000000-0000bbbb", age_s=60, size=10, now=now)
     assert hosted.prune_recordings(now=now) == [old.name]
     assert not old.exists() and not (owner / f"{old.name}.console.log").exists()
     assert fresh.exists() and (owner / f"{fresh.name}.session.json").exists()
@@ -196,10 +204,10 @@ def test_old_recordings_are_pruned_with_their_files(tmp_path):
 def test_size_limit_removes_oldest_first_and_keeps_runs_in_use(tmp_path):
     now = 1_800_000_000.0
     hosted = pool(tmp_path, recordings_max_bytes=2500)
-    owner = tmp_path / "visitors" / "abc"
-    oldest = _recording(owner, "run-1", age_s=300, size=1000, now=now)
-    middle = _recording(owner, "run-2", age_s=200, size=1000, now=now)
-    newest = _recording(owner, "run-3", age_s=100, size=1000, now=now)
+    owner = tmp_path / "visitors" / OWNER
+    oldest = _recording(owner, run_id(1), age_s=300, size=1000, now=now)
+    middle = _recording(owner, run_id(2), age_s=200, size=1000, now=now)
+    newest = _recording(owner, run_id(3), age_s=100, size=1000, now=now)
     session = hosted.session("viewer")
     session.manager.observer = type("Observer", (), {"directory": oldest})()  # open on a page
     removed = hosted.prune_recordings(now=now)
@@ -210,8 +218,8 @@ def test_size_limit_removes_oldest_first_and_keeps_runs_in_use(tmp_path):
 def test_empty_visitor_folders_are_removed(tmp_path):
     now = 1_800_000_000.0
     hosted = pool(tmp_path, recordings_max_age_s=10)
-    owner = tmp_path / "visitors" / "gone"
-    _recording(owner, "run-1", age_s=100, size=1, now=now)
+    owner = tmp_path / "visitors" / "fedcba9876543210"
+    _recording(owner, run_id(1), age_s=100, size=1, now=now)
     hosted.prune_recordings(now=now)
     assert not owner.exists()
 
@@ -219,7 +227,7 @@ def test_empty_visitor_folders_are_removed(tmp_path):
 def test_local_pool_never_prunes(tmp_path):
     now = 1_800_000_000.0
     local = pool(tmp_path, shared=True, max_flights=1, recordings_max_age_s=1)
-    run = _recording(tmp_path / "visitors" / "abc", "run-1", age_s=100, size=1, now=now)
+    run = _recording(tmp_path / "visitors" / OWNER, run_id(1), age_s=100, size=1, now=now)
     assert local.prune_recordings(now=now) == [] and run.exists()
 
 
@@ -237,8 +245,8 @@ def test_recording_opened_while_cleanup_runs_is_kept(tmp_path):
     import threading
     now = 1_800_000_000.0
     hosted = pool(tmp_path, recordings_max_age_s=3600)
-    owner = tmp_path / "visitors" / "abc"
-    run = _recording(owner, "run-1", age_s=7200, size=10, now=now)
+    owner = tmp_path / "visitors" / OWNER
+    run = _recording(owner, run_id(1), age_s=7200, size=10, now=now)
     viewer = hosted.session("viewer")
     removed = []
     with hosted.recordings_lock:  # A visitor is opening the recording (SITLManager.load_completed).
@@ -248,18 +256,18 @@ def test_recording_opened_while_cleanup_runs_is_kept(tmp_path):
         assert cleanup.is_alive()  # Cleanup waits for the opening to finish.
         viewer.manager.observer = Observer(run)
     cleanup.join(5)
-    assert removed == [] and run.exists() and (owner / "run-1.session.json").exists()
+    assert removed == [] and run.exists() and (owner / f"{run_id(1)}.session.json").exists()
 
 
 def test_recording_on_a_page_closed_long_ago_is_no_longer_protected(tmp_path):
     now, clock = 1_800_000_000.0, Clock()
     hosted = pool(tmp_path, recordings_max_age_s=3600, page_open_s=300, clock=clock)
-    run = _recording(tmp_path / "visitors" / "abc", "run-1", age_s=7200, size=10, now=now)
+    run = _recording(tmp_path / "visitors" / OWNER, run_id(1), age_s=7200, size=10, now=now)
     hosted.session("viewer").manager.observer = Observer(run)
     clock.t = 100
     assert hosted.prune_recordings(now=now) == []
     clock.t = 400
-    assert hosted.prune_recordings(now=now) == ["run-1"]
+    assert hosted.prune_recordings(now=now) == [run_id(1)]
 
 
 def test_failed_delete_keeps_the_recording_and_its_files(tmp_path, monkeypatch, capsys):
@@ -267,40 +275,40 @@ def test_failed_delete_keeps_the_recording_and_its_files(tmp_path, monkeypatch, 
     from spearhead.gui import session_pool
     now = 1_800_000_000.0
     hosted = pool(tmp_path, recordings_max_bytes=2500)
-    owner = tmp_path / "visitors" / "abc"
-    runs = [_recording(owner, f"run-{i}", age_s=400 - 100*i, size=1000, now=now) for i in (1, 2, 3)]
+    owner = tmp_path / "visitors" / OWNER
+    runs = [_recording(owner, run_id(i), age_s=400 - 100*i, size=1000, now=now) for i in (1, 2, 3)]
     real_rename = os.rename
     def rename(source, target):
         if str(source) == str(runs[0]):
             raise PermissionError(13, "Permission denied")
         return real_rename(source, target)
     monkeypatch.setattr(session_pool.os, "rename", rename)
-    assert hosted.prune_recordings(now=now) == ["run-2"]  # run-1 still counts towards the total
-    assert runs[0].exists() and (owner / "run-1.session.json").exists() and (owner / "run-1.console.log").exists()
+    assert hosted.prune_recordings(now=now) == [run_id(2)]  # run-1 still counts towards the total
+    assert runs[0].exists() and (owner / f"{run_id(1)}.session.json").exists() and (owner / f"{run_id(1)}.console.log").exists()
     assert not runs[1].exists() and runs[2].exists()
-    assert "could not remove recording run-1" in capsys.readouterr().out
+    assert f"could not remove recording {run_id(1)}" in capsys.readouterr().out
 
 
 def test_side_files_of_runs_that_never_started_are_removed_later(tmp_path):
     import os
     now = 1_800_000_000.0
     hosted = pool(tmp_path, recordings_max_age_s=30*24*3600, orphan_after_s=3600)
-    owner = tmp_path / "visitors" / "abc"
+    owner = tmp_path / "visitors" / OWNER
     owner.mkdir(parents=True)
-    for name, age in [("old", 7200), ("new", 60)]:
+    for name, age in [(run_id(1), 7200), (run_id(2), 60)]:
         for suffix in (".setup.yaml", ".session.json", ".console.log"):
-            path = owner / f"run-{name}{suffix}"
+            path = owner / f"{name}{suffix}"
             path.write_text("x")
             os.utime(path, (now - age, now - age))
-    assert hosted.prune_recordings(now=now) == ["run-old"]
+    assert hosted.prune_recordings(now=now) == [run_id(1)]
     assert sorted(path.name for path in owner.iterdir()) == [
-        "run-new.console.log", "run-new.session.json", "run-new.setup.yaml"]
+        f"{run_id(2)}.console.log", f"{run_id(2)}.session.json", f"{run_id(2)}.setup.yaml"]
 
 
 def test_over_limit_warning_names_recordings_kept_in_use(tmp_path, capsys):
     now = 1_800_000_000.0
     hosted = pool(tmp_path, recordings_max_bytes=500)
-    run = _recording(tmp_path / "visitors" / "abc", "run-1", age_s=100, size=1000, now=now)
+    run = _recording(tmp_path / "visitors" / OWNER, run_id(1), age_s=100, size=1000, now=now)
     hosted.session("viewer").manager.observer = Observer(run)
     assert hosted.prune_recordings(now=now) == []
     assert "above the 0 MB limit" in capsys.readouterr().out
@@ -387,3 +395,39 @@ def test_limit_options_reject_zero_negative_and_non_numbers(text):
     from spearhead.gui.app import build_parser
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--recordings-max-gb", text])
+
+
+def test_hidden_and_unknown_files_never_count_as_recordings(tmp_path):
+    now = 1_800_000_000.0
+    hosted = pool(tmp_path, recordings_max_bytes=500, recordings_max_age_s=3600)
+    owner = tmp_path / "visitors" / OWNER
+    run = _recording(owner, run_id(1), age_s=100, size=1000, now=now)
+    hosted.session("viewer").manager.observer = Observer(run)  # open on a page
+    for name in [".DS_Store", ".hidden", "notes.txt", "run-1", "20261214-120001-ZZZZ0001"]:
+        path = owner / name
+        path.write_text("x")
+        os.utime(path, (now - 7200, now - 7200))
+    stray = tmp_path / "visitors" / ".cache"
+    stray.mkdir()
+    old = _recording(stray, run_id(2), age_s=7200, size=10, now=now)
+    assert hosted.prune_recordings(now=now) == []
+    assert run.exists() and old.exists()
+    assert all((owner / name).exists() for name in [".DS_Store", ".hidden", "notes.txt", "run-1", "20261214-120001-ZZZZ0001"])
+
+
+def test_cleanup_recognises_the_names_the_flight_deck_creates():
+    from spearhead.gui.session_pool import RUN_ID, VISITOR_FOLDER
+    from spearhead.gui.sitl_session import new_run_id
+    assert RUN_ID.fullmatch(new_run_id())
+    hosted = FlightPool(shared=False, root="/tmp/flight-deck-names", manager_factory=FakeManager)
+    assert VISITOR_FOLDER.fullmatch(hosted.session("browser-id").root.name)
+
+
+def test_move_refuses_anything_but_a_recording_folder(tmp_path):
+    hosted = pool(tmp_path)
+    owner = tmp_path / "visitors" / OWNER
+    owner.mkdir(parents=True)
+    for run in ["", ".", "..", "../" + OWNER]:
+        with pytest.raises(ValueError, match="not a recording"):
+            hosted._move_to_trash(tmp_path / ".trash", owner, run, [])
+    assert owner.exists()

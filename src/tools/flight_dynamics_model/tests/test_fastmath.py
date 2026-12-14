@@ -1,8 +1,11 @@
 """The physics-step fast paths must give the same results as numpy/scipy.
 
 On x86-64 (the hosted server, CI and Docker) the results are bit-for-bit
-identical. Other platforms' numpy/scipy builds (e.g. Apple Silicon) may round
-the last bit differently, so there the lookups are checked to within 4 ulp.
+identical. Other platforms' numpy/scipy builds (e.g. Apple Silicon) round
+differently; there the lookups must agree to 1e-12 relative or 1e-14 absolute.
+Measured on Apple Silicon: at most 4.4e-16 absolute difference over 68,676
+aerodynamic coefficients (near-zero values differ by up to 51 ulp, so an ulp
+tolerance does not fit).
 """
 
 import platform
@@ -25,7 +28,7 @@ def assert_same(actual, expected):
     if BIT_EXACT:
         assert actual == expected
     else:
-        np.testing.assert_array_max_ulp(np.array(list(actual.values())), np.array(list(expected.values())), maxulp=4)
+        np.testing.assert_allclose(list(actual.values()), list(expected.values()), rtol=1e-12, atol=1e-14)
 
 
 def test_cross3_matches_numpy_bit_for_bit():

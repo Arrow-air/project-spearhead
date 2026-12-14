@@ -268,7 +268,7 @@ class SITLManager:
                 raise RuntimeError("A SITL run is already active")
             verify_firmware(self.binary)
             self.root.mkdir(parents=True, exist_ok=True)
-            directory = self.root / (time.strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:8])
+            directory = self.root / new_run_id()
             command = [self.python, "-m", "spearhead.sitl.flight",
                        scenario if scenario in ("manual", "elevator", "steps", "back_transition", "pitch_doublet", "roll_doublet", "yaw_doublet", "throttle_doublet") else "fbwa",
                        "--binary", str(self.binary), "--output", str(directory),
@@ -512,6 +512,11 @@ class SITLManager:
             self.worker.join(timeout=3)
 
     close = stop
+
+
+def new_run_id():
+    """A recording folder name: local start time and 8 random hex digits."""
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
 
 
 def recording_label(run_id, directory):
