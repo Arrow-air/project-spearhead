@@ -117,15 +117,19 @@ def test_observer_preserves_multiple_warnings_and_command_outcomes(tmp_path):
     assert len(observer.snapshot()["notifications"]) == 3
 
 
-def test_fast_display_snapshot_is_bounded_and_does_not_mutate_cached_history():
+def test_fast_display_snapshot_is_bounded_and_cannot_change_cached_history():
     manager = SITLManager()
-    manager.cached["history"] = [{"time_s": i, "state": [i]} for i in range(1000)]
+    # Observer history rows hold their numbers in tuples (RunObserver.poll).
+    manager.cached["history"] = [{"time_s": i, "state": (i,)} for i in range(1000)]
     manager.cached["estimates"] = [{"time_s": 1}]
     display = manager.snapshot(include_history=False)
     assert len(display["history"]) == 600 and not display["estimates"]
-    display["history"][-1]["state"][0] = -1
+    with pytest.raises(TypeError):
+        display["history"][-1]["state"][0] = -1
+    with pytest.raises(AttributeError):  # shared row sequences are tuples
+        display["history"].append({"time_s": -1})
     full = manager.snapshot()
-    assert len(full["history"]) == 1000 and full["history"][-1]["state"] == [999]
+    assert len(full["history"]) == 1000 and full["history"][-1]["state"] == (999,)
 
 
 def test_pinned_471_catalog_includes_every_user_mode_and_internal_status():

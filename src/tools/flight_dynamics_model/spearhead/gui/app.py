@@ -1800,12 +1800,23 @@ def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool 
                                   recordings_max_bytes=None if recordings_max_gb is None else int(1e9*recordings_max_gb),
                                   min_free_bytes=None if min_free_gb is None else int(1e9*min_free_gb))
     create_app()
+    # CPU-bound helpers (CG card, log comparison) run in worker processes. Forked
+    # workers inherit the server's open browser connections, which then never
+    # close: a browser reusing one waits forever (a reload or new page hangs).
+    # Spawned workers start clean.
+    from nicegui import run
+    run.process_pool_start_method = "spawn"
     options = {}
     if public:
         import os
         import secrets
         # Signs the browser-id cookie that keeps a visitor's session across reloads.
         options["storage_secret"] = os.environ.get("FLIGHT_DECK_STORAGE_SECRET") or secrets.token_hex(32)
+        # NiceGUI drops a page whose socket misses a ping for 2 s and reloads it
+        # 3 s later (defaults). On a busy shared server one slow page build would
+        # then reload every open page, and the reloads slow the server further.
+        # 15 s gives a 6 s ping timeout and keeps a page through short stalls.
+        options["reconnect_timeout"] = 15.0
     ui.run(title="Spearhead Flight Dynamics Model", host=host, port=port, reload=reload, show=show, **options)
 
 

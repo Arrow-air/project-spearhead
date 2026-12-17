@@ -386,19 +386,18 @@ def test_recordings_from_supported_firmware_open(tmp_path, firmware, opens):
             manager.load_completed("saved")
 
 
-def test_snapshot_is_copied_once_per_change(tmp_path):
+def test_snapshot_is_shared_per_change(tmp_path):
     manager = SITLManager(root=tmp_path)
     manager.cached = {**manager.cached, "history": [{"time_s": 1.0}], "status": "PASSED"}
     first, second = manager.snapshot(), manager.snapshot()
     assert first == second and first is not second            # own top-level dict per caller
-    assert first["history"] is second["history"]              # nested data copied once
-    assert first["history"] is not manager.cached["history"]  # and not the live object
+    assert first["history"] is second["history"]              # nested data shared, not copied
     first["status"] = "changed by a caller"
     assert manager.snapshot()["status"] == "PASSED"
     manager.cached = {**manager.cached, "status": "FAILED"}
     assert manager.snapshot()["status"] == "FAILED"            # a new view is copied again
     trimmed = manager.snapshot(include_history=False)
-    assert trimmed["estimates"] == [] and trimmed["history"] == [{"time_s": 1.0}]
+    assert trimmed["estimates"] == () and trimmed["history"] == ({"time_s": 1.0},)
 
 
 def test_opening_a_recording_waits_for_recording_cleanup(tmp_path):
@@ -480,3 +479,63 @@ def test_page_helpers_do_not_modify_the_shared_snapshot(tmp_path):
         for helper in (arming_badge, startup_activity, flight_story, transition_metrics, sitl_figures):
             helper(view)
         assert json.dumps(view, sort_keys=True, default=str) == before
+
+
+def test_observer_views_copy_row_lists_but_share_rows(tmp_path):
+    from spearhead.gui.sitl_session import RunObserver
+    directory = tmp_path / "live"
+    directory.mkdir()
+    for t in range(1, 4):
+        append(directory / "truth.jsonl", truth(t/10, hold=False))
+    observer = RunObserver(directory)
+    observer.poll()
+    first = observer.snapshot(active=True)
+    append(directory / "truth.jsonl", truth(.4, hold=False))
+    observer.poll()
+    second = observer.snapshot(active=True)
+    assert len(first["history"]) == 3 and len(second["history"]) == 4  # earlier views do not grow
+    assert first["history"][0] is second["history"][0]                  # rows are shared
+    assert first["truth"] is not second["truth"] and first["truth"] is not observer.latest
+
+
+def test_shared_flight_rows_are_read_only_but_serialize_and_copy(tmp_path):
+    import copy
+    import pickle
+    from spearhead.gui.sitl_session import FrozenRow, RunObserver
+    directory = tmp_path / "live"
+    directory.mkdir()
+    for t in range(1, 4):
+        append(directory / "truth.jsonl", truth(t/10, hold=False))
+    observer = RunObserver(directory)
+    observer.poll()
+    view = observer.snapshot(active=True)
+    row = view["history"][-1]
+    assert isinstance(row, FrozenRow) and isinstance(row["control"], FrozenRow)
+    for change in (lambda: row.__setitem__("time_s", 0), lambda: row.update(hold=True), lambda: row.pop("pwm"),
+                   lambda: row["control"].__setitem__("de", 1), lambda: row["state"].__setitem__(0, 1),
+                   lambda: view["history"].append(row)):
+        with pytest.raises((TypeError, AttributeError)):
+            change()
+    assert json.loads(json.dumps(view["history"]))[-1]["time_s"] == pytest.approx(.3)
+    assert copy.deepcopy(row) is row and pickle.loads(pickle.dumps(row)) == row
+    editable = dict(row)  # a page that needs a changed row copies it
+    editable["time_s"] = -1
+    assert row["time_s"] == pytest.approx(.3)
+
+
+def test_spectator_view_changes_never_reach_the_pilot(tmp_path):
+    from spearhead.gui.session_pool import FlightPool, QueuedError
+    from tests.test_fast_figure import FlyingManager
+    from tests.test_session_pool import SETUP
+    pool = FlightPool(shared=False, root=tmp_path, max_flights=1, manager_factory=FlyingManager)
+    pilot, spectator = pool.session("pilot"), pool.session("spectator")
+    pilot.start_configured(SETUP)
+    with pytest.raises(QueuedError):
+        spectator.start_configured(SETUP)
+    pilot.manager.fly_to(1.0)
+    watched = spectator.snapshot()
+    assert watched["spectating"] and watched["directory"] == pilot.snapshot()["directory"]
+    watched["status"] = "changed by the spectator page"
+    watched["notifications"].append({"text": "spectator only"})
+    own = pilot.snapshot()
+    assert own["status"] == "FLYING" and not own["spectating"] and own["notifications"] == []

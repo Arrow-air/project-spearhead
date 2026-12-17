@@ -9,6 +9,8 @@ import time
 
 from ..sitl import FIRMWARE_VERSION
 from .flight_deck import attitude_html
+from . import fast_figure
+from .fast_figure import FigureCache
 from .plotting import _flight_deck_base_figure
 from .flight_setup import (AIRCRAFT, POINTS, MANEUVERS, MIN_DURATION, FlightSetup,
                            TRANSITION_CGS, TRANSITION_CG_X, TRANSITION_CG_Z, TRANSITION_PARAMETERS,
@@ -339,26 +341,71 @@ def flight_time_origin(snapshot):
     return release
 
 
-def sitl_figures(snapshot):
+def plot_key(view):
+    """Which plot version a view needs: every 2 s of flight while live, once when it ends.
+
+    The final version includes the run's status and row count, so samples that
+    arrive after the last 2 s step of a run (finished, stopped or failed) are shown.
+    """
+    flight = view.get("directory") or view.get("run_id")
+    if view.get("active"):
+        return (flight, "live", int(((view.get("truth") or {}).get("time_s") or 0)/2))
+    return (flight, "final", view.get("status"), view.get("rows_seen"))
+
+
+def refreshed_figures(manager, cache, view, shown_key):
+    """``(key, figures)`` when the page should show new plots, else None.
+
+    ``view`` is the page's light snapshot; the figures are built from a full
+    snapshot of the same page source, and keyed by that snapshot, so the key
+    always matches the data the figures were built from.
+    """
+    if plot_key(view) == shown_key:
+        return None
+    full = manager.snapshot()
+    key = plot_key(full)
+    if key == shown_key:
+        return None
+    return key, cache.get_or_build(key, lambda: sitl_figures(full, fast=True))
+
+
+def refresh_interval(*, own_active, launching, spectating, queued):
+    """Seconds between page refreshes: 10 Hz for your own flight, 2 Hz while
+    watching or queued, 1 Hz otherwise. Edits refresh at once regardless."""
+    if own_active or launching:
+        return .1
+    if spectating or queued:
+        return .5
+    return 1.
+
+
+def sitl_figures(snapshot, fast=False):
+    """The SITL flight plots: Plotly figures, or with ``fast`` the same figures as JSON dicts.
+
+    The page uses ``fast``: building twelve validated Plotly figures takes about
+    0.8 s per refresh (see fast_figure.py); tests check both give the same JSON.
+    """
+    def new_figure(title):
+        return (fast_figure.go, fast_figure.FastFigure(title)) if fast else _flight_deck_base_figure(title)
     truth = snapshot["history"]
     figures = {}
     origin = flight_time_origin(snapshot)
     zero = origin or 0.
     times = [r["time_s"]-zero for r in truth]
     for axis, index in [("Roll", 6), ("Pitch", 7)]:
-        go, figure = _flight_deck_base_figure(f"{axis} · FDM")
+        go, figure = new_figure(f"{axis} · FDM")
         figure.add_trace(go.Scatter(x=times,
                                    y=[math.degrees(r["state"][index]) for r in truth],
                                    name="FDM", line={"color": "#38bdf8"}))
         figure.update_yaxes(title_text="deg")
         figures[axis] = figure
-    go, figure = _flight_deck_base_figure("Firmware outputs")
+    go, figure = new_figure("Firmware outputs")
     for index, label in enumerate(["Aileron", "Elevator", "Pusher", "Rudder"]):
         figure.add_trace(go.Scatter(x=times,
                                    y=[r["pwm"][index] for r in truth], name=label))
     figure.update_yaxes(title_text="PWM · µs")
     figures["PWM"] = figure
-    go, figure = _flight_deck_base_figure("Physical elevator")
+    go, figure = new_figure("Physical elevator")
     figure.add_trace(go.Scatter(x=times,
                                y=[math.degrees(r["control"]["de"]) for r in truth],
                                name="Elevator · deg", line={"color": "#fbbf24"}))
@@ -369,29 +416,29 @@ def sitl_figures(snapshot):
                          line_dash="dot", line_color="#94a3b8", annotation_text="Trim")
     figure.update_yaxes(title_text="Surface angle · deg")
     figures["Elevator"] = figure
-    go, figure = _flight_deck_base_figure("FDM speed / altitude")
+    go, figure = new_figure("FDM speed / altitude")
     for label, values in [("TAS · m/s", [math.sqrt(sum(v*v for v in r["state"][3:6])) for r in truth]),
                           ("Altitude · m", [-r["state"][2] for r in truth])]:
         figure.add_trace(go.Scatter(x=times, y=values, name=label))
     figures["Energy"] = figure
-    go, figure = _flight_deck_base_figure("Angle of attack · FDM")
+    go, figure = new_figure("Angle of attack · FDM")
     figure.add_trace(go.Scatter(x=times,
         y=[math.degrees(math.atan2(r["state"][5], r["state"][3]))
            if math.sqrt(sum(v*v for v in r["state"][3:6])) >= 1 else None for r in truth], name="Alpha"))
     figure.update_yaxes(title_text="deg · hidden below 1 m/s")
     figures["Alpha"] = figure
-    go, figure = _flight_deck_base_figure("Pitch rate · FDM")
+    go, figure = new_figure("Pitch rate · FDM")
     figure.add_trace(go.Scatter(x=times,
         y=[math.degrees(r["state"][10]) for r in truth], name="q"))
     figure.update_yaxes(title_text="deg/s")
     figures["Pitch rate"] = figure
-    go, figure = _flight_deck_base_figure("Pusher command · firmware output mapped to FDM")
+    go, figure = new_figure("Pusher command · firmware output mapped to FDM")
     figure.add_trace(go.Scatter(x=times,
         y=[100*r["control"]["throttle"] if r["control"].get("throttle") is not None else None
            for r in truth], name="Pusher"))
     figure.update_yaxes(title_text="Actuator command · %", range=[0, 105])
     figures["Pusher"] = figure
-    go, figure = _flight_deck_base_figure("Surface travel · physical FDM inputs")
+    go, figure = new_figure("Surface travel · physical FDM inputs")
     for name, field in [("Elevator", "de"), ("Aileron", "da"), ("Rudder", "dr")]:
         figure.add_trace(go.Scatter(x=times,
             y=[math.degrees(r["control"][field]) if r["control"].get(field) is not None else None
@@ -401,12 +448,12 @@ def sitl_figures(snapshot):
         figure.add_hline(y=angle, line_dash="dot", line_color="#94a3b8", annotation_text="Assumed limit")
     figure.update_yaxes(title_text="deg")
     figures["Surface travel"] = figure
-    go, figure = _flight_deck_base_figure("Body rates · FDM")
+    go, figure = new_figure("Body rates · FDM")
     for index, name in [(9, "p · roll"), (10, "q · pitch"), (11, "r · yaw")]:
         figure.add_trace(go.Scatter(x=times, y=[math.degrees(r["state"][index]) for r in truth], name=name))
     figure.update_yaxes(title_text="deg/s")
     figures["Body rates"] = figure
-    go, figure = _flight_deck_base_figure("Heading change / sideslip · FDM")
+    go, figure = new_figure("Heading change / sideslip · FDM")
     initial_yaw = (manifest or {}).get("initial_state", [0]*12)[8]
     heading = []; previous = initial_yaw; accumulated = 0
     for row in truth:
@@ -418,7 +465,7 @@ def sitl_figures(snapshot):
            if math.sqrt(sum(v*v for v in r["state"][3:6])) >= 1 else None for r in truth], name="Sideslip β"))
     figure.update_yaxes(title_text="deg · measured β=0 only")
     figures["Yaw / sideslip"] = figure
-    go, figure = _flight_deck_base_figure("Doublet input · increment from trim")
+    go, figure = new_figure("Doublet input · increment from trim")
     plan = (manifest or {}).get("doublet_plan")
     release = origin
     if plan and release is not None:
@@ -445,7 +492,7 @@ def sitl_figures(snapshot):
         figure.update_xaxes(range=[plan["start_s"]-2, plan["recovery_at_s"]+3])
     figures["Doublet input"] = figure
     if (manifest or {}).get("parameter_overlay", {}).get("Q_ENABLE") or (manifest or {}).get("config", {}).get("flight_regime") == "hover":
-        go, figure = _flight_deck_base_figure("Quad lift motors · firmware outputs")
+        go, figure = new_figure("Quad lift motors · firmware outputs")
         for index, label in [(4, "FR · M1"), (7, "RR · M4"), (5, "RL · M2"), (6, "FL · M3")]:
             # Zero means no PWM signal during startup; retain raw records but
             # leave a gap on the motor plot instead of stretching its scale.
@@ -473,6 +520,8 @@ def sitl_figures(snapshot):
         if origin is not None:
             figure.update_xaxes(title_text="Flight time [s] · 0 = release, startup negative")
             figure.add_vline(x=0, line_dash="dot", line_color="#475569")
+    if fast:
+        return {name: figure.to_plotly_json() for name, figure in figures.items()}
     return figures
 
 
@@ -503,6 +552,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
     """Register the Flight Deck. ``pool`` is a FlightPool or, for tests, a single SITLManager."""
     from .session_pool import QueuedError
     sessions = pool.session if hasattr(pool, "session") else (lambda owner: pool)
+    # One cache per server: pages of the same flight (its pilot and spectators) share builds.
+    figure_cache = getattr(pool, "figure_cache", None) or FigureCache()
     current_models = {name: aircraft_summary(load_aircraft_config(name, aerodynamics="tail_update_2026_10_07"))
                       for name in AIRCRAFT}
     @ui.page("/embed")
@@ -711,8 +762,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     with ui.tab_panel(plots_tab).classes("p-3"):
                         with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 w-full gap-3"):
                             from .visible_plotly import VisiblePlotly
+                            # Empty plots until the tab is opened; refresh() fills them.
                             plots = {name: VisiblePlotly(figure).classes("w-full")
-                                     for name, figure in sitl_figures(manager.snapshot()).items()}
+                                     for name, figure in sitl_figures({"history": []}, fast=True).items()}
                             plots["Doublet input"].set_visibility(False)
                     with ui.tab_panel(compare_tab).classes("p-4 gap-3"):
                         ui.label("Compare this run with the real aircraft").classes("fd-section-title")
@@ -758,7 +810,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
 
         launch_pending = [False]
 
-        busy = [True]
+        interval = [.1]
         launch_started = [None]
 
         async def start_clicked():
@@ -939,7 +991,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 ui.notify(str(exc), type="negative")
             refresh()
         open_recording.on_click(recording_clicked)
-        last_plot = [None, None]
+        last_plot = [None]
         last_messages = [None]
         last_attitude = [None]
         pace = SimulationPace()
@@ -950,7 +1002,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             spectating = bool(view.get("spectating"))
             queued = bool(view.get("queue_position"))
             own_active = active and not spectating
-            busy[0] = active or queued or launch_pending[0]
+            interval[0] = refresh_interval(own_active=own_active, launching=launch_pending[0],
+                                           spectating=spectating, queued=queued)
             queue_banner.set_visibility(queued)
             if queued:
                 queue_banner.text = view["queue_text"] + (" Meanwhile you are watching a flight that is running now."
@@ -1310,13 +1363,14 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             else:
                 report.text = ""
             # Display updates only; no physics or MAVLink calls from a browser timer.
-            stamp = (view["run_id"], int(t/2))
-            if detail_tabs.value in (plots_tab, "Flight plots") and tuple(last_plot) != stamp:
-                for name, figure in sitl_figures(manager.snapshot()).items():
-                    plots[name].figure = figure
-                    plots[name].update()
-                plots["Doublet input"].set_visibility(bool(manifest.get("doublet_plan")))
-                last_plot[:] = stamp
+            if detail_tabs.value in (plots_tab, "Flight plots"):
+                fresh = refreshed_figures(manager, figure_cache, view, last_plot[0])
+                if fresh is not None:
+                    last_plot[0], figures = fresh
+                    for name, figure in figures.items():
+                        plots[name].figure = figure
+                        plots[name].update()
+                    plots["Doublet input"].set_visibility(bool(manifest.get("doublet_plan")))
 
         aircraft.on_value_change(lambda: aircraft_changed())
         initial_point.on_value_change(lambda: point_changed())
@@ -1339,7 +1393,5 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
 
         def tick():
             refresh()
-            # 10 Hz while a flight runs, launches or waits in the queue; 1 Hz otherwise.
-            # Edits refresh at once through their own change handlers.
-            refresh_timer.interval = .1 if busy[0] else 1.
+            refresh_timer.interval = interval[0]  # see refresh_interval; plots follow plot_key
         refresh_timer = ui.timer(.1, tick)

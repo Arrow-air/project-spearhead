@@ -145,7 +145,9 @@ class RunObserver:
             if not self.history or row["time_s"]-self.history[-1]["time_s"] >= .049:
                 # Display history needs only these fields. Full sensor/coverage
                 # records remain in truth.jsonl and the current-state readout.
-                self.history.append({key: row[key] for key in ("time_s", "hold", "state", "pwm", "control")})
+                # Tuples: views share these rows, so their numbers cannot be changed.
+                self.history.append(FrozenRow(time_s=row["time_s"], hold=row["hold"], state=tuple(row["state"]),
+                                              pwm=tuple(row["pwm"]), control=FrozenRow(row["control"] or {})))
         if self.phase is not None:
             self.free_start = self.phase.get("flight_start_s")
         for row in self.telemetry_tail.read():
@@ -153,14 +155,14 @@ class RunObserver:
             kind = message["mavpackettype"]
             self.messages[kind] = row
             if kind == "RC_CHANNELS" and (self.manifest or {}).get("doublet_plan", {}).get("regime") == "hover":
-                self.pilot_inputs.append({"time_s": row["fdm_time_s"], "channels": [message.get(f"chan{i}_raw") for i in range(1, 5)]})
+                self.pilot_inputs.append(FrozenRow(time_s=row["fdm_time_s"], channels=tuple(message.get(f"chan{i}_raw") for i in range(1, 5))))
             if kind == "HEARTBEAT":
                 self.last_heartbeat_wall = time.monotonic()
             if kind == "STATUSTEXT":
                 self.status_texts.add(message, row["fdm_time_s"])
             if kind == "ATTITUDE" and self.manifest is not None:
                 trim = self.manifest["parameter_overlay"]["PTCH_TRIM_DEG"]
-                self.estimates.append({"time_s": row["fdm_time_s"], **body_attitude(message, trim)})
+                self.estimates.append(FrozenRow(time_s=row["fdm_time_s"], **body_attitude(message, trim)))
         for row in self.control_tail.read():
             self.last_command = row
             self.notifications.append({"time_s": row["time_s"], "source": "Flight Deck",
@@ -200,9 +202,8 @@ class RunObserver:
         if error:
             status = "ERROR"
         ekf = self.messages.get("EKF_STATUS_REPORT", {}).get("message", {})
-        return deepcopy({"status": status, "active": active, "run_id": self.directory.name,
+        view = deepcopy({"status": status, "active": active, "run_id": self.directory.name,
                          "directory": str(self.directory), "truth": truth,
-                         "history": list(self.history), "pilot_inputs": list(self.pilot_inputs), "estimates": list(self.estimates),
                          "estimate": estimate, "manifest": self.manifest, "report": self.report,
                          "transient_metrics": self.transient_metrics,
                          "time_s": t, "free_time_s": None if self.free_start is None else t-self.free_start,
@@ -220,6 +221,12 @@ class RunObserver:
                          "command": self.last_command,
                          "health": firmware_health({} if stale_mavlink else self.messages, t, live=active),
                          "ekf_flags": ekf.get("flags"), "error": error, "rows_seen": self.rows_seen})
+        # Rows are read-only (FrozenRow, numbers in tuples), so every view and
+        # every page shares them; the row sequences are tuples too. Deep-copying
+        # ~3000 rows at 10 Hz per flight held the GIL long enough to stall every
+        # page on a hosted server.
+        view.update(history=tuple(self.history), pilot_inputs=tuple(self.pilot_inputs), estimates=tuple(self.estimates))
+        return view
 
 
 class SITLManager:
@@ -381,20 +388,20 @@ class SITLManager:
         self._snapshot_copies = {}
 
     def snapshot(self, *, include_history=True):
-        """A copy of the current view, made once per change of the view.
+        """The current view for a page.
 
-        Open pages ask ten times a second; a finished flight does not change, so
-        it is copied once instead of on every request. Callers get their own
-        top-level dict and may set keys on it; the nested data is shared and
-        read-only.
+        Every view the observer publishes is a fresh copy, so pages share it
+        instead of copying it again on each of their ten requests a second.
+        Callers get their own top-level dict and may set keys on it; the nested
+        data is shared and read-only (test_page_helpers_do_not_modify_the_shared_snapshot).
         """
         with self.lock:
-            copy = self._snapshot_copies.get(include_history)
-            if copy is None:
-                source = (self.cached if include_history else
-                          {**self.cached, "history": self.cached["history"][-600:], "estimates": []})
-                copy = self._snapshot_copies[include_history] = deepcopy(source)
-            return dict(copy)
+            view = self._snapshot_copies.get(include_history)
+            if view is None:
+                view = self._snapshot_copies[include_history] = (
+                    dict(self.cached) if include_history else
+                    {**self.cached, "history": tuple(self.cached["history"][-600:]), "estimates": ()})
+            return dict(view)
 
     def set_mode(self, mode):
         """Queue only to this manager's current interactive simulation runner."""
@@ -512,6 +519,31 @@ class SITLManager:
             self.worker.join(timeout=3)
 
     close = stop
+
+
+class FrozenRow(dict):
+    """A read-only dict for flight data rows shared by every page.
+
+    Writes raise TypeError, so a page or helper cannot change data that other
+    pages (the pilot's and the spectators') read. It still serializes as JSON
+    and copies cheaply: being immutable, copies return the row itself.
+    """
+
+    __slots__ = ()
+
+    def _read_only(self, *args, **kwargs):
+        raise TypeError("flight data rows are read-only; copy the row to change it")
+
+    __setitem__ = __delitem__ = update = pop = popitem = clear = setdefault = __ior__ = _read_only
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return FrozenRow, (dict(self),)
 
 
 def new_run_id():

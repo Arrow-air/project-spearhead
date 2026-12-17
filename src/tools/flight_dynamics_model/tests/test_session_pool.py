@@ -431,3 +431,28 @@ def test_move_refuses_anything_but_a_recording_folder(tmp_path):
         with pytest.raises(ValueError, match="not a recording"):
             hosted._move_to_trash(tmp_path / ".trash", owner, run, [])
     assert owner.exists()
+
+
+@pytest.mark.parametrize("public", [True, False])
+def test_server_settings_keep_browser_connections_healthy(monkeypatch, public):
+    """Spawned (not forked) worker processes, and a longer reconnect window when hosted.
+
+    Forked CPU workers inherited the server's open browser connections, so a
+    browser (or proxy) reusing one waited forever; NiceGUI's default 2 s ping
+    timeout reloaded every page after one slow moment on a busy server.
+    """
+    nicegui = pytest.importorskip("nicegui")
+    from nicegui import run
+    from spearhead.gui import app
+    calls = {}
+    class FakeUi:
+        @staticmethod
+        def run(**options):
+            calls.update(options)
+    monkeypatch.setattr(app, "_require_nicegui", lambda: FakeUi)
+    monkeypatch.setattr(app, "create_app", lambda: None)
+    monkeypatch.setattr(app, "_pages_registered", True)
+    monkeypatch.setattr(run, "process_pool_start_method", None)
+    app.run_gui(public=public, show=False)
+    assert run.process_pool_start_method == "spawn"
+    assert calls.get("reconnect_timeout") == (15.0 if public else None)

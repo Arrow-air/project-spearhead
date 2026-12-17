@@ -129,6 +129,9 @@ class FlightPool:
         if shared:
             root_manager.recordings_lock = self.recordings_lock
             self.sessions["local"] = OwnerSession(self, "local", root_manager)
+        # Plot JSON shared by the pages of each flight; two versions per flight slot.
+        from .fast_figure import FigureCache
+        self.figure_cache = FigureCache(size=2*max(1, max_flights) + 2)
         self._stop_event = threading.Event()
         self._prune_request = threading.Event()
         self._thread = self._prune_thread = None
