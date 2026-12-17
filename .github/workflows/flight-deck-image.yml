@@ -1,9 +1,11 @@
 # Builds the hosted Flight Deck image from src/tools/flight_dynamics_model.
 #
 # Pull requests: run the model tests and build the image (nothing is published).
-# main: also publish ghcr.io/arrow-air/spearhead-flight-deck with the tags
-# "main" and the commit SHA, then call the Openship deploy hook so
-# sim.arrowair.com pulls the new "main" image. Nobody redeploys by hand.
+# main: also publish ghcr.io/arrow-air/spearhead-flight-deck tagged with the
+# commit SHA. If the commit is the newest one on main that changed the image
+# sources, move the "main" tag to it and call the Openship deploy hook so
+# sim.arrowair.com pulls it; an older run (a re-run, a run that finished late)
+# never replaces a newer image. Nobody redeploys by hand.
 
 name: Flight Deck image
 
@@ -22,8 +24,11 @@ on:
       - .github/workflows/flight-deck-image.yml
   workflow_dispatch:
 
+# Pull requests: a new push cancels the PR's run in progress. main: one group per
+# commit, so a run (or a re-run of an old commit) never cancels another commit's
+# run; image_is_current.sh decides which run may publish "main".
 concurrency:
-  group: flight-deck-image-${{ github.ref }}
+  group: flight-deck-image-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -64,6 +69,9 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # history for the newest-image check (commits and trees only)
+          filter: blob:none
       - uses: docker/setup-buildx-action@v3
       - name: Build image
         uses: docker/build-push-action@v6
@@ -105,34 +113,27 @@ jobs:
           context: .
           file: ${{ env.FDM_DIR }}/Dockerfile
           push: true
-          tags: |
-            ${{ env.IMAGE }}:main
-            ${{ env.IMAGE }}:${{ github.sha }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
           build-args: GIT_SHA=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.description=Spearhead Flight Deck (flight dynamics model and ArduPlane SITL)
           cache-from: type=gha,scope=flight-deck
-      - name: Deploy to sim.arrowair.com
+      - name: Check that this is the newest image
+        id: newest
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          COMMIT: ${{ github.sha }}
+        run: bash "$FDM_DIR/scripts/image_is_current.sh"
+      - name: Move the main tag to this image
+        if: steps.newest.outputs.current == 'true'
+        run: docker buildx imagetools create --tag "$IMAGE:main" "$IMAGE:$GITHUB_SHA"
+      - name: Deploy to sim.arrowair.com
+        if: steps.newest.outputs.current == 'true'
         env:
           DEPLOY_HOOK_URL: ${{ secrets.OPENSHIP_DEPLOY_HOOK_URL }}
           DEPLOY_HOOK_TOKEN: ${{ secrets.OPENSHIP_DEPLOY_HOOK_TOKEN }}
-        run: |
-          if [ -z "$DEPLOY_HOOK_URL" ]; then
-            echo "OPENSHIP_DEPLOY_HOOK_URL is not set; skipping the deploy call"
-            exit 0
-          fi
-          if [ -z "$DEPLOY_HOOK_TOKEN" ]; then
-            echo "::error::OPENSHIP_DEPLOY_HOOK_URL is set but OPENSHIP_DEPLOY_HOOK_TOKEN is empty"
-            exit 1
-          fi
-          status=$(curl --silent --show-error --max-time 60 --retry 3 --retry-all-errors \
-            --output response.txt --write-out '%{http_code}' \
-            --request POST --header "Authorization: Bearer $DEPLOY_HOOK_TOKEN" "$DEPLOY_HOOK_URL")
-          cat response.txt; echo
-          case "$status" in
-            2??) echo "Deploy hook accepted the update (HTTP $status)" ;;
-            *) echo "::error::Deploy hook answered HTTP $status"; exit 1 ;;
-          esac
+          EXPECTED_COMMIT: ${{ github.sha }}
+        # Calls the hook once, then confirms the running commit through /healthz.
+        run: bash "$FDM_DIR/scripts/openship_deploy.sh"
