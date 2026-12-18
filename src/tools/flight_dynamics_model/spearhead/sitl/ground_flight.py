@@ -1,4 +1,4 @@
-"""Normally armed ArduPlane 4.7.1 ground takeoff, VTOL loiter and landing."""
+"""Normally armed ArduPlane ground takeoff, VTOL loiter and landing."""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ import numpy as np
 from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .flight import parameters_match
-from . import ardupilot_density_ratio, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
 from .quad import GROUND_HOME, quad_parameters, ground_home_matches
 
 
@@ -93,7 +93,7 @@ def run(args):
                   Q_GUIDED_MODE=1, Q_OPTIONS=65536, Q_NAVALT_MIN=2,
                   Q_WP_SPD_UP=1, Q_WP_SPD_DN=1, Q_LAND_FINAL_SPD=.5, TERRAIN_ENABLE=0)
     overlay = output / "quad.parm"
-    overlay.write_text((CONFIG_ROOT / "plane_4_7_1.parm").read_text()+"\n"+
+    overlay.write_text((CONFIG_ROOT / PARAMETER_FILE).read_text()+"\n"+
                        "\n".join(f"{key} {value}" for key, value in params.items())+"\n")
     mission = GroundMission(manifest["config"]["altitude_m"], args.duration)
     manifest.update(firmware=firmware, test_kind="quad_ground", interactive=False,
@@ -141,6 +141,8 @@ def run(args):
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1", "--home", sitl_home_argument(),
                            "--rate", "200", "--speedup", "1", "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(overlay), "--wipe"]
+                if args.rc_in_port is not None:
+                    command += ["--rc-in-port", str(args.rc_in_port)]
                 manifest["sitl_command"] = command
                 (output / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
                 process = subprocess.Popen(command, cwd=output, stdout=slog, stderr=subprocess.STDOUT)
@@ -178,7 +180,7 @@ def run(args):
                                 disarmed = True; set_phase("LANDED")
                                 break
                         elif kind == "AUTOPILOT_VERSION":
-                            if msg.flight_sw_version != 0x040701ff:
+                            if msg.flight_sw_version != FIRMWARE_SW_VERSION:
                                 raise RuntimeError("Unexpected firmware version")
                             version = True
                         elif kind == "PARAM_VALUE" and msg.param_id in params:
@@ -262,6 +264,7 @@ def main():
     parser.add_argument("--duration", type=float, default=60, help="Hover dwell; climb/landing are additional")
     parser.add_argument("--port", type=int, default=19602)
     parser.add_argument("--mavlink-port", type=int, default=16360)
+    parser.add_argument("--rc-in-port", type=int, help="Firmware RC input UDP port; set per concurrent flight")
     args = parser.parse_args()
     if not np.isfinite(args.duration) or not 15 <= args.duration <= 600:
         parser.error("Hover dwell must be 15–600 seconds")

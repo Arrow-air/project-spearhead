@@ -82,9 +82,9 @@ def sensor_state(t, x, params, control, *, hold=False, ground=None, battery=None
 def ardupilot_pitot_airspeed(x, params, wind_ned=None):
     """JSON airspeed that makes ArduPilot indicate the FDM's equivalent airspeed.
 
-    Without this field, 4.7.1 JSON passes body TAS to its pitot model and converts it
+    Without this field, ArduPlane 4.7 JSON passes body TAS to its pitot model and converts it
     with its own standard-atmosphere density at the vehicle AMSL altitude, not the FDM
-    density. 4.7.1 treats this field as true airspeed and divides it by that same ISA
+    density. ArduPlane 4.7 treats this field as true airspeed and divides it by that same ISA
     EAS2TAS, so scaling by sqrt(rho_FDM/rho_ISA) yields TAS*sqrt(rho_FDM/1.225). The
     20-degree pitot cone and cosine roll-off copy Aircraft::update_eas_airspeed.
     """

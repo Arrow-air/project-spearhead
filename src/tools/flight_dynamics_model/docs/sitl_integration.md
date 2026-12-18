@@ -13,15 +13,36 @@ browser does not create a second physics model. Nothing is flashed to hardware.
 
 ## Firmware
 
-- Pinned to ArduPlane **Plane-4.7.1**, commit `dbe792162d06cab66c3475fd5556bf7a120f119e`.
-  `scripts/build_ardupilot_sitl.sh` clones that tag into `.sitl/ardupilot-4.7.1`, refuses any
-  other commit or a modified checkout, builds `waf plane --board sitl` and copies the executable
-  to `.sitl/arduplane-4.7.1`.
-- Every run checks the executable identity string (`ArduPlane V4.7.1 (dbe79216)`) and records
+- Pinned to ArduPlane **Plane-4.7.3** (the ArduPlane stable release since 14 November 2026),
+  commit `d9c5097c3d8333435712ffed86bca8ce00c4bb46`. `scripts/build_ardupilot_sitl.sh` clones that
+  tag into `.sitl/ardupilot-4.7.3`, refuses any other commit or a modified checkout, builds
+  `waf plane --board sitl` and copies the executable to `.sitl/arduplane-4.7.3`.
+- Every run checks the executable identity string (`ArduPlane V4.7.3 (d9c5097c)`) and records
   its SHA-256. Another binary is refused; a firmware upgrade needs its own compatibility review
-  and fresh flight checks.
+  and fresh flight checks (see [Changing the firmware](#changing-the-firmware)).
+- Recordings made with 4.7.1 (the pin until December 2026) still open in the Flight Deck.
 - Each run gets its own working folder, parameter file, EEPROM and DataFlash logs. Parameters
   are loaded only into that SITL session.
+
+## Changing the firmware
+
+The pin lives in `spearhead/sitl/__init__.py` (`FIRMWARE_VERSION`, `FIRMWARE_COMMIT`).
+`scripts/build_ardupilot_sitl.sh`, the `Dockerfile` and `firmware:` in `sitl_configs/*.yaml`
+repeat it; `tests/test_firmware_pin.py` fails until they agree. Before moving the pin:
+
+1. Read the Plane release notes between the two versions for parameter renames and QuadPlane
+   changes; update `sitl_configs/plane_4_7.parm` (or start a new file for a new series).
+2. Diff the firmware code that the model reproduces: `AP_Motors` thrust linearisation and
+   density compensation (`quad.py`, `ardupilot_density_ratio`), `RC_Channel` dead zone,
+   `AP_AHRS`, `SITL/SIM_JSON` and the airspeed conversion (`physics.py`), and `ArduPlane/mode.h`
+   (`ground_control.py`).
+3. Build the new SITL and repeat the hover, doublet, transition and back-transition runs on
+   both versions; compare the metrics before accepting the change.
+
+The move from 4.7.1 to 4.7.3 (December 2026): no Plane-specific or parameter changes; none of
+the reproduced code changed; the differences are EKF3 fixes, a harmonic-notch fix (not used
+here), sensor drivers and a QuadPlane position-controller fix that applies only under high
+vibration.
 
 ## Protocol and timing
 
@@ -98,14 +119,14 @@ All commands run from `src/tools/flight_dynamics_model` with the environment act
 Examples:
 
 ```sh
-python -m spearhead.sitl.quad --binary .sitl/arduplane-4.7.1 --output .sitl/runs/hover-001 --duration 60
-python -m spearhead.sitl.quad --doublet roll_doublet --binary .sitl/arduplane-4.7.1 \
+python -m spearhead.sitl.quad --binary .sitl/arduplane-4.7.3 --output .sitl/runs/hover-001 --duration 60
+python -m spearhead.sitl.quad --doublet roll_doublet --binary .sitl/arduplane-4.7.3 \
   --output .sitl/runs/hover-roll-001 --duration 45
 python -m spearhead.sitl.quad --transition \
-  --binary .sitl/arduplane-4.7.1 --output .sitl/runs/transition-001 --duration 60
+  --binary .sitl/arduplane-4.7.3 --output .sitl/runs/transition-001 --duration 60
 python -m spearhead.sitl.flight pitch_doublet --config my_forward_setup.yaml \
   --forward-parameters first_transition_2026_10_09 \
-  --binary .sitl/arduplane-4.7.1 --output .sitl/runs/fw-pitch-001 --duration 45
+  --binary .sitl/arduplane-4.7.3 --output .sitl/runs/fw-pitch-001 --duration 45
 ```
 
 A forward-start configuration is easiest to create from the Flight Deck (the setup is saved
@@ -119,7 +140,7 @@ metrics and figures.
 |---|---|
 | `sitl_configs/quad_hover.yaml`, `quad_ground.yaml`, `quad_transition.yaml` | PT1.5 air start, ground start and hover → forward; target CG (−0.040, 0, +0.065) m |
 | `sitl_configs/quad_hover_controller.json` | VTOL gains as logged on PT1 (frozen) |
-| `sitl_configs/plane_4_7_1.parm` | Base parameter file |
+| `sitl_configs/plane_4_7.parm` | Base parameter file (ArduPlane 4.7 series) |
 | `sitl_configs/fixed_wing_control.yaml`, `fixed_wing_new.yaml`, `elevator_demo.yaml` | Reference-design software regression only: they use a CG 0.45 m below the origin so that ADB v1.1 trims, which is not physical |
 
 Fixed-wing gains come from one frozen set, `first_transition_2026_10_09` (the 9 October

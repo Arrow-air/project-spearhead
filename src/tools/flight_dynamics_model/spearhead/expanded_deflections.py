@@ -15,6 +15,7 @@ import numpy as np
 from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import ConvexHull
 
+from ._fastmath import clip_scalar
 from .aerodb import BODY_COEFFICIENT_COLUMNS
 from .deflections import LOADS, SURFACES
 
@@ -95,7 +96,7 @@ class ExpandedDeflections:
             angle = float(np.rad2deg(getattr(control, field)))
             if not np.isfinite(angle):
                 raise ValueError("Control deflections must be finite")
-            used = float(np.clip(angle, -limits[name], limits[name])) if deflection_policy == "linear" else angle
+            used = clip_scalar(angle, -limits[name], limits[name]) if deflection_policy == "linear" else angle
             used_angles[name] = used
             if angle == 0:
                 continue

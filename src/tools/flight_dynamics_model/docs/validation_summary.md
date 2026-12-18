@@ -15,6 +15,29 @@ the model itself is described in the [model reference](model_reference.md).
 - Simulation CG (−0.040, 0, +0.065) m: the target inside the 22 m/s window, not a measurement.
   PT1.5 without ballast is estimated at about −0.08 m.
 
+## Firmware update to ArduPlane 4.7.3 (December 2026)
+
+The baseline above was flown on 4.7.1; the pin moved to 4.7.3 (`d9c5097c`, ArduPlane stable
+since 14 November 2026). Release notes and source were compared first: no Plane-specific or
+parameter changes, and none of the firmware code the model reproduces changed (motor
+linearisation and density compensation, RC dead zone, AHRS, JSON SITL and airspeed, mode IDs).
+The same Flight Deck setups were then flown on both versions with identical model code:
+
+| Case | 4.7.1 | 4.7.3 | Difference |
+|---|---|---|---|
+| Hover hold 60 s (×2) | pass | pass | Within run-to-run spread (attitude RMS ±0.001°, altitude ±0.003 m) |
+| Hover pitch doublet | pass | pass | On-axis response < 2 % |
+| Hover roll doublet (×3) | pass | pass | On-axis unchanged (roll peak −0.04°); off-axis pitch +0.09° and 2.4 m less horizontal drift over the run |
+| Hover → forward transition | pass | pass | All metrics < 2 % |
+| Forward → hover transition, 22 m/s | pass | pass | Metrics < 2 %; lower EKF variances |
+| Forward pitch doublet, 22 m/s | pass | pass | Metrics < 2 %; lower EKF variances |
+| Forward roll doublet, 22 m/s (×3) | pass | pass | Overlapping ranges; peaks vary in 0.37° steps from run to run on both |
+| Ground takeoff → hover → landing | pass | pass | All checks equal |
+
+The small off-axis and EKF differences are consistent with the EKF3 fixes in 4.7.2. No result
+or conclusion of this summary or of note 0003 changes; the trim results do not involve the
+firmware.
+
 ## Trim at the target CG
 
 | TAS | Alpha | Elevator | Pusher command | Pusher current | Max real part, longitudinal |

@@ -1,7 +1,7 @@
 # Setup guide: Flight Deck, FDM and ArduPilot SITL
 
 This guide takes a fresh computer to a running Flight Deck: the Spearhead flight dynamics model
-(FDM), ArduPlane 4.7.1 software-in-the-loop (SITL) and the browser interface. Nothing here flashes
+(FDM), ArduPlane 4.7.3 software-in-the-loop (SITL) and the browser interface. Nothing here flashes
 flight-controller hardware.
 
 | Platform | Status |
@@ -65,8 +65,8 @@ On the first run the script:
 
 1. creates a Python environment in `.sitl/venv` and installs `requirements-gui.txt` and
    `requirements-sitl.txt`;
-2. clones ArduPilot at the pinned **Plane-4.7.1** commit `dbe79216` into `.sitl/ardupilot-4.7.1`,
-   builds the SITL executable and checks its identity (`.sitl/arduplane-4.7.1`);
+2. clones ArduPilot at the pinned **Plane-4.7.3** commit `d9c5097c` into `.sitl/ardupilot-4.7.3`,
+   builds the SITL executable and checks its identity (`.sitl/arduplane-4.7.3`);
 3. starts the Flight Deck on the first free port from 8080 and prints the address.
 
 Open the printed address, normally **http://127.0.0.1:8080/**, in a browser. On Windows, open it
@@ -103,10 +103,10 @@ and `export PYTHONPATH=$PWD`:
 
 ```sh
 # Hover hold with the real firmware, 60 s
-python -m spearhead.sitl.quad --binary .sitl/arduplane-4.7.1 --output .sitl/runs/hover-001 --duration 60
+python -m spearhead.sitl.quad --binary .sitl/arduplane-4.7.3 --output .sitl/runs/hover-001 --duration 60
 
 # Hover pitch doublet
-python -m spearhead.sitl.quad --doublet pitch_doublet --binary .sitl/arduplane-4.7.1 \
+python -m spearhead.sitl.quad --doublet pitch_doublet --binary .sitl/arduplane-4.7.3 \
   --output .sitl/runs/hover-pitch-001 --duration 45
 
 # Model tests
@@ -123,7 +123,7 @@ More runners, their pass criteria and the recorded files are in [SITL integratio
 |---|---|
 | `Python 3.10+ required` | Install a newer Python; run with `PYTHON=python3.12` |
 | `error: command 'gcc' failed` or `x86_64-linux-gnu-gcc` missing | Install the compiler packages of step 1 |
-| `Source commit differs from pinned Plane-4.7.1; refusing build` | Delete `.sitl/ardupilot-4.7.1` and run again |
+| `Source commit differs from pinned Plane-4.7.3; refusing build` | Delete `.sitl/ardupilot-4.7.3` and run again |
 | Firmware build killed or very slow | Run again with `SITL_JOBS=1` and close other programs |
 | `address already in use` | Another Flight Deck is running; stop it or set `PORT` |
 | Page does not open on Windows | Use `http://localhost:<port>/`; check that WSL2 (not WSL1) is in use with `wsl -l -v` |

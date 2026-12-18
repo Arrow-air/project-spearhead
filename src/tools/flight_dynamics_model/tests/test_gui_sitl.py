@@ -240,7 +240,7 @@ def test_manager_rejects_unknown_scenario_and_wrong_firmware(tmp_path):
     with pytest.raises(ValueError, match="supported"):
         manager.start("shell command")
     manager.binary.write_bytes(b"ArduPlane V4.8.0-dev (a4d4ec06)\x00")
-    with pytest.raises(ValueError, match="4.7.1"):
+    with pytest.raises(ValueError, match="4.7.3"):
         manager.start("fbwa")
     assert manager.process is None
     assert not manager.root.exists()
@@ -366,3 +366,176 @@ def test_diagnostic_plots_use_physical_units_and_hide_low_speed_alpha():
     assert figures['Pitch rate'].data[0].y[0] == pytest.approx(-12)
     assert figures['Pusher'].data[0].y[0] == 30
     assert sorted(s.y0 for s in figures['Surface travel'].layout.shapes if s.x0 != s.x1) == [-20,20]  # release marker is vertical
+
+
+
+@pytest.mark.parametrize("firmware,opens", [("Plane-4.7.1", True), ("Plane-4.7.3", True), ("Plane-4.7.0", False)])
+def test_recordings_from_supported_firmware_open(tmp_path, firmware, opens):
+    directory = tmp_path / "saved"
+    directory.mkdir()
+    append(directory / "truth.jsonl", truth())
+    (directory / "manifest.json").write_text(json.dumps({
+        "config": {"firmware": firmware, "aerodynamics": "tail_update_2026_10_07"},
+        "parameter_overlay": {"PTCH_TRIM_DEG": 0}}))
+    (directory / "report.json").write_text('{"passed":true}')
+    manager = SITLManager(root=tmp_path)
+    if opens:
+        manager.load_completed("saved")
+    else:
+        with pytest.raises(ValueError, match="Recording requires"):
+            manager.load_completed("saved")
+
+
+def test_snapshot_is_shared_per_change(tmp_path):
+    manager = SITLManager(root=tmp_path)
+    manager.cached = {**manager.cached, "history": [{"time_s": 1.0}], "status": "PASSED"}
+    first, second = manager.snapshot(), manager.snapshot()
+    assert first == second and first is not second            # own top-level dict per caller
+    assert first["history"] is second["history"]              # nested data shared, not copied
+    first["status"] = "changed by a caller"
+    assert manager.snapshot()["status"] == "PASSED"
+    manager.cached = {**manager.cached, "status": "FAILED"}
+    assert manager.snapshot()["status"] == "FAILED"            # a new view is copied again
+    trimmed = manager.snapshot(include_history=False)
+    assert trimmed["estimates"] == () and trimmed["history"] == ({"time_s": 1.0},)
+
+
+def test_opening_a_recording_waits_for_recording_cleanup(tmp_path):
+    import threading
+    manager = SITLManager(root=tmp_path)
+    errors = []
+    def open_recording():
+        try:
+            manager.load_completed("missing")
+        except ValueError as exc:
+            errors.append(str(exc))
+    with manager.recordings_lock:  # Held by FlightPool.prune_recordings while it moves a run.
+        opener = threading.Thread(target=open_recording)
+        opener.start()
+        opener.join(.3)
+        assert opener.is_alive()
+    opener.join(5)
+    assert errors and "may have been removed" in errors[0]
+
+
+def test_queued_start_error_reaches_the_page_snapshot(tmp_path):
+    manager = SITLManager(root=tmp_path)
+    manager.snapshot()
+    manager.report_error("No such file or directory")
+    view = manager.snapshot()
+    assert view["error"] == "No such file or directory" and view["status"] == "ERROR"
+
+
+def _finished_recording(root, name, aircraft="pt15"):
+    directory = root / name
+    directory.mkdir(parents=True)
+    (directory / "manifest.json").write_text(json.dumps({"aircraft": {"id": aircraft}}))
+    (directory / "report.json").write_text("{}")
+    return directory
+
+
+def test_recording_list_is_cached_and_labels_read_once(tmp_path, monkeypatch):
+    from spearhead.gui import sitl_session
+    calls = []
+    real_label = sitl_session.recording_label
+    monkeypatch.setattr(sitl_session, "recording_label", lambda key, directory: calls.append(key) or real_label(key, directory))
+    manager = SITLManager(root=tmp_path)
+    _finished_recording(tmp_path, "run-1")
+    assert list(manager.completed_runs()) == ["run-1"]
+    _finished_recording(tmp_path, "run-2")
+    assert list(manager.completed_runs()) == ["run-1"]  # Within the cache window.
+    manager.invalidate_recordings()
+    assert sorted(manager.completed_runs()) == ["run-1", "run-2"]
+    assert sorted(manager.completed_runs(max_age_s=0)) == ["run-1", "run-2"]
+    assert sorted(calls) == ["run-1", "run-2"]  # Each manifest read once.
+
+
+def test_recording_shows_its_own_firmware_and_model_versions():
+    from spearhead.gui.sitl_page import recording_versions
+    from spearhead.sitl import FIRMWARE_VERSION
+    old = {"firmware": {"tag": "Plane-4.7.1"}, "config": {"firmware": "Plane-4.7.1"}, "fdm_commit": "562d2ca7f6dfd133"}
+    assert recording_versions(old) == ("ArduPlane 4.7.1", "562d2ca")
+    assert recording_versions({"config": {"firmware": "Plane-4.7.3"}, "fdm_commit": "unknown"}) == ("ArduPlane 4.7.3", "")
+    assert recording_versions(None)[0] == f"ArduPlane {FIRMWARE_VERSION}"
+
+
+def test_page_helpers_do_not_modify_the_shared_snapshot(tmp_path):
+    from spearhead.gui.sitl_page import arming_badge, flight_story, startup_activity, transition_metrics
+    directory = tmp_path / "saved"
+    directory.mkdir()
+    for t in range(1, 40):
+        row = truth(t/10, hold=t < 5)
+        row["state"][3:6] = [20, 0, 2]
+        append(directory / "truth.jsonl", row)
+    (directory / "manifest.json").write_text(json.dumps({
+        "config": {"firmware": "Plane-4.7.3", "aerodynamics": "tail_update_2026_10_07"},
+        "parameter_overlay": {"PTCH_TRIM_DEG": 0}, "trim_control": {"de": 0},
+        "control_model": {"assumed_travel_deg": {"elevator": 20, "aileron": 20, "rudder": 20}}}))
+    (directory / "report.json").write_text('{"passed":true}')
+    manager = SITLManager(root=tmp_path)
+    manager.load_completed("saved")
+    for view in [manager.snapshot(), manager.snapshot(include_history=False)]:
+        before = json.dumps(view, sort_keys=True, default=str)
+        for helper in (arming_badge, startup_activity, flight_story, transition_metrics, sitl_figures):
+            helper(view)
+        assert json.dumps(view, sort_keys=True, default=str) == before
+
+
+def test_observer_views_copy_row_lists_but_share_rows(tmp_path):
+    from spearhead.gui.sitl_session import RunObserver
+    directory = tmp_path / "live"
+    directory.mkdir()
+    for t in range(1, 4):
+        append(directory / "truth.jsonl", truth(t/10, hold=False))
+    observer = RunObserver(directory)
+    observer.poll()
+    first = observer.snapshot(active=True)
+    append(directory / "truth.jsonl", truth(.4, hold=False))
+    observer.poll()
+    second = observer.snapshot(active=True)
+    assert len(first["history"]) == 3 and len(second["history"]) == 4  # earlier views do not grow
+    assert first["history"][0] is second["history"][0]                  # rows are shared
+    assert first["truth"] is not second["truth"] and first["truth"] is not observer.latest
+
+
+def test_shared_flight_rows_are_read_only_but_serialize_and_copy(tmp_path):
+    import copy
+    import pickle
+    from spearhead.gui.sitl_session import FrozenRow, RunObserver
+    directory = tmp_path / "live"
+    directory.mkdir()
+    for t in range(1, 4):
+        append(directory / "truth.jsonl", truth(t/10, hold=False))
+    observer = RunObserver(directory)
+    observer.poll()
+    view = observer.snapshot(active=True)
+    row = view["history"][-1]
+    assert isinstance(row, FrozenRow) and isinstance(row["control"], FrozenRow)
+    for change in (lambda: row.__setitem__("time_s", 0), lambda: row.update(hold=True), lambda: row.pop("pwm"),
+                   lambda: row["control"].__setitem__("de", 1), lambda: row["state"].__setitem__(0, 1),
+                   lambda: view["history"].append(row)):
+        with pytest.raises((TypeError, AttributeError)):
+            change()
+    assert json.loads(json.dumps(view["history"]))[-1]["time_s"] == pytest.approx(.3)
+    assert copy.deepcopy(row) is row and pickle.loads(pickle.dumps(row)) == row
+    editable = dict(row)  # a page that needs a changed row copies it
+    editable["time_s"] = -1
+    assert row["time_s"] == pytest.approx(.3)
+
+
+def test_spectator_view_changes_never_reach_the_pilot(tmp_path):
+    from spearhead.gui.session_pool import FlightPool, QueuedError
+    from tests.test_fast_figure import FlyingManager
+    from tests.test_session_pool import SETUP
+    pool = FlightPool(shared=False, root=tmp_path, max_flights=1, manager_factory=FlyingManager)
+    pilot, spectator = pool.session("pilot"), pool.session("spectator")
+    pilot.start_configured(SETUP)
+    with pytest.raises(QueuedError):
+        spectator.start_configured(SETUP)
+    pilot.manager.fly_to(1.0)
+    watched = spectator.snapshot()
+    assert watched["spectating"] and watched["directory"] == pilot.snapshot()["directory"]
+    watched["status"] = "changed by the spectator page"
+    watched["notifications"].append({"text": "spectator only"})
+    own = pilot.snapshot()
+    assert own["status"] == "FLYING" and not own["spectating"] and own["notifications"] == []

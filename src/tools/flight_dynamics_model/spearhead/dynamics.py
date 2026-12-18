@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from ._fastmath import cross3
 from .controls import ControlInput
 from .force_moment import compute_force_moment_breakdown
 from .params import AircraftParams
@@ -25,10 +26,10 @@ def dynamics(
     F_total_b = breakdown["total"]["force_b"]
     M_total_b = breakdown["total"]["moment_b"]
 
-    v_dot_b = F_total_b / params.mass - np.cross(omega_b, v_b)
+    v_dot_b = F_total_b / params.mass - cross3(omega_b, v_b)
     omega_dot_b = np.linalg.solve(
         params.inertia,
-        M_total_b - np.cross(omega_b, params.inertia @ omega_b),
+        M_total_b - cross3(omega_b, params.inertia @ omega_b),
     )
     pos_dot_ned = R_body_to_ned @ v_b
     euler_dot = body_rates_to_euler_rates(phi, theta, omega_b)

@@ -1,7 +1,7 @@
 # Spearhead flight dynamics model and Flight Deck
 
 A six-degree-of-freedom model of the Spearhead quadplane, run either on its own (open-loop
-simulation, trim, stability) or with the real **ArduPlane 4.7.1** firmware as software in the
+simulation, trim, stability) or with the real **ArduPlane 4.7.3** firmware as software in the
 loop (SITL). ArduPilot supplies the motor and servo commands; the model supplies the physics and
 simulated sensors. The browser-based Flight Deck plans tests, shows the flight and keeps the
 recordings. Nothing is flashed to flight-controller hardware.
@@ -18,7 +18,7 @@ sh scripts/run_flight_deck.sh
 ```
 
 The first run creates `.sitl/venv`, installs the Python packages, builds the pinned firmware
-into `.sitl/arduplane-4.7.1` (several minutes) and starts the Flight Deck; later runs start in
+into `.sitl/arduplane-4.7.3` (several minutes) and starts the Flight Deck; later runs start in
 seconds. Open the printed address, normally **http://127.0.0.1:8080/**, and fly **PT1.5 →
 Hover · 20 m → Hover hold → 60 s**. `sh scripts/run_flight_deck.sh --check` runs the
 configuration check and the test suite. Everything local stays under `.sitl/`, which Git
@@ -32,6 +32,7 @@ ignores.
 | [Flight Deck guide](docs/flight_deck.md) | Tests, starting conditions (CG, wind, failures), live values and alerts, review, comparison with aircraft logs, Model Lab |
 | [SITL integration](docs/sitl_integration.md) | Firmware pinning, protocol and timing, channels, sensors, startup, command-line runners and pass criteria, recorded files |
 | [Model reference](docs/model_reference.md) | Axes, aerodynamic data and moment reference, aircraft profiles, propulsion, CG and stability analysis, Python and CLI use |
+| [Hosting](docs/hosting.md) | Public web service: Docker image, automatic updates from `main`, public mode, server setup |
 | [Validation summary](docs/validation_summary.md) | What has been checked, results, and what is not validated |
 | [Changes relative to main](docs/update_2026_10_14.md) | What this work adds to the July model, with migration notes |
 

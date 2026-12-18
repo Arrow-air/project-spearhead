@@ -34,8 +34,9 @@ if [ "$(cat "$venv/.requirements-stamp" 2>/dev/null || true)" != "$stamp" ]; the
 	echo "$stamp" > "$venv/.requirements-stamp"
 fi
 
-if [ ! -x .sitl/arduplane-4.7.1 ]; then
-	echo "Building ArduPlane 4.7.1 SITL (first run only; several minutes)"
+firmware_binary=$(PYTHONPATH=. "$venv/bin/python" -c 'from spearhead.sitl import FIRMWARE_BINARY; print(FIRMWARE_BINARY)')
+if [ ! -x ".sitl/$firmware_binary" ]; then
+	echo "Building ArduPlane SITL ($firmware_binary; first run only; several minutes)"
 	SITL_PYTHON="$venv/bin/python" sh scripts/build_ardupilot_sitl.sh
 fi
 
