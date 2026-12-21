@@ -1,0 +1,27 @@
+# Rebuilds arrowair.com when the Spearhead docs change on main. The website
+# imports docs/ from this repository at build time; this sends the same
+# deploy-docs event that Arrow-Contracts uses, with the organization's
+# REPO_ACCESS_TOKEN.
+
+name: Publish docs
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - docs/**
+  workflow_dispatch:
+
+jobs:
+  dispatch:
+    name: Ask the website to rebuild
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: peter-evans/repository-dispatch@v3
+        with:
+          repository: Arrow-air/website
+          event-type: deploy-docs
+          token: ${{ secrets.REPO_ACCESS_TOKEN }}
+          client-payload: '{"environment": "production"}'

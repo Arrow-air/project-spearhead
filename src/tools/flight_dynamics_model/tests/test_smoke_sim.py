@@ -35,18 +35,16 @@ def test_dynamics_uses_shared_total_force_and_moment(monkeypatch):
     expected_force_b = np.array([params.mass, 2.0 * params.mass, 3.0 * params.mass])
     expected_moment_b = np.array([params.inertia[0, 0], 2.0 * params.inertia[1, 1], 3.0 * params.inertia[2, 2]])
 
-    def fake_force_moment_breakdown(t, state, model_params, control_override=None):
-        return {
-            "total": {
-                "force_b": expected_force_b,
-                "moment_b": expected_moment_b,
-            }
-        }
+    def fake_force_moment_totals(t, state, model_params, control_override=None, wind_ned=None, lift_loads=None,
+                                 rotation=None):
+        return expected_force_b.tolist(), expected_moment_b.tolist(), [0.0, 0.0, 0.0]
 
+    # dynamics() takes the totals from force_moment_totals, which shares its implementation
+    # with compute_force_moment_breakdown (tests/test_force_totals.py checks they agree).
     monkeypatch.setattr(
         dynamics_module,
-        "compute_force_moment_breakdown",
-        fake_force_moment_breakdown,
+        "force_moment_totals",
+        fake_force_moment_totals,
     )
 
     x_dot = dynamics_module.dynamics(0.0, x, params)
