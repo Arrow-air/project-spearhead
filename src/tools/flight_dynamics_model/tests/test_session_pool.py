@@ -456,3 +456,80 @@ def test_server_settings_keep_browser_connections_healthy(monkeypatch, public):
     app.run_gui(public=public, show=False)
     assert run.process_pool_start_method == "spawn"
     assert calls.get("reconnect_timeout") == (15.0 if public else None)
+
+
+def _warm_up(hosted, summary, *, code=0, required=False):
+    """Run warm_up_in_background on a stand-in command that prints ``summary``."""
+    import json
+    import sys
+    import threading
+    finished = threading.Event()
+    original = hosted.__class__.warm_up_in_background
+    script = f"import sys; print({json.dumps(json.dumps(summary))}); sys.exit({code})"
+    original(hosted, [sys.executable, "-c", script], required=required)
+    for _ in range(200):  # the warm-up thread reports within a few seconds
+        if hosted.kernels["state"] != "preparing":
+            finished.set()
+            break
+        threading.Event().wait(.05)
+    assert finished.is_set()
+
+
+def test_flights_wait_in_the_queue_while_kernels_are_prepared(tmp_path):
+    import sys
+    import time
+    hosted = pool(tmp_path, max_flights=1)
+    release = tmp_path / "release-warm-up"
+    # A stand-in warm-up that runs until the test releases it, so nothing outlives the test.
+    hosted.warm_up_in_background([sys.executable, "-c", "import os, sys, time\n"
+                                  "while not os.path.exists(sys.argv[1]): time.sleep(.05)", str(release)], timeout_s=30)
+    a = hosted.session("a")
+    with pytest.raises(QueuedError, match="preparing its numerical models"):
+        a.start_configured(SETUP)
+    hosted.tick()
+    assert not a.manager.started and hosted.health()["kernels"]["state"] == "preparing"
+    assert hosted.health()["ok"]  # the server itself is healthy while preparing
+    hosted.preparing_text = None  # what a finished warm-up does
+    hosted.tick()
+    assert a.manager.started
+    release.touch()
+    deadline = time.monotonic() + 10
+    while hosted.kernels["state"] == "preparing" and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert hosted.kernels["state"] == "failed"  # the stand-in printed no summary
+
+
+def test_successful_warm_up_releases_queued_flights(tmp_path):
+    hosted = pool(tmp_path, max_flights=1)
+    _warm_up(hosted, {"warmup": "done", "ok": True, "mode": "compiled", "compiled": 40, "loaded_from_cache": 0})
+    assert hosted.health()["kernels"]["state"] == "ready" and hosted.health()["kernels"]["mode"] == "compiled"
+    hosted.session("a").start_configured(SETUP)
+    assert hosted.session("a").manager.started
+
+
+@pytest.mark.parametrize("summary,code", [({"warmup": "failed", "error": "JitUnavailable: no numba"}, 1),
+                                          ({"warmup": "done", "ok": False, "compiled_in_second_pass": 2}, 1)])
+def test_failed_warm_up_refuses_flights_only_when_jit_is_required(tmp_path, summary, code):
+    required = pool(tmp_path / "required", max_flights=1)
+    queued = required.session("q")
+    _warm_up(required, summary, code=code, required=True)
+    assert required.health()["ok"] is False and required.health()["kernels"]["state"] == "failed"
+    with pytest.raises(RuntimeError, match="not accepting flights"):
+        required.session("a").start_configured(SETUP)
+    assert not queued.manager.started
+    optional = pool(tmp_path / "optional", max_flights=1)
+    _warm_up(optional, summary, code=code, required=False)
+    assert optional.health()["ok"] and optional.health()["kernels"]["state"] == "failed"
+    optional.session("a").start_configured(SETUP)
+    assert optional.session("a").manager.started
+
+
+def test_visitors_queued_during_a_failed_required_warm_up_get_the_reason(tmp_path):
+    hosted = pool(tmp_path, max_flights=1)
+    hosted.preparing_text = "preparing"
+    b = hosted.session("b")
+    with pytest.raises(QueuedError):
+        b.start_configured(SETUP)
+    hosted.preparing_text, hosted.refusal_text = None, "not accepting flights"
+    hosted.tick()
+    assert not b.manager.started and b.manager.error == "not accepting flights" and hosted.queue == []

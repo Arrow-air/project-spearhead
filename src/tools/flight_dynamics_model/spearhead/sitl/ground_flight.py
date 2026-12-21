@@ -15,6 +15,7 @@ from .__main__ import telemetry_record
 from .flight import parameters_match
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
 from .quad import GROUND_HOME, quad_parameters, ground_home_matches
+from .truth_log import records
 
 
 class GroundMission:
@@ -52,11 +53,14 @@ class GroundMission:
 
 
 def analyse_ground(path, target, duration, normal_arm, mission_accepted, disarmed, events):
-    rows = [json.loads(line) for line in Path(path).open()]
-    x = np.array([row["state"] for row in rows])
-    t = np.array([row["time_s"] for row in rows])
+    x, t, contact, pusher_off, last = [], [], [], True, None
+    for row in records(path):  # every frame, hold included
+        x.append(row["state"]); t.append(row["time_s"]); contact.append(row["ground"]["contact"])
+        # Like all(...) over the frames: stop looking once the pusher has run.
+        pusher_off = pusher_off and row["control"]["throttle"] == 0
+        last = row
+    x, t, contact = np.array(x), np.array(t), np.array(contact)
     altitude = -x[:, 2]
-    contact = np.array([row["ground"]["contact"] for row in rows])
     hover = (altitude > target-1) & (altitude < target+1) & (np.abs(x[:, 5]) < .5)
     # Bound settled hover by contiguous samples, not scattered passages in climb/descent.
     spans = np.split(np.flatnonzero(hover), np.flatnonzero(np.diff(np.flatnonzero(hover)) != 1)+1)
@@ -70,13 +74,13 @@ def analyse_ground(path, target, duration, normal_arm, mission_accepted, disarme
               "settled_hover": bool(hover_time >= max(5, duration-3)),
               "landed_on_gear": bool(contact[-1] and abs(x[-1, 5]) < .1),
               "firmware_disarmed": disarmed, "attitude_envelope": bool(np.max(abs(np.rad2deg(x[:, 6:8]))) < 15),
-              "pusher_off": all(row["control"]["throttle"] == 0 for row in rows)}
+              "pusher_off": pusher_off}
     return {"passed": all(checks.values()), "checks": checks, "hover_duration_s": float(hover_time),
             "mission_hover_duration_s": mission_hover_time,
             "altitude_range_m": [float(min(altitude)), float(max(altitude))],
             "max_tilt_deg": float(np.max(abs(np.rad2deg(x[:, 6:8])))),
             "final_speed_m_s": float(np.linalg.norm(x[-1, 3:6])),
-            "final_ground_normal_force_n": rows[-1]["ground"]["normal_force_n"]}
+            "final_ground_normal_force_n": last["ground"]["normal_force_n"]}
 
 
 def run(args):

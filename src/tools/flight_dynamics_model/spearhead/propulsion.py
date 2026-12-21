@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 
@@ -154,16 +155,37 @@ def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s
                            axial_speed_m_s, params.rho)
 
 
-def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+    """Pusher force and moment about the CG as float lists (numpy's elementwise arithmetic)."""
     sample = pusher_performance(control, params, axial_speed_m_s)
-    force = np.array([sample["thrust_n"], 0., 0.])
-    moment = np.zeros(3)
+    force = [float(sample["thrust_n"]), 0., 0.]
+    moment = [0., 0., 0.]
     if params.pusher_installed and params.pusher_system is not None:
         system = params.pusher_system
         if system.position_body_m is not None:
-            moment += cross3(np.asarray(system.position_body_m)-params.cg_body_xyz, force)
+            position = np.asarray(system.position_body_m, dtype=float).tolist()
+            cg = np.asarray(params.cg_body_xyz, dtype=float).tolist()
+            r0, r1, r2 = (a - b for a, b in zip(position, cg))
+            f0, f1, f2 = force
+            moment = [0. + (r1*f2 - r2*f1), 0. + (r2*f0 - r0*f2), 0. + (r0*f1 - r1*f0)]
         moment[0] += system.reaction_torque_sign*sample["torque_nm"]
     return force, moment
+
+
+def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+    force, moment = _pusher_loads(control, params, axial_speed_m_s)
+    return np.array(force), np.array(moment)
+
+
+def _lift_commands(control: Control, params: AircraftParams) -> tuple[float, ...]:
+    """The per-rotor lift commands ``lift_propulsion`` uses for this control."""
+    lift = params.lift_system
+    if lift is None:
+        return ()
+    commands = control.lift_motor_throttles
+    if commands is None:
+        commands = (control.lift_throttle,) * len(lift.positions_body_m)
+    return tuple(commands)
 
 
 def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarray, np.ndarray, list[dict[str, float]]]:
@@ -196,11 +218,78 @@ def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarra
     return force, moment, samples
 
 
-def propulsion_model(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
-    """Combine independently commanded forward and lift propulsion."""
-    pusher_force, pusher_moment = pusher_propulsion(control, params, axial_speed_m_s)
-    lift_force, lift_moment, _ = lift_propulsion(control, params)
-    return pusher_force + lift_force, pusher_moment + lift_moment
+@dataclass(frozen=True)
+class LiftLoads:
+    """Lift rotor loads for one set of motor commands, computed once per physics frame.
+
+    The lift model is a static bench curve: thrust, torque and current depend only on
+    the motor commands, the profile's nominal battery voltage and fixed geometry (rotor
+    positions, CG, torque signs). None of these change within a physics frame, because
+    the firmware's commands are held for the whole frame and failures are applied to
+    them before the frame starts. So one evaluation serves every RK4 stage, the sensor
+    loads and the battery current of that frame, with bit-identical results.
+
+    This stops being valid if lift loads come to depend on anything that changes within
+    a frame: the aircraft state (inflow or axial velocity, propwash, ground effect),
+    rotor speed or motor temperature states, or a battery voltage that sags during the
+    frame. Such a model must evaluate lift propulsion per derivative evaluation again,
+    as pusher propulsion does (its thrust depends on the axial airspeed).
+
+    ``force_b`` and ``moment_b`` are read-only and ``samples`` are read-only mappings,
+    so callers cannot change the loads that later stages of the frame reuse.
+    """
+
+    params: AircraftParams
+    commands: tuple[float, ...]
+    force_b: np.ndarray
+    moment_b: np.ndarray
+    samples: tuple[MappingProxyType, ...]
+
+    @classmethod
+    def evaluate(cls, control: Control, params: AircraftParams) -> "LiftLoads":
+        force, moment, samples = lift_propulsion(control, params)
+        force.flags.writeable = False
+        moment.flags.writeable = False
+        return cls(params, _lift_commands(control, params), force, moment,
+                   tuple(MappingProxyType(dict(sample)) for sample in samples))
+
+    @property
+    def force(self) -> tuple[float, ...]:
+        return tuple(self.force_b.tolist())
+
+    @property
+    def moment(self) -> tuple[float, ...]:
+        return tuple(self.moment_b.tolist())
+
+    def check(self, control: Control, params: AircraftParams) -> None:
+        """Refuse to reuse these loads for another aircraft or other motor commands."""
+        if params is not self.params or _lift_commands(control, params) != self.commands:
+            raise ValueError("Lift loads were computed for other lift commands or aircraft parameters")
+
+
+def propulsion_model(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                     lift_loads: LiftLoads | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Combine independently commanded forward and lift propulsion.
+
+    ``lift_loads`` reuses the lift loads of the current physics frame (see
+    ``LiftLoads``); without it, lift propulsion is evaluated here.
+    """
+    force, moment = propulsion_loads(control, params, axial_speed_m_s, lift_loads)
+    return np.array(force), np.array(moment)
+
+
+def propulsion_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                     lift_loads: LiftLoads | None = None) -> tuple[list[float], list[float]]:
+    """propulsion_model as float lists, for the integrator."""
+    pusher_force, pusher_moment = _pusher_loads(control, params, axial_speed_m_s)
+    if lift_loads is None:
+        lift_force, lift_moment, _ = lift_propulsion(control, params)
+        lift_force, lift_moment = lift_force.tolist(), lift_moment.tolist()
+    else:
+        lift_loads.check(control, params)
+        lift_force, lift_moment = lift_loads.force, lift_loads.moment
+    return ([a + b for a, b in zip(pusher_force, lift_force)],
+            [a + b for a, b in zip(pusher_moment, lift_moment)])
 
 
 def hover_collective(params: AircraftParams) -> float:
