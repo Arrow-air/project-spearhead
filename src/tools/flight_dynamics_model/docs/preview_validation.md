@@ -14,7 +14,7 @@ the live preview and never touch a production kernel cache.
 | `SPEARHEAD_JIT` | `auto` | Ordinary local runs: compiled if Numba works, otherwise interpreted |
 | `SPEARHEAD_JIT` | `0` | Explicit interpreted execution |
 | `MAX_FLIGHTS` | 2 | Preview validation |
-| CPU and memory | 3 CPUs, 4 GB | Suggested initial validation configuration (`CPUS`, `MEMORY`). This is not a production memory limit; Openship's actual capacity is assessed separately |
+| CPU and memory | 3 CPUs, 3 GiB | The Openship preview's container limits (`CPUS`, `MEMORY`, the script's defaults), with no swap |
 
 Simulation frequency, flight duration limits and the wall-time limit are those of the
 image and are not changed for validation.
@@ -27,7 +27,7 @@ ideally the same kind of machine as the preview server:
 ```sh
 docker build -f src/tools/flight_dynamics_model/Dockerfile \
     --build-arg GIT_SHA=$(git rev-parse HEAD) -t flight-deck:validate .
-CPUS=3 MEMORY=4g src/tools/flight_dynamics_model/scripts/validate_hosted_image.sh flight-deck:validate
+CPUS=3 MEMORY=3g src/tools/flight_dynamics_model/scripts/validate_hosted_image.sh flight-deck:validate
 ```
 
 Every run writes to a new directory `./flight-deck-validation/run-<date>-<id>/` (set `OUT`
@@ -46,7 +46,7 @@ failed; 3 a required measurement was unavailable (unverified). The last line, al
 | `failure` | With an unusable `NUMBA_CACHE_DIR` the server must stop with `JitUnavailable` and a non-zero exit status. The wait is bounded (`FAILURE_POLICY_TIMEOUT_S`, default 180 s): a server that keeps running fails the check | `failure-policy/` |
 | `cold` | **Cold-cache stress tests**, each in its own fresh container, each scenario with its own new empty cache: one forward flight; two simultaneous forward flights. Not the production path: performance is reported, not judged | `cold-fbwa22/`, `cold-two_fbwa/` |
 | `warm` | **The normal production path** in a fresh container: the warm-up, then every visitor scenario, including two simultaneous forward flights, with the performance criteria applied | `warm/` |
-| `long` | Optional: two simultaneous 600-second forward flights (warm cache), mainly for memory at the end of long flights | `long-two_fbwa_600/` |
+| `long` | Optional: two simultaneous 600-second forward flights (warm cache), ending together, within the same limits: the longest flights at the highest concurrency, mainly for memory at their end | `long-two_fbwa_600/` |
 
 Each scenario directory holds `report.json` (all measurements and verdicts),
 `summary.md` (for people), `tool.log`, `tool-exit-status.txt` and `check.txt`, the
@@ -142,7 +142,7 @@ memory samples cover the server's startup and warm-up.
 To run scenarios by hand:
 
 ```sh
-cid=$(docker create --cpus 3 --memory 4g --entrypoint python flight-deck:validate \
+cid=$(docker create --cpus 3 --memory 3g --entrypoint python flight-deck:validate \
     scripts/preview_validation.py --output /tmp/validation --run-id manual-1 --scenario fbwa22 --scenario two_fbwa)
 docker start -a "$cid"; echo "exit status $?"
 mkdir manual-1 && docker cp "$cid:/tmp/validation/." manual-1/ && docker rm "$cid"
@@ -159,7 +159,8 @@ include unrelated processes and only differences between phases are meaningful t
 
 - Warm production path, `fbwa22` and `two_fbwa`: functional and performance passed;
   sustained real-time factor 1.000 for all three flights, slowest 10-second slice 0.999,
-  FDM 0.49–0.51 CPU s per simulated s, FDM peak 564 MB per process, firmware 9 MB, the
+  FDM 0.49–0.51 CPU s per simulated s, FDM peak 564 MB per process (355 MiB with the
+  streaming post-flight analyses), firmware 9 MB, the
   tool process (live observer, plots, reopened recording) 228 MB.
 - Server startup (earlier measurement): first `/healthz` after 6.8 s with an empty
   cache and 1.8 s with a warm one; warm-up done after 13.4 s and 6.9 s; the server about
@@ -173,25 +174,21 @@ include unrelated processes and only differences between phases are meaningful t
 - Two warm 60-second forward flights next to a running, idle web server
   (`with-web-server`): sustained 1.000, slowest slice 0.999; anonymous memory about 280 MB
   idle, 710 MB while the flights run and 1,150 MB at their end.
-- Two simultaneous 600-second forward flights (`two_fbwa_600`, standalone): sustained
-  1.000 and every slice at least 0.998, but each FDM process peaks at 2,175 MB at the end
-  of its flight, against about 300 MB while flying. The peak is the runner's own
-  end-of-flight analysis (`analyse_truth` in `spearhead/sitl/metrics.py` parses the whole
-  `truth.jsonl` into memory, about 3 MB per simulated second; that code is unchanged since
-  9197184). Both flights ending together needed 4.25 GB of anonymous memory, more than
-  the suggested 4 GB validation limit, so the `long` step is expected to be OOM-killed
-  there. The server's own end-of-flight work (plots, reopened recording) stays below
-  250 MB. See the known issues below.
+- Post-flight memory (standalone, two flights ending together; before = 3c50600, after =
+  the streaming analyses). Each runner analyses its truth record when its flight ends:
+
+  | Flights | Peak RSS per runner, before → after | Anonymous memory flying | At the end, before → after |
+  |---|---|---|---|
+  | 2 × 60 s | 564 → 355 MiB | 550–570 MiB | 974 → 568 MiB |
+  | 2 × 300 s | 1,281 → 367–379 MiB | 560–570 MiB | 2,462 → 636 MiB |
+  | 2 × 600 s | 2,175 → 420–431 MiB | 570–580 MiB | 4,254 → 750 MiB |
+
+  All flights sustained 1.000 (slowest 10-second slice 0.997). The 600-second "before"
+  is the measurement of 20 December on the same code. The runner's analysis alone, on a
+  recorded 600-second flight: 1,885 → 143 MiB and 13.0 → 4.6 s. The server's own
+  end-of-flight work (plots, reopened recording) stays below 150 MiB anonymous.
 
 ## Known, separate issues
 
-These are tracked separately and not changed by this work:
-
-- On this build the Start button stays disabled for "Hover · 80 m" with "Hover hold".
 - `MAX_FLIGHT_MINUTES` limits wall time, not simulated time, so a slow server shortens
-  flights.
-- The runner's end-of-flight analysis holds the whole truth record in memory, about 2.2 GB
-  for a 600-second flight, so two long flights ending together can exceed a 4 GB
-  container. Until it is changed, size the memory for it or keep long flights out of the
-  validation limit; it is not caused by the compiled kernels (Numba adds about 100 MB per
-  flight).
+  flights. At 1.0× real time a 600-second flight takes about 11 minutes of the 25.

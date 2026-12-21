@@ -288,6 +288,18 @@ flight and at least 0.95 in every 10-second slice, with no timeouts, unexpected 
 OOM events or kernel compilation in released flight. The development-VM numbers above
 are measurements; the Openship numbers in this paragraph are projections.
 
+**Measured on Openship** (the preview at 3c50600: 3 cores, 3 GiB, no swap,
+`MAX_FLIGHTS=2`, hashed lock, `SPEARHEAD_JIT=required`; reported by the infrastructure
+team, not repeated here): FBWA hold 22 m/s at 1.00× (0.25× before), hover → forward
+and forward → hover at 1.00× in every phase, two FBWA flights at once at 1.00× each,
+default hover at 1.00×, and two simultaneous 300-second FBWA flights at 1.00× in all 29
+10-second slices. Each FDM process used 0.56–0.69 of a core, the web server 0.09–0.19,
+the container 1.7 of 3 with two flights, without throttling; the warm-up took 11.9 s and
+no kernel compiled during a flight. Memory: when both 300-second flights ended together
+each runner reached about 1.2 GB and the container 3,071 MB of 3,072, the post-flight
+analysis that the streaming analyses now replace (see
+[Validating a hosted image](preview_validation.md#measured-on-the-development-vm)).
+
 Startup: with an empty kernel cache the first process compiles the kernels during flight
 setup (4.9–6.6 s instead of 0.8 s); with the cache, setup takes 0.9–1.2 s. Numba and
 llvmlite add about 100 MB to each FDM process's peak memory (363 MB instead of 266 MB in
