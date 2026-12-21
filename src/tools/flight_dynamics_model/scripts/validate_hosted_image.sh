@@ -1,7 +1,7 @@
 #!/bin/sh
 # Validate a hosted Flight Deck image before deployment (see docs/preview_validation.md).
 #
-#   CPUS=3 MEMORY=4g scripts/validate_hosted_image.sh flight-deck:validate
+#   CPUS=3 MEMORY=3g scripts/validate_hosted_image.sh flight-deck:validate
 #
 # Runs only local containers of IMAGE; never contacts the live preview and never touches
 # a production kernel cache. Every run writes to a new directory under $OUT (default
@@ -22,7 +22,7 @@
 #   warm     the normal production path in a fresh container: warm-up, then every
 #            visitor scenario (including two simultaneous forward flights) with the
 #            performance criteria applied
-#   long     optional: two simultaneous 600-second forward flights (about 25 minutes)
+#   long     optional: two simultaneous 600-second forward flights ending together (about 25 minutes)
 #
 # Exit status: 0 all checks passed; 1 a functional check failed; 2 a performance
 # criterion failed; 3 a required measurement was unavailable (unverified).
@@ -30,7 +30,7 @@ set -u
 IMAGE=${1:?usage: $0 IMAGE}
 OUT=${OUT:-$PWD/flight-deck-validation}
 CPUS=${CPUS:-3}
-MEMORY=${MEMORY:-4g}
+MEMORY=${MEMORY:-3g}   # the Openship preview's limit
 PORT=${PORT:-18080}
 STEPS=${STEPS:-image server failure cold warm}
 DOCKER=${DOCKER:-docker}

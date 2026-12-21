@@ -346,6 +346,11 @@ def test_memory_monitor_phases_categories_and_peak_attribution():
     assert summary["phases"]["two_fbwa:released"]["raised_container_peak"] is True
     assert summary["phases"]["two_fbwa:analysis"]["raised_container_peak"] is False
     assert summary["oom_events"] == {"oom": 0, "oom_kill": 0}
+    # The time series behind "how long until memory is back": one entry per sample.
+    trace = summary["trace"]
+    assert [entry[3] for entry in trace] == ["startup", "warmup", "two_fbwa:released", "two_fbwa:analysis"]
+    assert all(entry[1] in (100., 150., 400., 900., 300.) and entry[2] is None for entry in trace)
+    assert [entry[0] for entry in trace] == sorted(entry[0] for entry in trace)
     unavailable = pv.MemoryMonitor(60., reader=lambda: {"available": False, "reason": "no controller"})
     unavailable._sample()
     unavailable.stop()

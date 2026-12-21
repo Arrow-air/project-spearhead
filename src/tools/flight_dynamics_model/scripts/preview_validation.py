@@ -196,6 +196,8 @@ class MemoryMonitor:
         self.lock = threading.Lock()
         self.phases, self.current = {}, None
         self.unavailable = None
+        self.started = time.monotonic()
+        self.trace = []  # [seconds since start, container MiB, anonymous MiB, phase] per sample
         self.stopping = threading.Event()
         self.thread = None
         self.set_phase("startup", "startup")
@@ -220,6 +222,8 @@ class MemoryMonitor:
                 if reading.get(key) is not None:
                     phase[f"max_{key}"] = max(phase[f"max_{key}"] or 0, reading[key])
             phase["last"] = reading
+            self.trace.append([round(time.monotonic() - self.started, 2), _mb(reading.get("current_bytes")),
+                               _mb(reading.get("anon_bytes")), self.current])
         return reading
 
     def _run(self):
@@ -286,7 +290,7 @@ class MemoryMonitor:
                     "unavailable_reason": self.unavailable,
                     "cgroup_version": last.get("version"), "limit_mb": _mb(last.get("max_bytes")),
                     "container_peak_mb": _mb(last.get("peak_bytes")), "oom_events": _events_delta(first, last),
-                    "by_category": by_category, "phases": phases}
+                    "by_category": by_category, "phases": phases, "trace": list(self.trace)}
 
 
 def cgroup_cpu():
@@ -465,8 +469,11 @@ def run_scenario(name, presets, *, root, binary, duration, interval, log, monito
         for flight in flights:
             process = flight["process"]
             if process.poll() is not None:
+                flight.setdefault("exit_wall_s", now - flight["started"])
                 continue
             pid = process.pid
+            if "ending_wall_s" not in flight and _flight_state(flight, duration) == "ending":
+                flight["ending_wall_s"] = now - flight["started"]  # simulated duration reached
             firmware = [child for child in bench._children(pid) if bench._proc_cpu_s(child) is not None]
             sim, hold = bench._last_sim_time(flight["directory"] / "truth.jsonl")
             main, other = bench._thread_cpu_s(pid)
@@ -484,6 +491,9 @@ def run_scenario(name, presets, *, root, binary, duration, interval, log, monito
             state = "setup" if "setup" in states else "released" if "released" in states else "ending"
             monitor.set_phase(f"{name}:{state}", "end_of_flight" if state == "ending" else category)
     timed_out = any(f["process"].poll() is None for f in flights)
+    for flight in flights:
+        if flight["process"].poll() is not None:
+            flight.setdefault("exit_wall_s", time.monotonic() - flight["started"])
     for flight in flights:
         if flight["process"].poll() is None:
             flight["manager"].stop()
@@ -517,6 +527,10 @@ def run_scenario(name, presets, *, root, binary, duration, interval, log, monito
             "ten_second_slices": slices(advancing),
             "slowest_windows": _slowest(advancing),
             "phases": result["phases"],
+            # From the simulated duration being reached to the runner's exit: its end-of-flight
+            # analysis and report (resolution: the sampling interval).
+            "post_flight_s": (round(flight["exit_wall_s"] - flight["ending_wall_s"], 2)
+                              if "ending_wall_s" in flight and "exit_wall_s" in flight else None),
             "cpu_per_simulated_s": result["free_flight_integrated"],
             "peak_memory_mb": flight["peak_mb"],
             "analysis": None if timed_out else end_of_flight_analysis(flight, log),
