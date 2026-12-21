@@ -1,12 +1,12 @@
 """Hover pilot doublets; firmware owns attitude control and motor mixing."""
 
-import json
 from pathlib import Path
 
 import numpy as np
 
 from .doublets import doublet_delta
 from .transition import confirmed_mode_samples
+from .truth_log import free_records, records
 
 HOVER_DOUBLETS = {
     "pitch_doublet": {"channel": 2, "axis": 1, "amplitude": 8., "unit": "deg", "label": "Pitch attitude"},
@@ -47,16 +47,17 @@ def hover_doublet_command(plan, elapsed, confirmed_mode):
 
 
 def analyse_hover_doublet(path, release_at, duration, initial, plan):
-    rows = [json.loads(line) for line in Path(path).open() if line.strip()]
-    rows = [r for r in rows if not r["hold"]]
+    times, x, pwm, throttle = [], [], [], []
+    for r in free_records(path, skip_blank_lines=True):
+        times.append(r["time_s"]); x.append(r["state"]); pwm.append(r["pwm"][4:8]); throttle.append(r["control"]["throttle"])
     base = {"passed": False, "test_kind": "control_doublet", "doublet_plan": plan}
-    if not rows or release_at is None:
+    if not times or release_at is None:
         return dict(base, reason="No free hover doublet frames")
-    times = np.array([r["time_s"] for r in rows]); t = times-release_at
-    x = np.array([r["state"] for r in rows]); pwm = np.array([r["pwm"][4:8] for r in rows])
+    times = np.array(times); t = times-release_at
+    x = np.array(x); pwm = np.array(pwm)
     telemetry = Path(path).with_name("telemetry.jsonl")
-    records = [json.loads(line) for line in telemetry.open() if line.strip()] if telemetry.exists() else []
-    rc = [(r["fdm_time_s"], r["message"].get(f"chan{plan['channel']}_raw")) for r in records
+    rc = [(r["fdm_time_s"], r["message"].get(f"chan{plan['channel']}_raw"))
+          for r in (records(telemetry, skip_blank_lines=True) if telemetry.exists() else ())
           if r["message"].get("mavpackettype") == "RC_CHANNELS"]
     rc = [(time, value) for time, value in rc if value is not None and 900 <= value <= 2100]
     rt = np.array([time-release_at for time, _ in rc]); rv = np.array([value for _, value in rc])
@@ -83,7 +84,7 @@ def analyse_hover_doublet(path, release_at, duration, initial, plan):
               "neutral_input_restored": restored, "confirmed_recovery_mode": bool(recovered[-1]),
               "bounded_attitude": bool(np.max(abs(np.rad2deg(x[:, 6:8]))) <= 20),
               "motor_range": bool(np.all((pwm >= 1100) & (pwm <= 1940))),
-              "pusher_off": bool(max(r["control"]["throttle"] for r in rows) <= .01)}
+              "pusher_off": bool(max(throttle) <= .01)}
     return dict(base, passed=all(checks.values()), experiment_checks=checks, pulses=pulses,
                 free_flight_s=float(t[-1]), peak_attitude_change_deg=np.max(abs(attitude), axis=0).tolist(),
                 peak_rate_deg_s=np.max(abs(rates), axis=0).tolist(),

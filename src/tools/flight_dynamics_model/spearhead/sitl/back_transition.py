@@ -1,11 +1,11 @@
 """FW trim to position-holding hover; firmware owns all motor handover."""
 
-import json
 from pathlib import Path
 
 import numpy as np
 
 from .transition import confirmed_mode_samples
+from .truth_log import free_records
 
 HOVER_MODE = 19  # QLOITER actively decelerates and holds the stopping position.
 
@@ -24,12 +24,13 @@ def back_transition_command(elapsed, confirmed_mode, trim_throttle, dead_zone=60
 
 
 def analyse_back_transition(path, release_at, duration, initial_altitude, final_mode, idle_pwm=1185):
-    rows = [json.loads(line) for line in Path(path).open() if line.strip()]
-    rows = [r for r in rows if not r["hold"]]
-    if not rows or release_at is None:
+    times, state, pwm, throttle = [], [], [], []
+    for r in free_records(path, skip_blank_lines=True):
+        times.append(r["time_s"]); state.append(r["state"]); pwm.append(r["pwm"]); throttle.append(r["control"]["throttle"])
+    if not times or release_at is None:
         return {"passed": False, "test_kind": "back_transition", "reason": "No free-flight frames"}
-    times = np.array([r["time_s"] for r in rows]); t = times-release_at
-    state = np.array([r["state"] for r in rows]); pwm = np.array([r["pwm"] for r in rows])
+    times = np.array(times); t = times-release_at
+    state = np.array(state); pwm = np.array(pwm)
     speed = np.linalg.norm(state[:, 3:6], axis=1); tilt = np.rad2deg(state[:, 6:8]); altitude = -state[:, 2]
     # The inertial vertical rate comes from the recorded body state and attitude.
     phi, theta = state[:, 6], state[:, 7]
@@ -37,7 +38,7 @@ def analyse_back_transition(path, release_at, duration, initial_altitude, final_
     confirmed, evidence = confirmed_mode_samples(times, Path(path).with_name("telemetry.jsonl"), HOVER_MODE)
     hover = ((t >= 10) & confirmed & (speed <= 2) & (abs(vertical) <= 1) & (np.max(abs(tilt), axis=1) <= 10)
              & (abs(altitude-initial_altitude) <= 15) & (np.min(pwm[:, 4:8], axis=1) > idle_pwm)
-             & np.array([r["control"]["throttle"] <= .002 for r in rows]))
+             & np.array([value <= .002 for value in throttle]))
     longest = current = 0.
     for i in range(1, len(t)):
         current = current+times[i]-times[i-1] if hover[i] and hover[i-1] else 0.
@@ -48,5 +49,5 @@ def analyse_back_transition(path, release_at, duration, initial_altitude, final_
             "free_duration_s": float(t[-1]), "longest_hover_s": float(longest), "final_true_airspeed_m_s": float(speed[-1]),
             "peak_abs_pitch_deg": float(np.max(abs(tilt[:, 1]))), "altitude_loss_m": float(max(0, initial_altitude-altitude.min())),
             "initial_forward_peak_pitch_deg": float(np.max(abs(tilt[t < 10, 1]))) if np.any(t < 10) else None,
-            "final_lift_pwm_us": pwm[-1, 4:8].tolist(), "final_pusher_fraction": float(rows[-1]["control"]["throttle"]),
+            "final_lift_pwm_us": pwm[-1, 4:8].tolist(), "final_pusher_fraction": float(throttle[-1]),
             "mode_evidence": {"available": evidence, "mode": "QLOITER", "maximum_age_s": 2., "required_during_hover_interval": True}}
