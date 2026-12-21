@@ -1,3 +1,7 @@
+# Claude Code (personal, not team-shared)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
 # Simulation recordings and generated diagnostic reports stay local.
 /artifacts/
 # macOS and Python caches.
