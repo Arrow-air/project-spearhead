@@ -32,6 +32,9 @@ living engineering record and is published to the Arrow docs site.
 
 | Resource | Description |
 |----------|-------------|
+| [Flight Deck setup guide](src/tools/flight_dynamics_model/docs/setup_guide.md) | Install and run the aircraft model, ArduPilot 4.7.3 SITL and Flight Deck on macOS, Linux or Windows (WSL2) |
+| [Flight dynamics model](src/tools/flight_dynamics_model/README.md) | Overview of the model, the Flight Deck and their documentation |
+| [Flight Deck validation](src/tools/flight_dynamics_model/docs/validation_summary.md) | Concise simulator results, tested cases and remaining limits |
 | [Electrical Master Document](docs/electrical-master.md) | Full electrical architecture (SPH-E-001) |
 | [PT1 Parts List](docs/pt1-parts-list.md) | Electrical procurement for the PT1 build |
 | [PT1 As-Built Note](docs/pt1-as-built-note.md) | PT1 and PT1.5 electrical state as flown, validation log and open checks (SPH-E-006) |
@@ -70,3 +73,16 @@ project-spearhead/
   technical call and active build discussion.
 - The original project proposal lives on the
   [Arrow DAO forum](https://dao.arrowair.com/t/project-spearhead-proposal-discussion/153).
+
+## License
+
+Everything in this repository is licensed under the
+**[CERN Open Hardware Licence Version 2 - Strongly Reciprocal (CERN-OHL-S v2)](LICENSE)**:
+the hardware design (CAD files, drawings, manufacturing files and design
+documentation) and the engineering tools under `src/tools/` (sizing,
+propulsion and flight dynamics models). The licence requires that derivative
+works remain open source under the same terms. Third-party components bundled
+with the packaged tools (the `_internal/` folders under `src/tools/`) keep
+their own licences.
+
+Source location: <https://github.com/Arrow-air/project-spearhead>
