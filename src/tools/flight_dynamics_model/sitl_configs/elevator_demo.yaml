@@ -2,7 +2,7 @@
 # reference model a stable trim for software regression; not a PT1.5 or Spearhead result.
 # Physical +/-1 deg elevator doublet in MANUAL; no attitude controller.
 # 32 m/s provides alpha and nose-up surface authority around diagnostic trim.
-firmware: Plane-4.7.1
+firmware: Plane-4.7.3
 aircraft: reference_design
 aerodynamics: tail_update_2026_10_07
 cg_body_xyz_m: [0.013595893369954063, 0.0, 0.45]

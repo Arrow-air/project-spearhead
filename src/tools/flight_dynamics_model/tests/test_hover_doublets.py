@@ -101,4 +101,4 @@ def test_observer_preserves_actual_hover_rc_readback_for_chart(tmp_path):
     (tmp_path/"telemetry.jsonl").write_text(json.dumps({"fdm_time_s": 40.5, "message": {
         "mavpackettype": "RC_CHANNELS", "chan1_raw": 1500, "chan2_raw": 1700, "chan3_raw": 1500, "chan4_raw": 1500}})+'\n')
     observer = RunObserver(tmp_path); observer.poll()
-    assert observer.snapshot()["pilot_inputs"] == [{"time_s": 40.5, "channels": [1500, 1700, 1500, 1500]}]
+    assert observer.snapshot()["pilot_inputs"] == ({"time_s": 40.5, "channels": (1500, 1700, 1500, 1500)},)

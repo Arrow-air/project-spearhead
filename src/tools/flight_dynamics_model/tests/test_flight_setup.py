@@ -79,7 +79,7 @@ def test_selection_becomes_authoritative_runner_configuration(setup, aircraft, s
     {"aircraft": "unknown"}, {"initial_point": "trim28"}, {"maneuver": "elevator"},
     {"duration_s": float("nan")}, {"duration_s": None}, {"duration_s": 601},
     {"altitude_m": 0}, {"speed_m_s": 28}, {"altitude_m": 30},
-    {"initial_point": "custom_hover", "altitude_m": 40, "maneuver": "hold"},
+    {"initial_point": "custom_hover", "altitude_m": 111, "maneuver": "hold"},
 ])
 def test_invalid_or_unmodelled_choices_are_rejected(changes):
     with pytest.raises(ValueError):
@@ -289,3 +289,16 @@ def test_recordings_with_old_geometry_are_labelled(tmp_path):
     assert recording_label("new", new) == "new"
     assert recording_label("old", old) == "old · legacy geometry (before 14 Oct)"
     assert recording_label("missing", tmp_path / "none") == "missing"
+
+
+@pytest.mark.parametrize("point,altitude", [("hover80", 80), ("custom_hover", 40), ("custom_hover", 110)])
+def test_hover_hold_is_available_at_every_hover_altitude(point, altitude):
+    # "Hover · 80 m" with "Hover hold" used to leave Start disabled: the hold was limited to
+    # 35 m, a limit of the original 20 m test rather than of the model.
+    setup = FlightSetup(initial_point=point, altitude_m=altitude, maneuver="hold").validate()
+    assert setup.scenario == "quad_hover" and setup.config()["altitude_m"] == altitude
+
+
+def test_hover_hold_stops_20_m_above_its_start():
+    from spearhead.sitl.quad import hover_hold_ceiling
+    assert [hover_hold_ceiling(a) for a in (6, 20, 35, 80, 110)] == [40., 40., 55., 100., 120.]

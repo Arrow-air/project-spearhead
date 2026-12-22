@@ -12,7 +12,7 @@ class Params:
 
 
 def indicated_by_ardupilot(json_airspeed, altitude_amsl):
-    """What 4.7.1 sitl_airspeed.cpp makes of the JSON value: TAS / ISA EAS2TAS."""
+    """What ArduPlane 4.7 sitl_airspeed.cpp makes of the JSON value: TAS / ISA EAS2TAS."""
     return json_airspeed/math.sqrt(1.225/ardupilot_isa_density(altitude_amsl))
 
 

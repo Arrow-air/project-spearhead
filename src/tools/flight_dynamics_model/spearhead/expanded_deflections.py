@@ -8,6 +8,7 @@ base database. All increments use matching alpha/beta/speed zero baselines.
 import csv
 from dataclasses import dataclass
 import hashlib
+import math
 import json
 from pathlib import Path
 
@@ -15,6 +16,12 @@ import numpy as np
 from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import ConvexHull
 
+from ._fastmath import bisect_left_span, clip2, interp_span, max2, min2
+from ._jit import kernel, table
+from ._simplex import _ALPHA_HI, _ALPHA_LO, _H, _SC, PlanarInterpolator, bounds_at, contains, pack, values_at
+
+# numpy's rad2deg multiplies by this same double constant.
+_RAD2DEG = 180.0 / math.pi
 from .aerodb import BODY_COEFFICIENT_COLUMNS
 from .deflections import LOADS, SURFACES
 
@@ -28,38 +35,132 @@ class SparseSurface:
         object.__setattr__(self, "alpha_deg", np.unique(self.points[:, 0]))
         object.__setattr__(self, "deflection_deg", np.unique(self.points[:, 1]))
         object.__setattr__(self, "_interpolator", LinearNDInterpolator(self.points, self.coefficients))
+        # Same triangulation and arithmetic as _interpolator, for one point per call (see _simplex).
+        object.__setattr__(self, "_point", PlanarInterpolator(self._interpolator))
         object.__setattr__(self, "hull", self.points[ConvexHull(self.points).vertices])
 
     def bounds_at(self, alpha):
-        cuts = []
-        for first, second in zip(self.hull, np.roll(self.hull, -1, axis=0)):
-            if first[0] == second[0]:
-                if abs(alpha-first[0]) < 1e-9:
-                    cuts.extend([first[1], second[1]])
-            elif min(first[0], second[0])-1e-9 <= alpha <= max(first[0], second[0])+1e-9:
-                cuts.append(first[1]+(alpha-first[0])/(second[0]-first[0])*(second[1]-first[1]))
-        return min(cuts), max(cuts)
+        return self._point.bounds_at(alpha)
 
     def contains(self, alpha, angle):
-        return bool(self._interpolator.tri.find_simplex([alpha, angle]) >= 0)
+        return self._point.contains(float(alpha), float(angle))
 
-    def at(self, alpha_deg, deflection_deg, *, extrapolate=False):
-        alpha = float(np.clip(alpha_deg, self.alpha_deg[0], self.alpha_deg[-1]))
-        direct = np.asarray(self._interpolator([[alpha, deflection_deg]])[0])
-        if np.isfinite(direct).all():
-            return direct, alpha != alpha_deg
-        lo, hi = self.bounds_at(alpha)
-        angle = float(np.clip(deflection_deg, lo, hi))
-        value = np.asarray(self._interpolator([[alpha, angle]])[0])
-        if not np.isfinite(value).all():
-            raise ValueError("Sparse control lookup left the measured convex hull")
-        outside = not self.contains(alpha_deg, deflection_deg)
-        if extrapolate and angle != deflection_deg:
-            # Continue the boundary triangle's deflection slope at fixed alpha.
-            inside = angle + min(.001, (hi-lo)/100) * (1 if angle == lo else -1)
-            inner = self._interpolator([[alpha, inside]])[0]
-            value = value + (deflection_deg-angle)*(value-inner)/(angle-inside)
-        return value, outside
+    def at(self, alpha_deg, deflection_deg, *, extrapolate=False, check_outside=True):
+        value, outside = self.values_at(alpha_deg, deflection_deg, extrapolate=extrapolate,
+                                        check_outside=check_outside)
+        return np.array(value), outside
+
+    def values_at(self, alpha_deg, deflection_deg, *, extrapolate=False, check_outside=True):
+        """``at`` with the six coefficients as a list of floats (see _simplex.values_at)."""
+        *value, alpha, direct = self._point.values_at(alpha_deg, deflection_deg, extrapolate)
+        if direct:
+            return value, alpha != alpha_deg
+        return value, check_outside and not self.contains(alpha_deg, deflection_deg)
+
+
+@kernel
+def interaction_terms(alpha_deg, alpha, elevators, residuals):
+    """The six residual coefficients and the measured elevator at ``alpha_deg`` (np.interp)."""
+    count = len(alpha)
+    return (interp_span(alpha_deg, alpha, residuals[0], 0, count, False, 0.),
+            interp_span(alpha_deg, alpha, residuals[1], 0, count, False, 0.),
+            interp_span(alpha_deg, alpha, residuals[2], 0, count, False, 0.),
+            interp_span(alpha_deg, alpha, residuals[3], 0, count, False, 0.),
+            interp_span(alpha_deg, alpha, residuals[4], 0, count, False, 0.),
+            interp_span(alpha_deg, alpha, residuals[5], 0, count, False, 0.),
+            interp_span(alpha_deg, alpha, elevators, 0, count, False, 0.))
+
+
+# limits_deg is ordered (elevator, aileron, rudder); _LIMIT maps SURFACES order into it.
+_LIMIT = tuple(("elevator", "aileron", "rudder").index(name) for name in SURFACES)
+
+# Coverage flags returned per surface by surface_increments.
+ACTIVE, LIMITED, VELOCITY_HELD, HELD, EXTRAPOLATED = 1, 2, 4, 8, 16
+
+
+@kernel
+def plane_values(fl, ix, plane, alpha_deg, deflection_deg, extrapolate, check):
+    """SparseSurface.values_at for a packed plane: six values and whether outside coverage."""
+    v0, v1, v2, v3, v4, v5, alpha, direct = values_at(fl, ix, plane, alpha_deg, deflection_deg, extrapolate)
+    if direct:
+        outside = alpha != alpha_deg
+    else:
+        outside = check and not contains(fl, ix, plane, alpha_deg, deflection_deg)
+    return v0, v1, v2, v3, v4, v5, outside
+
+
+@kernel
+def _plane_flags(fl, ix, plane, alpha_deg, used, linear, outside):
+    """Coverage flags of one evaluated plane (held, and extrapolated beyond the hull)."""
+    if not outside:
+        return 0
+    flags = HELD
+    sc = ix[_H*plane + _SC]
+    lo, hi = bounds_at(fl, ix, plane, clip2(alpha_deg, fl[sc + _ALPHA_LO], fl[sc + _ALPHA_HI]))
+    if linear and not lo-1e-9 <= used <= hi+1e-9:
+        flags |= EXTRAPOLATED
+    return flags
+
+
+@kernel
+def surface_increments(fl, ix, speeds, first, counts, alpha_deg, angles, limits, speed, linear, check):
+    """Summed single-surface increments (six coefficients), used deflections and flags.
+
+    For each surface in SURFACES order with a nonzero angle: hold, or clip to the limit
+    under the linear policy, evaluate the measured speed planes around ``speed`` (surface
+    ``s`` has ``counts[s]`` planes from ``first[s]``, with speeds in that slice of
+    ``speeds``), interpolate linearly in speed and accumulate, operation for operation as
+    the former per-surface Python loop did.
+    """
+    t0 = t1 = t2 = t3 = t4 = t5 = 0.
+    used0 = used1 = used2 = 0.
+    flags0 = flags1 = flags2 = 0
+    for s in range(3):
+        angle = angles[s]
+        used = clip2(angle, -limits[s], limits[s]) if linear else angle
+        flags = 0
+        if angle != 0:
+            flags |= ACTIVE
+            if used != angle:
+                flags |= LIMITED
+            start, count = first[s], counts[s]
+            clipped = clip2(speed, speeds[start], speeds[start+count-1])
+            upper = min2(bisect_left_span(speeds, start, count, clipped), count-1)
+            lower = upper if speeds[start+upper] == clipped else max2(0, upper-1)
+            # Evaluate every participating plane with the same explicit hold /
+            # bounded extrapolation policy before interpolating coefficients.
+            # Switching abruptly to 25 m/s outside a sparse hull would create
+            # an artificial force jump at alpha=0 or deflection=5 degrees.
+            if clipped != speed:
+                flags |= VELOCITY_HELD
+            c0, c1, c2, c3, c4, c5, outside = plane_values(fl, ix, start+lower, alpha_deg, used, linear, check)
+            if check:
+                flags |= _plane_flags(fl, ix, start+lower, alpha_deg, used, linear,
+                                      outside)
+            if lower != upper:
+                v0, v1, v2, v3, v4, v5, outside = plane_values(fl, ix, start+upper, alpha_deg, used, linear, check)
+                if check:
+                    flags |= _plane_flags(fl, ix, start+upper, alpha_deg, used, linear, outside)
+                weight = (clipped-speeds[start+lower])/(speeds[start+upper]-speeds[start+lower])
+                c0 = c0 + weight*(v0-c0)
+                c1 = c1 + weight*(v1-c1)
+                c2 = c2 + weight*(v2-c2)
+                c3 = c3 + weight*(v3-c3)
+                c4 = c4 + weight*(v4-c4)
+                c5 = c5 + weight*(v5-c5)
+            t0 = t0 + c0
+            t1 = t1 + c1
+            t2 = t2 + c2
+            t3 = t3 + c3
+            t4 = t4 + c4
+            t5 = t5 + c5
+        if s == 0:
+            used0, flags0 = used, flags
+        elif s == 1:
+            used1, flags1 = used, flags
+        else:
+            used2, flags2 = used, flags
+    return t0, t1, t2, t3, t4, t5, used0, used1, used2, flags0, flags1, flags2
 
 
 @dataclass(frozen=True)
@@ -71,85 +172,94 @@ class ExpandedDeflections:
     audit_cases: list
     beta_deg: float = 0.
 
+    def __post_init__(self):
+        # Only the query alpha changes. Keep the two rudder signs independent.
+        tables = {}
+        for sign in (-1, 1):
+            cases = sorted((r for r in self.interactions if np.sign(r["rudder"]) == sign),
+                           key=lambda r: r["alpha"])
+            if cases:
+                residuals = np.array([r["residual"] for r in cases], dtype=float).T
+                tables[sign] = (cases, table([r["alpha"] for r in cases], np.float64),
+                                table([r["elevator"] for r in cases], np.float64),
+                                tuple(table(column, np.float64) for column in residuals))
+        object.__setattr__(self, "_interaction_tables", tables)
+        object.__setattr__(self, "_speeds", {name: sorted(planes) for name, planes in self.planes.items()})
+        # Every speed plane in SURFACES order, packed for surface_increments.
+        speeds = [self._speeds[name] for name in SURFACES]
+        floats, ints, _ = pack([self.planes[name][speed]._interpolator
+                                for name, planes in zip(SURFACES, speeds) for speed in planes])
+        counts = [len(planes) for planes in speeds]
+        object.__setattr__(self, "_packed", (floats, ints, table(sum(speeds, []), np.float64),
+                                             table(np.cumsum([0, *counts[:-1]]), np.int64),
+                                             table(counts, np.int64)))
+        # interaction_terms reproduces np.interp for strictly increasing grids only.
+        object.__setattr__(self, "_interaction_exact", all(
+            all(a < b for a, b in zip(grid[:-1], grid[1:])) for _, grid, _, _ in tables.values()))
+
     @property
     def surfaces(self):
         return {name: planes[25.] for name, planes in self.planes.items()}
 
     def increments_at(self, alpha_deg, beta_deg, control, *, deflection_policy="hold",
-                      limits_deg=(5., 5., 5.), velocity_m_s=None):
+                      limits_deg=(5., 5., 5.), velocity_m_s=None, include_coverage=True):
+        """Keep the same force calculation when the caller discards the diagnostic report."""
         if deflection_policy not in ("hold", "linear"):
             raise ValueError("Deflection policy must be hold or linear")
-        if len(limits_deg) != 3 or not np.isfinite(limits_deg).all() or not all(0 < v <= 45 for v in limits_deg):
+        if len(limits_deg) != 3 or not all(map(math.isfinite, limits_deg)) or not all(0 < v <= 45 for v in limits_deg):
             raise ValueError("Surface limits must contain three positive angles up to 45 degrees")
         speed = 25. if velocity_m_s is None else float(velocity_m_s)
-        if not np.isfinite([alpha_deg, beta_deg, speed]).all() or speed < 0:
+        if not all(map(math.isfinite, (alpha_deg, beta_deg, speed))) or speed < 0:
             raise ValueError("Control lookup coordinates must be finite with nonnegative speed")
         for measured_speed in (10., 15., 25.):
             if abs(speed-measured_speed) < 1e-9:
                 speed = measured_speed
-        total = np.zeros(6)
-        held, extrapolated, limited, velocity_held, active = [], [], [], [], []
-        limits = dict(zip(("elevator", "aileron", "rudder"), limits_deg))
-        used_angles = {}
-        for name, field in SURFACES.items():
-            angle = float(np.rad2deg(getattr(control, field)))
-            if not np.isfinite(angle):
+        angles = []
+        for field in SURFACES.values():
+            angle = float(getattr(control, field)) * _RAD2DEG
+            if not math.isfinite(angle):
                 raise ValueError("Control deflections must be finite")
-            used = float(np.clip(angle, -limits[name], limits[name])) if deflection_policy == "linear" else angle
-            used_angles[name] = used
-            if angle == 0:
-                continue
-            active.append(name)
-            if used != angle:
-                limited.append(name)
-            planes = self.planes[name]
-            speeds = sorted(planes)
-            clipped = float(np.clip(speed, speeds[0], speeds[-1]))
-            upper = int(np.searchsorted(speeds, clipped))
-            upper = min(upper, len(speeds)-1)
-            lower = upper if speeds[upper] == clipped else max(0, upper-1)
-            selected = [speeds[lower]] if lower == upper else [speeds[lower], speeds[upper]]
-            # Evaluate every participating plane with the same explicit hold /
-            # bounded extrapolation policy before interpolating coefficients.
-            # Switching abruptly to 25 m/s outside a sparse hull would create
-            # an artificial force jump at alpha=0 or deflection=5 degrees.
-            if clipped != speed:
-                velocity_held.append(name)
-            values = []
-            for velocity in selected:
-                surface = planes[velocity]
-                value, outside = surface.at(alpha_deg, used, extrapolate=deflection_policy == "linear")
-                values.append(value)
-                if outside and name not in held:
-                    held.append(name)
-                if outside:
-                    a = float(np.clip(alpha_deg, surface.alpha_deg[0], surface.alpha_deg[-1]))
-                    lo, hi = surface.bounds_at(a)
-                    if deflection_policy == "linear" and not lo-1e-9 <= used <= hi+1e-9 and name not in extrapolated:
-                        extrapolated.append(name)
-            total += values[0] if len(values) == 1 else values[0]+(clipped-selected[0])/(selected[1]-selected[0])*(values[1]-values[0])
+            angles.append(angle)
+        linear = deflection_policy == "linear"
+        result = surface_increments(
+            *self._packed, float(alpha_deg), (angles[0], angles[1], angles[2]),
+            (float(limits_deg[_LIMIT[0]]), float(limits_deg[_LIMIT[1]]), float(limits_deg[_LIMIT[2]])),
+            speed, linear, bool(include_coverage))
+        total, flags = list(result[:6]), result[9:]
+        used_angles = dict(zip(SURFACES, result[6:9]))
+        limits = dict(zip(("elevator", "aileron", "rudder"), limits_deg))
+        names = list(SURFACES)
+        active = [n for n, f in zip(names, flags) if f & ACTIVE]
+        limited = [n for n, f in zip(names, flags) if f & LIMITED]
+        velocity_held = [n for n, f in zip(names, flags) if f & VELOCITY_HELD]
+        held = [n for n, f in zip(names, flags) if f & HELD]
+        extrapolated = [n for n, f in zip(names, flags) if f & EXTRAPOLATED]
         interaction_applied = False
         interaction_exact = False
         de, dr = used_angles["elevator"], used_angles["rudder"]
         if de < 0 and dr != 0:
-            sign = np.sign(dr)
-            cases = sorted([r for r in self.interactions if np.sign(r["rudder"]) == sign], key=lambda r: r["alpha"])
-            alpha = np.array([r["alpha"] for r in cases])
-            residual = np.array([r["residual"] for r in cases])
-            value = np.array([np.interp(alpha_deg, alpha, residual[:, j]) for j in range(6)])
-            measured_de = np.interp(alpha_deg, alpha, [r["elevator"] for r in cases])
-            total += value*min(1., de/measured_de)*min(1., abs(dr)/15.)
+            cases, alpha, elevators, residuals = self._interaction_tables[1 if dr > 0 else -1]
+            if self._interaction_exact:
+                *value, measured_de = interaction_terms(float(alpha_deg), alpha, elevators, residuals)
+            else:
+                value = [_numpy_interp(alpha_deg, alpha, column) for column in residuals]
+                measured_de = _numpy_interp(alpha_deg, alpha, elevators)
+            elevator_fraction, rudder_fraction = min(1., de/measured_de), min(1., abs(dr)/15.)
+            total = [s + v*elevator_fraction*rudder_fraction for s, v in zip(total, value)]
             interaction_applied = True
-            interaction_exact = any(abs(alpha_deg-r["alpha"]) < 1e-9 and abs(de-r["elevator"]) < 1e-9
-                                    and abs(dr-r["rudder"]) < 1e-9 and speed == 25. and beta_deg == 0.
-                                    for r in cases)
+            interaction_exact = include_coverage and any(
+                abs(alpha_deg-r["alpha"]) < 1e-9 and abs(de-r["elevator"]) < 1e-9
+                and abs(dr-r["rudder"]) < 1e-9 and speed == 25. and beta_deg == 0.
+                for r in cases)
+        if not include_coverage:
+            return dict(zip(BODY_COEFFICIENT_COLUMNS, total)), None
         beta_held = bool(active) and abs(beta_deg) > 1e-9
         coverage = {name: {"alpha_deg": [float(s.alpha_deg[0]), float(s.alpha_deg[-1])],
                            "deflection_deg": [float(s.deflection_deg[0]), float(s.deflection_deg[-1])],
                            "convex_hull_alpha_deflection_deg": s.hull.tolist(),
                            "measured_velocities_m_s": sorted(self.planes[name])}
                     for name, s in self.surfaces.items()}
-        return dict(zip(BODY_COEFFICIENT_COLUMNS, total.tolist())), {
+        return dict(zip(BODY_COEFFICIENT_COLUMNS, total)), {
             "held_surfaces": held, "extrapolated_surfaces": extrapolated,
             "travel_limited_surfaces": limited, "velocity_held_surfaces": velocity_held,
             "deflection_policy": deflection_policy, "assumed_limits_deg": limits if deflection_policy == "linear" else None,
@@ -160,6 +270,10 @@ class ExpandedDeflections:
             "within_measured_coverage": not held and not beta_held and not extrapolated and not limited
                                         and not velocity_held and (not interaction_applied or interaction_exact),
             "coverage": coverage}
+
+
+def _numpy_interp(x, xp, fp):
+    return np.interp(x, xp, fp)
 
 
 def load_expanded_deflections(path, reference):

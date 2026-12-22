@@ -1,4 +1,4 @@
-"""Normally armed ArduPlane 4.7.1 ground takeoff, VTOL loiter and landing."""
+"""Normally armed ArduPlane ground takeoff, VTOL loiter and landing."""
 
 import argparse
 import json
@@ -13,8 +13,9 @@ import numpy as np
 from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .flight import parameters_match
-from . import ardupilot_density_ratio, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
 from .quad import GROUND_HOME, quad_parameters, ground_home_matches
+from .truth_log import records
 
 
 class GroundMission:
@@ -52,11 +53,14 @@ class GroundMission:
 
 
 def analyse_ground(path, target, duration, normal_arm, mission_accepted, disarmed, events):
-    rows = [json.loads(line) for line in Path(path).open()]
-    x = np.array([row["state"] for row in rows])
-    t = np.array([row["time_s"] for row in rows])
+    x, t, contact, pusher_off, last = [], [], [], True, None
+    for row in records(path):  # every frame, hold included
+        x.append(row["state"]); t.append(row["time_s"]); contact.append(row["ground"]["contact"])
+        # Like all(...) over the frames: stop looking once the pusher has run.
+        pusher_off = pusher_off and row["control"]["throttle"] == 0
+        last = row
+    x, t, contact = np.array(x), np.array(t), np.array(contact)
     altitude = -x[:, 2]
-    contact = np.array([row["ground"]["contact"] for row in rows])
     hover = (altitude > target-1) & (altitude < target+1) & (np.abs(x[:, 5]) < .5)
     # Bound settled hover by contiguous samples, not scattered passages in climb/descent.
     spans = np.split(np.flatnonzero(hover), np.flatnonzero(np.diff(np.flatnonzero(hover)) != 1)+1)
@@ -70,13 +74,13 @@ def analyse_ground(path, target, duration, normal_arm, mission_accepted, disarme
               "settled_hover": bool(hover_time >= max(5, duration-3)),
               "landed_on_gear": bool(contact[-1] and abs(x[-1, 5]) < .1),
               "firmware_disarmed": disarmed, "attitude_envelope": bool(np.max(abs(np.rad2deg(x[:, 6:8]))) < 15),
-              "pusher_off": all(row["control"]["throttle"] == 0 for row in rows)}
+              "pusher_off": pusher_off}
     return {"passed": all(checks.values()), "checks": checks, "hover_duration_s": float(hover_time),
             "mission_hover_duration_s": mission_hover_time,
             "altitude_range_m": [float(min(altitude)), float(max(altitude))],
             "max_tilt_deg": float(np.max(abs(np.rad2deg(x[:, 6:8])))),
             "final_speed_m_s": float(np.linalg.norm(x[-1, 3:6])),
-            "final_ground_normal_force_n": rows[-1]["ground"]["normal_force_n"]}
+            "final_ground_normal_force_n": last["ground"]["normal_force_n"]}
 
 
 def run(args):
@@ -93,7 +97,7 @@ def run(args):
                   Q_GUIDED_MODE=1, Q_OPTIONS=65536, Q_NAVALT_MIN=2,
                   Q_WP_SPD_UP=1, Q_WP_SPD_DN=1, Q_LAND_FINAL_SPD=.5, TERRAIN_ENABLE=0)
     overlay = output / "quad.parm"
-    overlay.write_text((CONFIG_ROOT / "plane_4_7_1.parm").read_text()+"\n"+
+    overlay.write_text((CONFIG_ROOT / PARAMETER_FILE).read_text()+"\n"+
                        "\n".join(f"{key} {value}" for key, value in params.items())+"\n")
     mission = GroundMission(manifest["config"]["altitude_m"], args.duration)
     manifest.update(firmware=firmware, test_kind="quad_ground", interactive=False,
@@ -141,6 +145,8 @@ def run(args):
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1", "--home", sitl_home_argument(),
                            "--rate", "200", "--speedup", "1", "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(overlay), "--wipe"]
+                if args.rc_in_port is not None:
+                    command += ["--rc-in-port", str(args.rc_in_port)]
                 manifest["sitl_command"] = command
                 (output / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
                 process = subprocess.Popen(command, cwd=output, stdout=slog, stderr=subprocess.STDOUT)
@@ -178,7 +184,7 @@ def run(args):
                                 disarmed = True; set_phase("LANDED")
                                 break
                         elif kind == "AUTOPILOT_VERSION":
-                            if msg.flight_sw_version != 0x040701ff:
+                            if msg.flight_sw_version != FIRMWARE_SW_VERSION:
                                 raise RuntimeError("Unexpected firmware version")
                             version = True
                         elif kind == "PARAM_VALUE" and msg.param_id in params:
@@ -262,6 +268,7 @@ def main():
     parser.add_argument("--duration", type=float, default=60, help="Hover dwell; climb/landing are additional")
     parser.add_argument("--port", type=int, default=19602)
     parser.add_argument("--mavlink-port", type=int, default=16360)
+    parser.add_argument("--rc-in-port", type=int, help="Firmware RC input UDP port; set per concurrent flight")
     args = parser.parse_args()
     if not np.isfinite(args.duration) or not 15 <= args.duration <= 600:
         parser.error("Hover dwell must be 15–600 seconds")

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import csv
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 
+from ._fastmath import clip_scalar, cross3
+from ._paths import frozen_lookup, resolved_path
 from .controls import Control
 from .params import AircraftParams
 
@@ -31,15 +36,73 @@ class StaticPerformance:
             raise ValueError(f"Lift voltage {voltage_v} V is outside the curve range {self.voltages[0]}–{self.voltages[-1]} V")
         if not np.isfinite(throttle):
             raise ValueError("Lift throttle must be finite")
-        throttle = float(np.clip(throttle, 0.0, 1.0))
-        samples = np.array([
-            [np.interp(throttle, self.throttles, values[:, column]) for column in range(len(CURVE_FIELDS))]
-            for values in self.values
-        ])
+        throttle = clip_scalar(throttle, 0.0, 1.0)
+        throttles, voltages, rows = self._fast()
+        at_throttle = _interp_point(throttle, throttles)
+        samples = [[_interp_apply(at_throttle, throttles, column) for column in row] for row in rows]
+        at_voltage = _interp_point(float(voltage_v), voltages)
         return {
-            field: float(np.interp(voltage_v, self.voltages, samples[:, column]))
-            for column, field in enumerate(CURVE_FIELDS)
+            field: _interp_apply(at_voltage, voltages, [sample[index] for sample in samples])
+            for index, field in enumerate(CURVE_FIELDS)
         }
+
+    def lookup_many(self, voltage_v: float, throttles) -> list[dict[str, float]]:
+        """``[lookup(voltage_v, t) for t in throttles]`` with the voltage located once."""
+        throttle_grid, voltages, rows = self._fast()
+        voltage_ok = np.isfinite(voltage_v) and voltages[0] <= voltage_v <= voltages[-1]
+        if not voltage_ok or any(not np.isfinite(throttle) for throttle in throttles):
+            return [self.lookup(voltage_v, throttle) for throttle in throttles]  # Raises as lookup does.
+        voltage_v = float(voltage_v)
+        at_voltage = _interp_point(voltage_v, voltages)
+        results = []
+        for throttle in throttles:
+            at_throttle = _interp_point(clip_scalar(throttle, 0.0, 1.0), throttle_grid)
+            samples = [[_interp_apply(at_throttle, throttle_grid, column) for column in row] for row in rows]
+            results.append({field: _interp_apply(at_voltage, voltages, [sample[index] for sample in samples])
+                            for index, field in enumerate(CURVE_FIELDS)})
+        return results
+
+    def _fast(self):
+        """Grid as Python lists, built once: lookups run every physics step."""
+        cached = self.__dict__.get("_fast_grid")
+        if cached is None:
+            cached = (self.throttles.astype(float).tolist(), self.voltages.astype(float).tolist(),
+                      [[values[:, column].astype(float).tolist() for column in range(len(CURVE_FIELDS))]
+                       for values in self.values])
+            object.__setattr__(self, "_fast_grid", cached)
+        return cached
+
+
+def _interp_point(x, xp):
+    """Locate x on increasing xp the way numpy.interp does (scalar x)."""
+    if x == xp[-1]:
+        return x, -1
+    if x < xp[0]:
+        return x, -2
+    if x > xp[-1]:
+        return x, -3
+    j = bisect_right(xp, x) - 1
+    return x, j
+
+
+def _interp_apply(located, xp, fp):
+    """numpy.interp's arithmetic for one located point (bit-identical on x86-64)."""
+    x, j = located
+    if j == -1:
+        return fp[-1]
+    if j == -2:
+        return fp[0]
+    if j == -3:
+        return fp[-1]
+    if xp[j] == x:
+        return fp[j]
+    slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j])
+    result = slope*(x - xp[j]) + fp[j]
+    if result != result:  # NaN in one direction: try the other, as numpy does.
+        result = slope*(x - xp[j + 1]) + fp[j + 1]
+        if result != result and fp[j] == fp[j + 1]:
+            result = fp[j]
+    return result
 
 
 @lru_cache(maxsize=8)
@@ -66,8 +129,12 @@ def _load_performance(path: str, modified_ns: int, size: int) -> StaticPerforman
 
 
 def load_static_performance(path: str | Path) -> StaticPerformance:
-    path = Path(path).resolve()
-    info = path.stat()
+    return frozen_lookup(("lift curve", os.fspath(path)), lambda: _load_static_performance_checked(path))
+
+
+def _load_static_performance_checked(path):
+    path = resolved_path(path)
+    info = os.stat(path)
     return _load_performance(str(path), info.st_mtime_ns, info.st_size)
 
 
@@ -88,16 +155,37 @@ def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s
                            axial_speed_m_s, params.rho)
 
 
-def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+    """Pusher force and moment about the CG as float lists (numpy's elementwise arithmetic)."""
     sample = pusher_performance(control, params, axial_speed_m_s)
-    force = np.array([sample["thrust_n"], 0., 0.])
-    moment = np.zeros(3)
+    force = [float(sample["thrust_n"]), 0., 0.]
+    moment = [0., 0., 0.]
     if params.pusher_installed and params.pusher_system is not None:
         system = params.pusher_system
         if system.position_body_m is not None:
-            moment += np.cross(np.asarray(system.position_body_m)-params.cg_body_xyz, force)
+            position = np.asarray(system.position_body_m, dtype=float).tolist()
+            cg = np.asarray(params.cg_body_xyz, dtype=float).tolist()
+            r0, r1, r2 = (a - b for a, b in zip(position, cg))
+            f0, f1, f2 = force
+            moment = [0. + (r1*f2 - r2*f1), 0. + (r2*f0 - r0*f2), 0. + (r0*f1 - r1*f0)]
         moment[0] += system.reaction_torque_sign*sample["torque_nm"]
     return force, moment
+
+
+def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+    force, moment = _pusher_loads(control, params, axial_speed_m_s)
+    return np.array(force), np.array(moment)
+
+
+def _lift_commands(control: Control, params: AircraftParams) -> tuple[float, ...]:
+    """The per-rotor lift commands ``lift_propulsion`` uses for this control."""
+    lift = params.lift_system
+    if lift is None:
+        return ()
+    commands = control.lift_motor_throttles
+    if commands is None:
+        commands = (control.lift_throttle,) * len(lift.positions_body_m)
+    return tuple(commands)
 
 
 def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarray, np.ndarray, list[dict[str, float]]]:
@@ -120,21 +208,88 @@ def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarra
     force = np.zeros(3)
     moment = np.zeros(3)
     samples = []
-    for position, sign, command in zip(lift.positions_body_m, lift.reaction_torque_signs, commands):
-        sample = curve.lookup(params.battery.voltage_v, command)
+    rotor_samples = curve.lookup_many(params.battery.voltage_v, commands)
+    for position, sign, sample in zip(lift.positions_body_m, lift.reaction_torque_signs, rotor_samples):
         rotor_force = np.array([0.0, 0.0, -sample["thrust_n"]])
         force += rotor_force
-        moment += np.cross(np.asarray(position) - params.cg_body_xyz, rotor_force)
+        moment += cross3(np.asarray(position) - params.cg_body_xyz, rotor_force)
         moment[2] += sign * sample["torque_nm"]
         samples.append(sample)
     return force, moment, samples
 
 
-def propulsion_model(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
-    """Combine independently commanded forward and lift propulsion."""
-    pusher_force, pusher_moment = pusher_propulsion(control, params, axial_speed_m_s)
-    lift_force, lift_moment, _ = lift_propulsion(control, params)
-    return pusher_force + lift_force, pusher_moment + lift_moment
+@dataclass(frozen=True)
+class LiftLoads:
+    """Lift rotor loads for one set of motor commands, computed once per physics frame.
+
+    The lift model is a static bench curve: thrust, torque and current depend only on
+    the motor commands, the profile's nominal battery voltage and fixed geometry (rotor
+    positions, CG, torque signs). None of these change within a physics frame, because
+    the firmware's commands are held for the whole frame and failures are applied to
+    them before the frame starts. So one evaluation serves every RK4 stage, the sensor
+    loads and the battery current of that frame, with bit-identical results.
+
+    This stops being valid if lift loads come to depend on anything that changes within
+    a frame: the aircraft state (inflow or axial velocity, propwash, ground effect),
+    rotor speed or motor temperature states, or a battery voltage that sags during the
+    frame. Such a model must evaluate lift propulsion per derivative evaluation again,
+    as pusher propulsion does (its thrust depends on the axial airspeed).
+
+    ``force_b`` and ``moment_b`` are read-only and ``samples`` are read-only mappings,
+    so callers cannot change the loads that later stages of the frame reuse.
+    """
+
+    params: AircraftParams
+    commands: tuple[float, ...]
+    force_b: np.ndarray
+    moment_b: np.ndarray
+    samples: tuple[MappingProxyType, ...]
+
+    @classmethod
+    def evaluate(cls, control: Control, params: AircraftParams) -> "LiftLoads":
+        force, moment, samples = lift_propulsion(control, params)
+        force.flags.writeable = False
+        moment.flags.writeable = False
+        return cls(params, _lift_commands(control, params), force, moment,
+                   tuple(MappingProxyType(dict(sample)) for sample in samples))
+
+    @property
+    def force(self) -> tuple[float, ...]:
+        return tuple(self.force_b.tolist())
+
+    @property
+    def moment(self) -> tuple[float, ...]:
+        return tuple(self.moment_b.tolist())
+
+    def check(self, control: Control, params: AircraftParams) -> None:
+        """Refuse to reuse these loads for another aircraft or other motor commands."""
+        if params is not self.params or _lift_commands(control, params) != self.commands:
+            raise ValueError("Lift loads were computed for other lift commands or aircraft parameters")
+
+
+def propulsion_model(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                     lift_loads: LiftLoads | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Combine independently commanded forward and lift propulsion.
+
+    ``lift_loads`` reuses the lift loads of the current physics frame (see
+    ``LiftLoads``); without it, lift propulsion is evaluated here.
+    """
+    force, moment = propulsion_loads(control, params, axial_speed_m_s, lift_loads)
+    return np.array(force), np.array(moment)
+
+
+def propulsion_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                     lift_loads: LiftLoads | None = None) -> tuple[list[float], list[float]]:
+    """propulsion_model as float lists, for the integrator."""
+    pusher_force, pusher_moment = _pusher_loads(control, params, axial_speed_m_s)
+    if lift_loads is None:
+        lift_force, lift_moment, _ = lift_propulsion(control, params)
+        lift_force, lift_moment = lift_force.tolist(), lift_moment.tolist()
+    else:
+        lift_loads.check(control, params)
+        lift_force, lift_moment = lift_loads.force, lift_loads.moment
+    return ([a + b for a, b in zip(pusher_force, lift_force)],
+            [a + b for a, b in zip(pusher_moment, lift_moment)])
 
 
 def hover_collective(params: AircraftParams) -> float:

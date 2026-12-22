@@ -9,6 +9,7 @@ Surface interactions and aerodynamic rate derivatives are not measured here.
 from __future__ import annotations
 
 import csv
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +18,7 @@ import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
 from .aerodb import BODY_COEFFICIENT_COLUMNS
+from ._paths import frozen_lookup, resolved_path
 from .params import AeroDBReference
 
 SURFACES = {"aileron": "da", "elevator": "de", "rudder": "dr"}
@@ -49,7 +51,7 @@ class DeflectionDatabase:
     case_count: int
 
     def increments_at(self, alpha_deg: float, beta_deg: float, control, *,
-                      deflection_policy="hold", limits_deg=(5., 5., 5.), velocity_m_s=None):
+                      deflection_policy="hold", limits_deg=(5., 5., 5.), velocity_m_s=None, include_coverage=True):
         if deflection_policy not in ("hold", "linear"):
             raise ValueError("Deflection policy must be hold or linear")
         if len(limits_deg) != 3 or not np.isfinite(limits_deg).all() or not all(0 < v <= 45 for v in limits_deg):
@@ -78,6 +80,8 @@ class DeflectionDatabase:
             total += increment
             if outside:
                 held.append(name)
+        if not include_coverage:
+            return dict(zip(BODY_COEFFICIENT_COLUMNS, total.tolist())), None
         beta_held = bool(active) and abs(beta_deg - self.beta_deg) > 1e-9
         return dict(zip(BODY_COEFFICIENT_COLUMNS, total.tolist())), {
             "held_surfaces": held,
@@ -184,8 +188,13 @@ def _cached(path: str, mtime_ns: int, size: int, reference_key: tuple) -> Deflec
 
 
 def load_deflection_database_cached(path: str | Path, reference: AeroDBReference) -> DeflectionDatabase:
-    path = Path(path).resolve()
-    stat = path.stat()
+    return frozen_lookup(("deflections", os.fspath(path), id(reference)),
+                         lambda: _load_deflection_database_checked(path, reference), keep=reference)
+
+
+def _load_deflection_database_checked(path, reference):
+    path = resolved_path(path)
+    stat = os.stat(path)
     key = (reference.rho, reference.V_ref, reference.S, reference.b, reference.c,
            tuple(reference.moment_center_body_xyz.tolist()))
     return _cached(str(path), stat.st_mtime_ns, stat.st_size, key)

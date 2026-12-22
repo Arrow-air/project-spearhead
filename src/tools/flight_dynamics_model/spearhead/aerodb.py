@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import csv
+import os
 from dataclasses import dataclass
 import re
 from pathlib import Path
@@ -10,6 +12,8 @@ from pathlib import Path
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
+from ._fastmath import cross3, clip_scalar
+from ._paths import frozen_lookup, resolved_path
 from .params import AeroDBReference
 
 BODY_COEFFICIENT_COLUMNS = ("cfx", "cfy", "cfz", "cmx", "cmy", "cmz")
@@ -208,6 +212,17 @@ class AeroDatabase:
             for column, table in self.coefficient_tables.items()
         }
         object.__setattr__(self, "_interpolators", interpolators)
+        # Scalar fast path used every physics step. RegularGridInterpolator spends
+        # most of a single-point call validating input, so the same bilinear formula
+        # is evaluated here directly on Python floats, in the order scipy's
+        # evaluate_linear_2d uses (bit-identical on x86-64; see test_fastmath).
+        fast = self.alpha_grid_deg.size >= 2 and self.beta_grid_deg.size >= 2
+        object.__setattr__(self, "_fast", None if not fast else (
+            self.alpha_grid_deg.astype(float).tolist(),
+            self.beta_grid_deg.astype(float).tolist(),
+            [(column, np.asarray(table, dtype=float).tolist())
+             for column, table in self.coefficient_tables.items()],
+        ))
 
     @property
     def alpha_bounds_deg(self) -> tuple[float, float]:
@@ -227,8 +242,10 @@ class AeroDatabase:
         alpha_query = float(alpha_deg)
         beta_query = float(beta_deg)
         if clamp:
-            alpha_query = np.clip(alpha_query, *self.alpha_bounds_deg)
-            beta_query = np.clip(beta_query, *self.beta_bounds_deg)
+            alpha_query = clip_scalar(alpha_query, *self.alpha_bounds_deg)
+            beta_query = clip_scalar(beta_query, *self.beta_bounds_deg)
+        if self._fast is not None:
+            return self._coefficients_fast(float(alpha_query), float(beta_query), alpha_deg, beta_deg)
         point = np.array([[alpha_query, beta_query]])
         try:
             return {
@@ -241,6 +258,27 @@ class AeroDatabase:
                 f"alpha={alpha_deg} deg in {self.alpha_bounds_deg}, "
                 f"beta={beta_deg} deg in {self.beta_bounds_deg}"
             ) from exc
+
+    def _coefficients_fast(self, alpha, beta, alpha_deg, beta_deg):
+        alphas, betas, tables = self._fast
+        if not (alphas[0] <= alpha <= alphas[-1] and betas[0] <= beta <= betas[-1]):
+            raise ValueError(
+                "ADB interpolation requested outside alpha/beta bounds: "
+                f"alpha={alpha_deg} deg in {self.alpha_bounds_deg}, "
+                f"beta={beta_deg} deg in {self.beta_bounds_deg}"
+            )
+        # Interval i with grid[i] <= x < grid[i+1]; the upper bound uses the last interval.
+        i0 = min(bisect_right(alphas, alpha) - 1, len(alphas) - 2)
+        i1 = min(bisect_right(betas, beta) - 1, len(betas) - 2)
+        y0 = (alpha - alphas[i0]) / (alphas[i0 + 1] - alphas[i0])
+        y1 = (beta - betas[i1]) / (betas[i1 + 1] - betas[i1])
+        a, b = 1 - y0, 1 - y1
+        result = {}
+        for column, table in tables:
+            row0, row1 = table[i0], table[i0 + 1]
+            result[column] = (row0[i1] * a * b + row0[i1 + 1] * a * y1
+                              + row1[i1] * y0 * b + row1[i1 + 1] * y0 * y1)
+        return result
 
 
 def load_aerodynamic_database(
@@ -319,13 +357,33 @@ def load_aerodynamic_database_cached(
     path: str | Path,
     reference: AeroDBReference | None = None,
 ) -> AeroDatabase:
-    db_path = Path(path).resolve()
-    stat = db_path.stat()
+    return frozen_lookup(("aerodb", os.fspath(path), id(reference)),
+                         lambda: _load_aerodynamic_database_checked(path, reference), keep=reference)
+
+
+def _load_aerodynamic_database_checked(path, reference):
+    db_path = resolved_path(path)
+    stat = os.stat(db_path)
     key = (str(db_path), stat.st_mtime_ns, stat.st_size,
            _reference_cache_key(reference) if reference is not None else None)
     if key not in _CACHE:
         _CACHE[key] = load_aerodynamic_database(db_path, reference)
     return _CACHE[key]
+
+
+def _dimensional_loads(coefficients, qbar, reference, shift_to_cg=True, cg_body_xyz=None):
+    """dimensional_body_force_moment as float lists, with numpy's elementwise arithmetic."""
+    scale = qbar * reference.S
+    force = [scale * coefficients["cfx"], scale * coefficients["cfy"], scale * coefficients["cfz"]]
+    moment = [scale * (reference.b * coefficients["cmx"]), scale * (reference.c * coefficients["cmy"]),
+              scale * (reference.b * coefficients["cmz"])]
+    if shift_to_cg:
+        center = np.asarray(reference.moment_center_body_xyz, dtype=float).tolist()
+        cg = [0.0, 0.0, 0.0] if cg_body_xyz is None else np.asarray(cg_body_xyz, dtype=float).tolist()
+        r0, r1, r2 = (a - b for a, b in zip(center, cg))
+        f0, f1, f2 = force
+        moment = [moment[0] + (r1*f2 - r2*f1), moment[1] + (r2*f0 - r0*f2), moment[2] + (r0*f1 - r1*f0)]
+    return force, moment
 
 
 def dimensional_body_force_moment(
@@ -342,21 +400,5 @@ def dimensional_body_force_moment(
     M_CG = M_ref + cross(r_ref_to_cg, F_body), where r_ref_to_cg is
     reference.moment_center_body_xyz - cg_body_xyz in body axes.
     """
-    force_b = qbar * reference.S * np.array(
-        [coefficients["cfx"], coefficients["cfy"], coefficients["cfz"]]
-    )
-    moment_b = qbar * reference.S * np.array(
-        [
-            reference.b * coefficients["cmx"],
-            reference.c * coefficients["cmy"],
-            reference.b * coefficients["cmz"],
-        ]
-    )
-
-    if shift_to_cg:
-        if cg_body_xyz is None:
-            cg_body_xyz = np.zeros(3)
-        r_new_to_old = reference.moment_center_body_xyz - np.asarray(cg_body_xyz, dtype=float)
-        moment_b = moment_b + np.cross(r_new_to_old, force_b)
-
-    return force_b, moment_b
+    force, moment = _dimensional_loads(coefficients, qbar, reference, shift_to_cg, cg_body_xyz)
+    return np.array(force), np.array(moment)

@@ -3,7 +3,7 @@
 import json
 import time
 
-# Exact mode IDs in the pinned ArduPlane 4.7.1 mode.h (dbe792162d06).
+# Exact mode IDs in ArduPlane 4.7 mode.h (identical from 4.7.1 dbe792162d06 to 4.7.3 d9c5097c3d83).
 # QAUTOTUNE, THERMAL, ADS-B and AUTOLAND are compiled into our SITL binary.
 MODE_NAMES = {0: "MANUAL", 1: "CIRCLE", 2: "STABILIZE", 3: "TRAINING", 4: "ACRO",
               5: "FBWA", 6: "FBWB", 7: "CRUISE", 8: "AUTOTUNE", 10: "AUTO",

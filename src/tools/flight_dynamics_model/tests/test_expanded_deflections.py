@@ -117,3 +117,42 @@ def test_earlier_proposal_matches_all_24_values_and_does_not_copy_simulation_gai
     assert not any(k.startswith(("PTCH_RATE_","RLL_RATE_")) or k == "PTCH2SRV_TCONST" for k in trims)
     assert earlier["PTCH_RATE_FF"] == .345 and earlier["PTCH_RATE_P"] == .04
     assert earlier["RLL_RATE_I"] == .15 and earlier["PTCH2SRV_TCONST"] == .75
+
+
+def test_force_only_lookup_preserves_loads_and_skips_hull_report(monkeypatch):
+    from spearhead.expanded_deflections import SparseSurface
+    params = load_aircraft_config("pt15")
+    db = load_deflection_database(params.deflection_database_path, params.aerodb_reference)
+    lookups = []
+    for alpha, angle, speed in [(-8., 20., 12.), (3., -7., 19.), (30., -12., 28.), (0., 0., 0.)]:
+        command = Control(*np.deg2rad([angle, -angle/2, angle/3]), 0.)
+        for policy in ("hold", "linear"):
+            args = (alpha, 2., command)
+            options = dict(velocity_m_s=speed, limits_deg=(30.,)*3, deflection_policy=policy)
+            coefficients, report = db.increments_at(*args, **options)
+            assert "within_measured_coverage" in report
+            lookups.append((args, options, coefficients))
+    monkeypatch.setattr(SparseSurface, "contains", lambda *args: pytest.fail("unused hull diagnostic"))
+    for args, options, expected in lookups:
+        actual, report = db.increments_at(*args, **options, include_coverage=False)
+        assert actual == expected and report is None
+
+
+def test_interaction_tables_match_original_numpy_interpolation():
+    params = load_aircraft_config("pt15")
+    db = load_deflection_database(params.deflection_database_path, params.aerodb_reference)
+    for sign in (-1, 1):
+        cases = sorted((r for r in db.interactions if np.sign(r["rudder"]) == sign),
+                       key=lambda r: r["alpha"])
+        grid = [r["alpha"] for r in cases]
+        for alpha in (-2., 0., 4.7, 12.8, 18., 21.):
+            de, dr = np.deg2rad([-3., sign*4.])
+            def query(elevator, rudder):
+                loads, _ = db.increments_at(alpha, 0., Control(elevator, 0., rudder, 0.))
+                return np.array(list(loads.values()))
+            baseline = query(de, 0.) + query(0., dr)
+            residual = np.array([np.interp(alpha, grid, column)
+                                 for column in np.array([r["residual"] for r in cases]).T])
+            measured = np.interp(alpha, grid, [r["elevator"] for r in cases])
+            expected = baseline + residual*min(1., np.rad2deg(de)/measured)*min(1., abs(np.rad2deg(dr))/15.)
+            np.testing.assert_array_equal(query(de, dr), expected)
