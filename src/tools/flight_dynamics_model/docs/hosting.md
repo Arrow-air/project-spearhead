@@ -83,11 +83,10 @@ to change when the model changes.
 
 ## How docs reach the website
 
-The website imports this repository's `docs/` folder when it builds. The **Publish docs**
-workflow (`.github/workflows/docs-deploy.yml`) sends the website's `deploy-docs` event with the
-organization secret `REPO_ACCESS_TOKEN` whenever `docs/` changes on `main`, the same way
-Arrow-Contracts publishes its docs. The website then rebuilds production and clears the
-CloudFront cache.
+The website imports `docs/` from this repository's `main` branch when it builds.
+Its daily staging build checks for changes and requests a production rebuild
+from the website's `main` branch when needed. No website token is needed here.
+For an immediate update, run **Deploy Production** on `main` in `Arrow-air/website`.
 
 ## The image
 
@@ -196,8 +195,9 @@ password until the load test below passes on the Openship server. Then:
    cookies). Start a flight in each of the first two (both slots with `MAX_FLIGHTS=2`), then
    press **Start** in the third and check that it queues and watches one of the running
    flights.
-4. Merge a pull request that removes the `draft: true` line from `docs/simulator.mdx`. The
-   **Publish docs** workflow rebuilds the website; check that
+4. Merge a pull request that removes the `draft: true` line from `docs/simulator.mdx`.
+   Run **Deploy Production** on `main` in `Arrow-air/website` or wait for the daily
+   refresh. Check that
    `https://arrowair.com/spearhead/simulator` shows the Flight Deck.
 5. Check that the next image run on `main` passes its deploy step without a warning.
 
