@@ -181,6 +181,31 @@ def flight_story(view):
     return "Flight test is running", "The selected test controls the aircraft automatically. Watch its motion and review the results when it finishes.", "neutral", 1
 
 
+def aircraft_for_view(view, current_models, selected):
+    """The aircraft metadata a view may show, and where it came from.
+
+    - ``"selected"``: no run is shown; planning uses the configuration chosen in the plan.
+    - ``"planned"``: an active run that has not written its manifest yet; its own flight setup
+      names the aircraft (the plan is locked while it runs), else the selection.
+    - ``"recorded"``: the run's manifest has aircraft metadata; only that is used, even when
+      it is partial (missing fields are then reported as not recorded).
+    - ``"unknown"``: a run with a manifest but no aircraft metadata, or a finished run without a
+      manifest. Returns ``{}``: nothing of the current configuration is substituted, so the
+      hardware comparison reads "not fully recorded" and the CG and mass are not recorded.
+      The viewer keeps its neutral geometry.
+    """
+    manifest = view.get("manifest")
+    if isinstance(manifest, dict) and manifest:
+        aircraft = manifest.get("aircraft")
+        return (aircraft, "recorded") if isinstance(aircraft, dict) and aircraft else ({}, "unknown")
+    if view.get("run_id") is None:
+        return current_models.get(selected) or {}, "selected"
+    if view.get("active"):
+        planned = (view.get("flight_setup") or {}).get("aircraft")
+        return current_models.get(planned if planned in current_models else selected) or {}, "planned"
+    return {}, "unknown"
+
+
 def session_state(view, *, launching=False, queued=False, spectating=False, seen_active=False):
     """Header label and tone for the session lifecycle.
 
@@ -1269,7 +1294,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if new_run:
                 fly_run[0] = view.get("run_id")
                 fly_run[1] += 1
-            aircraft_data = (view.get("manifest") or {}).get("aircraft") or displayed_aircraft
+            aircraft_data = displayed_aircraft   # resolved by aircraft_for_view: never another run's hardware
             viewer.show(fly_sample(view, fly_run[1]), viewer_config(aircraft_data))
             seed = None
             if seeded[0] != fly_run[1]:
@@ -1457,19 +1482,23 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if options != recording.options:
                 recording.set_options(options)
             manifest = view.get("manifest") or {}
-            displayed_aircraft = manifest.get("aircraft") or current_models[aircraft.value]
+            if not isinstance(manifest.get("aircraft", {}), dict):
+                manifest = {**manifest, "aircraft": {}}   # unreadable aircraft metadata is missing metadata
+            displayed_aircraft, aircraft_source = aircraft_for_view(view, current_models, aircraft.value)
             firmware_text, model_text = recording_versions(manifest)
             aircraft_readout.text = f"{firmware_text} · October AeroDB · Provisional simulation"
             if model_text:
                 aircraft_readout.text += f" · Model {model_text}"
             if manifest:
-                aircraft_readout.text += " · Displaying " + manifest.get("aircraft", {}).get("label", "recorded aircraft")
+                aircraft_readout.text += " · Displaying " + (displayed_aircraft.get("label", "recorded aircraft")
+                                                             if aircraft_source == "recorded" else "aircraft not recorded")
             aircraft_readout.text += " · " + displayed_aircraft.get("aero_database_version", "version unknown")
             cg = displayed_aircraft["cg_body_xyz_m"] if "cg_body_xyz_m" in displayed_aircraft else None
             if not manifest and forward_choices:
                 cg = [TRANSITION_CG_X[cg_case.value], 0, TRANSITION_CG_Z]
             origin = displayed_aircraft.get("moment_center_body_xyz_m")
-            cg_readout.text = f"Simulation CG body xyz (m, target, not measured): {cg} · Source moment center (m): {origin} · x forward / z down"
+            cg_readout.text = (f"Simulation CG body xyz (m, target, not measured): {'not recorded' if cg is None else cg} · "
+                               f"Source moment center (m): {'not recorded' if origin is None else origin} · x forward / z down")
             cg_summary.set_visibility(cg is not None and (bool(manifest) or forward_choices))
             if cg is not None:
                 cg_summary.text = ("Recorded simulation CG" if manifest and not active else "Simulation CG (target, not measured)") + ": " + \
@@ -1505,6 +1534,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             mode_scope.text = (f"PT1.5 Quad-X · {mass:g} kg · four KDE lift motors · neutral pilot sticks" if 18 in mode_options else
                                f"PT1.5 fixed-wing · {mass:g} kg · lift motors off · neutral pilot sticks" if displayed_aircraft.get("id") == "pt15" else
                                "Fixed-wing reference aircraft · neutral pilot sticks")
+            recorded_mass = displayed_aircraft.get("mass_kg")
+            if isinstance(recorded_mass, bool) or not isinstance(recorded_mass, (int, float)) or not math.isfinite(recorded_mass):
+                # No mass of the current configuration for a run that did not record one.
+                mode_scope.text = mode_scope.text.replace(f" · {mass:g} kg", " · mass not recorded")
             mode_limits.text = ("PT1.5 pusher: simulation estimate; physical motor and thrust-line placement are not finalized. CG and inertia remain unconfirmed. Servo travel is proposed at ±30°, with uncalibrated linkage. Earlier forward-CG passes used ±20° travel. "
                                 "No ground contact or mission upload. AUTOLAND is unavailable for QuadPlane." if 18 in mode_options else
                                 "Air-start simulation: no runway/contact model, mission upload or guided-target entry.")
@@ -1574,7 +1607,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             readiness_panel.set_visibility(bool(view.get("run_id") or active) and (bool(activity) or view_mode[0] == "engineering"))
             flight_panel.classes(remove="fd-result-neutral fd-result-success fd-result-error fd-result-warning", add=f"fd-result-{tone}")
             flight_name.text = maneuver.options.get(maneuver.value, "") if isinstance(maneuver.options, dict) else ""
-            aircraft_tag.text = displayed_aircraft.get("label", "PT1.5").split(" ")[0] if displayed_aircraft.get("id") == "pt15" else "Reference"
+            aircraft_tag.text = ("Unknown aircraft" if aircraft_source == "unknown" else
+                                 displayed_aircraft.get("label", "PT1.5").split(" ")[0] if displayed_aircraft.get("id") == "pt15" else "Reference")
             # Own live flights are labelled in the 3D view; the bar names only other scopes.
             display_scope.text = ("WATCHING · READ-ONLY" if spectating else "SAVED RECORDING" if historical
                                   else "" if active else "FLIGHT STATUS")

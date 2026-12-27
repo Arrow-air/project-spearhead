@@ -629,3 +629,60 @@ def test_passed_transition_story_and_hover_doublet_never_invent_zero():
     assert "Final altitude offset unavailable" in hover and "Horizontal drift unavailable" in hover
     assert "Final altitude offset -0.25 m" in doublet_result_text({"doublet_plan": {"regime": "hover"},
                                                                      "final_altitude_offset_m": -.25})
+
+
+def _models():
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    from spearhead.gui.sitl_page import AIRCRAFT
+    models = {name: aircraft_summary(load_aircraft_config(name, aerodynamics="tail_update_2026_10_07")) for name in AIRCRAFT}
+    # A second selectable configuration, so a change of selection can be exercised.
+    return {**models, "other": {"id": "other", "label": "Other aircraft", "mass_kg": 30., "cg_body_xyz_m": [.1, 0., 0.]}}
+
+
+@pytest.mark.parametrize("manifest", [
+    {"config": {"firmware": "x"}},                       # aircraft key missing
+    {"config": {"firmware": "x"}, "aircraft": {}},       # empty
+    {"config": {"firmware": "x"}, "aircraft": None},     # null
+    {"config": {"firmware": "x"}, "aircraft": "pt15"},   # not metadata
+])
+def test_recording_without_aircraft_metadata_never_inherits_the_selection(manifest):
+    from spearhead.gui.fly_view import hardware_summary, viewer_config
+    from spearhead.gui.sitl_page import aircraft_for_view
+    models = _models()
+    for selected in models:              # choosing another aircraft changes nothing
+        for active in (False, True):
+            data, source = aircraft_for_view({"run_id": "r", "active": active, "manifest": manifest}, models, selected)
+            assert (data, source) == ({}, "unknown")
+    assert hardware_summary(data)["status"] == "insufficient"          # never "match"
+    config = viewer_config(data)
+    assert config["cgKnown"] is False and config["cg"] == [0., 0., 0.]  # neutral geometry, CG not claimed
+
+
+def test_recording_uses_only_its_own_aircraft_metadata():
+    from spearhead.gui.fly_view import hardware_summary, viewer_config
+    from spearhead.gui.sitl_page import aircraft_for_view
+    models = _models()
+    recorded = {**models["pt15"], "label": "PT1.5 as recorded", "cg_body_xyz_m": [.01, 0., .15]}
+    view = {"run_id": "r", "active": False, "manifest": {"aircraft": recorded}}
+    assert all(aircraft_for_view(view, models, name) == (recorded, "recorded") for name in models)
+    # Partial metadata: what is there is used, the rest is reported as not recorded.
+    partial = {"id": "pt15", "label": "PT1.5"}
+    data, source = aircraft_for_view({**view, "manifest": {"aircraft": partial}}, models, "pt15")
+    assert (data, source) == (partial, "recorded")
+    assert hardware_summary(data)["status"] == "insufficient" and viewer_config(data)["cgKnown"] is False
+    lift_only = {**partial, "lift_motor": models["pt15"].get("lift_motor"), "lift_propeller": models["pt15"].get("lift_propeller")}
+    assert hardware_summary(lift_only)["status"] != "match"           # pusher fields missing
+
+
+def test_planning_and_starting_runs_use_the_configured_aircraft():
+    from spearhead.gui.sitl_page import aircraft_for_view
+    models = _models()
+    other = next(name for name in models if name != "pt15")
+    assert aircraft_for_view({"run_id": None}, models, "pt15") == (models["pt15"], "selected")
+    assert aircraft_for_view({"run_id": None, "manifest": {}}, models, other) == (models[other], "selected")
+    # Starting, before the runner writes its manifest: the run's own setup names the aircraft.
+    starting = {"run_id": "r", "active": True, "manifest": None, "flight_setup": {"aircraft": "pt15"}}
+    assert aircraft_for_view(starting, models, other) == (models["pt15"], "planned")
+    assert aircraft_for_view({**starting, "flight_setup": None}, models, "pt15") == (models["pt15"], "planned")
+    # A finished run without any manifest has no hardware to show.
+    assert aircraft_for_view({"run_id": "r", "active": False, "manifest": None}, models, "pt15") == ({}, "unknown")
