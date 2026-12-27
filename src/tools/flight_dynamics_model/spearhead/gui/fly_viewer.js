@@ -31,6 +31,7 @@ const MOTION_TEXT = {
   3: "Frozen · data stale",
   4: "Recorded · last sample",
 };
+const WAITING_TEXT = "Live · no new data · holding last sample";
 const STORAGE_KEY = "spearhead.fly.3d";
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const finite = (v) => typeof v === "number" && Number.isFinite(v);
@@ -146,12 +147,152 @@ const lerp = (a, b, u) => (finite(a) && finite(b) ? a + (b - a) * u : finite(b) 
 const IDENTITY = [1, 0, 0, 0];
 const LEVEL = quatMatrix(IDENTITY);
 
+
+// ---------------------------------------------------------------- motion clock
+
+// Surface deflections (rad) drawn for one sample. Ailerons: left +da, right -da. Ruddervators are
+// reconstructed from the virtual elevator and rudder with the Aero team's surface mapping
+// (information note 0002, AQ-09): left = de + dr, right = de - dr, trailing edge down positive.
+// The GLB hinge axes make a positive angle move each trailing edge down. Drawing stops at the
+// proposed geometric travel; the strip shows the full reconstructed value.
+const SURFACE_TRAVEL_RAD = (30 * Math.PI) / 180;
+function surfaceAngles(state) {
+  const da = finite(state?.da) ? state.da : 0;
+  const known = finite(state?.de) && finite(state?.dr);
+  const left = known ? state.de + state.dr : 0, right = known ? state.de - state.dr : 0;
+  const limit = (v) => clamp(v, -SURFACE_TRAVEL_RAD, SURFACE_TRAVEL_RAD);
+  return {
+    AileronL: limit(da), AileronR: limit(-da),
+    RuddervatorL: limit(left), RuddervatorR: limit(right),
+    ruddervatorsKnown: known,
+    limited: Math.abs(da) > SURFACE_TRAVEL_RAD || Math.abs(left) > SURFACE_TRAVEL_RAD || Math.abs(right) > SURFACE_TRAVEL_RAD,
+  };
+}
+
+// Display clock for received samples. Freshness (wall time since the newest sample) is tracked
+// separately from interpolation: a live stream that stops sending settles on its newest sample
+// once it is overdue, whatever the interpolation state, and never runs past that sample.
+//   phase "empty"   no sample (static preview)
+//   phase "frozen"  held, stale, recorded: the newest sample, still
+//   phase "waiting" live, but no sample for staleAfterMs(): the newest sample, still
+//   phase "live"    live and fresh; animate is false when motion is reduced or only one sample exists
+class MotionClock {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.buffer = [];
+    this.key = null;
+    this.motion = 0;
+    this.clock = 0;
+    this.overdue = false;
+    this.look = null;
+  }
+
+  // Returns {render, newRun}: whether the view needs a new frame for this sample.
+  push(sample, now) {
+    if (!sample || sample.v !== 1) {
+      const had = this.buffer.length > 0 || this.key !== null;
+      this.reset();
+      return { render: had, newRun: had };
+    }
+    const last = this.buffer.at(-1);
+    const newRun = sample.k !== this.key;
+    // After an outage, restart from the new sample rather than replaying the gap.
+    const reset = newRun || this.overdue || !last || !finite(sample.t) || !finite(last.t)
+      || sample.t < last.t - 1e-6 || sample.t - last.t > GAP_RESET_S || sample.m !== this.motion;
+    const entry = { ...sample, wall: now };
+    if (reset) {
+      this.buffer = [entry];
+      this.clock = finite(sample.t) ? sample.t : 0;
+    } else if (Math.abs(sample.t - last.t) < 1e-6) {
+      this.buffer[this.buffer.length - 1] = { ...entry, wall: last.wall };  // same instant: not newer data
+    } else {
+      this.buffer.push(entry);
+      while (this.buffer.length > 48 || (this.buffer.length > 2 && sample.t - this.buffer[1].t > 3)) this.buffer.shift();
+    }
+    this.key = sample.k;
+    this.motion = sample.m;
+    this.overdue = false;
+    // Frozen frames show pose and surfaces only; an unchanged one needs no new render.
+    const look = JSON.stringify([sample.k, sample.m, sample.q, sample.da, sample.de, sample.dr]);
+    const render = sample.m === LIVE || look !== this.look;
+    this.look = look;
+    return { render, newRun };
+  }
+
+  // Wall interval (ms), simulation interval (s) and simulation pace from recent samples.
+  timing() {
+    const b = this.buffer;
+    if (b.length < 2) return { wallMs: null, interval: 0.1, pace: 1 };
+    const walls = [], steps = [];
+    for (let i = Math.max(1, b.length - 8); i < b.length; i++) {
+      walls.push(b[i].wall - b[i - 1].wall);
+      steps.push(b[i].t - b[i - 1].t);
+    }
+    const median = (v) => v.sort((x, y) => x - y)[Math.floor(v.length / 2)];
+    const first = b[Math.max(0, b.length - 12)], last = b.at(-1);
+    const wall = (last.wall - first.wall) / 1000;
+    return { wallMs: median(walls), interval: clamp(median(steps), 0.02, 1),
+             pace: wall > 0.2 ? clamp((last.t - first.t) / wall, 0.05, 4) : 1 };
+  }
+
+  // A live sample is overdue after three expected intervals, and never sooner than 1.5 s.
+  staleAfterMs() {
+    const { wallMs } = this.timing();
+    return clamp(3 * (wallMs ?? 500), 1500, 10000);
+  }
+
+  step(now, dt, reduced) {
+    const b = this.buffer, newest = b.at(-1);
+    if (!newest) return { phase: "empty", animate: false };
+    if (this.motion !== LIVE) {
+      this.clock = newest.t;
+      return { phase: "frozen", animate: false };
+    }
+    if (now - newest.wall > this.staleAfterMs()) {
+      this.overdue = true;
+      this.clock = newest.t;
+      return { phase: "waiting", animate: false };
+    }
+    if (reduced || b.length < 2) {
+      this.clock = newest.t;
+      return { phase: "live", animate: false };
+    }
+    // Play back a short, bounded delay behind the newest sample at the measured pace; the
+    // target is clamped to the newest sample, so nothing is extrapolated.
+    const { interval, pace } = this.timing();
+    const delay = clamp(1.5 * interval, 0.1, 0.8);
+    const target = clamp(newest.t - delay + (pace * (now - newest.wall)) / 1000, b[0].t, newest.t);
+    // Only ever move forward: an early or irregular sample slows playback instead of reversing it.
+    this.clock = clamp(this.clock + Math.max(0, target - this.clock) * Math.min(1, dt * 8), b[0].t, newest.t);
+    return { phase: "live", animate: true };
+  }
+
+  // Pose and outputs at the display clock.
+  sampleAt() {
+    const b = this.buffer;
+    if (!b.length) return null;
+    let i = b.length - 1;
+    while (i > 0 && b[i - 1].t > this.clock) i--;
+    const hi = b[i], lo = i > 0 ? b[i - 1] : hi;
+    const span = hi.t - lo.t, u = span > 0 ? clamp((this.clock - lo.t) / span, 0, 1) : 1;
+    return {
+      q: lo.q && hi.q ? slerp(lo.q, hi.q, u) : hi.q || lo.q,
+      da: lerp(lo.da, hi.da, u), de: lerp(lo.de, hi.de, u), dr: lerp(lo.dr, hi.dr, u),
+      push: lerp(lo.push, hi.push, u),
+      lift: hi.lift ? hi.lift.map((v, k) => lerp(lo.lift?.[k], v, u)) : null,
+    };
+  }
+}
+
 // ---------------------------------------------------------------- renderer
 
 const VERTEX = `
 layout(location=0) in vec3 p; layout(location=1) in vec3 n;
 uniform vec3 origin, axis, cam, right, up, cg, target;
-uniform float angle, scale, aspect;
+uniform float angle, scale, aspect, shift;
 uniform mat3 att;
 out vec3 N;
 vec3 rot(vec3 v){return v*cos(angle)+cross(axis,v)*sin(angle)+axis*dot(axis,v)*(1.-cos(angle));}
@@ -159,7 +300,7 @@ void main(){
   N=att*rot(n);
   vec3 P=att*(rot(p)+origin-cg);
   vec3 d=P-target;
-  gl_Position=vec4(dot(d,right)*scale,dot(d,up)*scale*aspect,-dot(d,cam)*.28,1.);
+  gl_Position=vec4(dot(d,right)*scale,dot(d,up)*scale*aspect+shift,-dot(d,cam)*.28,1.);
 }`;
 const FRAGMENT = `
 precision highp float; in vec3 N; out vec4 color;
@@ -171,7 +312,9 @@ void main(){
   float edge=pow(max(0.,1.-abs(dot(n,cam))),3.);
   vec3 light=vec3(.31,.36,.44)+vec3(.72,.69,.65)*key+.13*n.y;
   float gloss=pow(max(0.,dot(n,normalize(cam+sun))),36.);
-  color=vec4(pow(base*light+vec3(.085,.14,.18)*edge+.15*gloss,vec3(.4545)),1.);
+  // Extra rim light on dark parts (motors, booms, skids) so they separate from the stage.
+  float dark=1.-clamp(dot(base,vec3(.299,.587,.114))*3.,0.,1.);
+  color=vec4(pow(base*light+vec3(.085,.14,.18)*edge+vec3(.10,.16,.21)*edge*dark*1.6+.15*gloss,vec3(.4545)),1.);
 }`;
 
 class Renderer {
@@ -202,7 +345,7 @@ class Renderer {
     if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error("3D shader failed to link");
     this.program = program;
     gl.useProgram(program);
-    this.u = Object.fromEntries("origin axis cam right up cg target angle scale aspect att base sun flat_ alpha"
+    this.u = Object.fromEntries("origin axis cam right up cg target angle scale aspect shift att base sun flat_ alpha"
       .split(" ").map((k) => [k, gl.getUniformLocation(program, k)]));
     gl.enable(gl.DEPTH_TEST);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -279,7 +422,9 @@ class Renderer {
     gl.uniform3f(u.right, -a, 0, -b);
     gl.uniform3f(u.up, -b * d, c, a * d);
     gl.uniform1f(u.aspect, width / height);
-    gl.uniform1f(u.scale, frame.zoom * Math.min(0.42, (0.72 * height) / width));
+    const scale = frame.zoom * Math.min(0.42, (0.72 * height * (frame.usable ?? 1)) / width);
+    gl.uniform1f(u.scale, scale);
+    gl.uniform1f(u.shift, frame.shift ?? 0);
     // The prototype's key light, carried with the aircraft heading.
     const sh = Math.cos(frame.heading), ss = Math.sin(frame.heading), sx = -0.6, sz = -0.45, sl = Math.hypot(sx, 1, sz);
     gl.uniform3f(u.sun, (sx * sh - sz * ss) / sl, 1 / sl, (sx * ss + sz * sh) / sl);
@@ -336,6 +481,7 @@ class Renderer {
     gl.depthMask(true);
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
+    return { right: [-a, 0, -b], up: [-b * d, c, a * d], cam: [b * c, d, -a * c], scale, aspect: width / height };
   }
 
   dispose() {
@@ -372,10 +518,8 @@ export default {
   props: ["model", "config", "sample"],
   mounted() {
     this.alive = true;
-    this.buffer = [];
-    this.key = null;
-    this.clock = 0;
-    this.motion = 0;
+    this.motionClock = new MotionClock();
+    this.phase = "empty";
     this.viewIndex = 0;
     this.orbit = { yaw: VIEWS[0].yaw, pitch: VIEWS[0].pitch };
     this.zoom = 1;
@@ -397,6 +541,7 @@ export default {
   },
   unmounted() {
     this.alive = false;
+    clearTimeout(this.watchdog);
     this.stop();
     this.cleanup?.forEach((fn) => fn());
     this.renderer?.dispose();
@@ -450,7 +595,15 @@ export default {
       this.toggle.title = "Hide the 3D view; instruments stay live";
       tools.append(this.zoomOut, this.zoomIn, this.resetButton, this.expand, this.toggle);
       bar.append(views, tools);
-      this.stage.append(this.canvas, top, this.message, this.hint, bar);
+      // World-referenced heading labels around the level ring (hidden without flight data).
+      this.compass = ["N", "E", "S", "W"].map((label) => {
+        const span = element("span", "fd-fly-compass" + (label === "N" ? " fd-fly-compass-north" : ""), label);
+        span.setAttribute("aria-hidden", "true");
+        return span;
+      });
+      this.overlay = top;
+      this.toolbar = bar;
+      this.stage.append(this.canvas, ...this.compass, top, this.message, this.hint, bar);
       this.off = element("div", "fd-fly-off");
       this.offText = element("span", "", "3D view hidden · attitude and values remain live");
       this.showButton = element("button", "fd-fly-button", "Show 3D");
@@ -575,84 +728,33 @@ export default {
       this.$el.classList.add("fd-fly-disabled");
     },
     // ------------------------------------------------------------ samples
-    onSample(sample) {
-      if (!sample || sample.v !== 1) {
-        this.buffer = [];
-        this.key = null;
-        this.motion = 0;
+    onSample(sample, now = performance.now()) {
+      const { render, newRun } = this.motionClock.push(sample, now);
+      if (newRun) {
+        const q = this.motionClock.buffer[0]?.q;
+        this.heading = q ? headingOf(q, 0) : 0;
+        this.anchor = this.heading;
+      }
+      this.evaluate(now);
+      // Watch for an outage even when no frames are being drawn (reduced motion, hidden tab).
+      clearTimeout(this.watchdog);
+      if (this.motionClock.motion === LIVE && this.motionClock.buffer.length) {
+        this.watchdog = setTimeout(() => { if (this.alive) { this.evaluate(performance.now()); this.request(); } },
+                                   this.motionClock.staleAfterMs() + 50);
+      }
+      if (render) this.request();
+    },
+    evaluate(now, dt = 0) {
+      const result = this.motionClock.step(now, dt, Boolean(this.reduced?.matches));
+      // Held, stale and recorded frames share the "frozen" phase, so the label also follows the
+      // server's motion state (a run that went stale and then finished reads "Recorded").
+      const label = `${result.phase}:${this.motionClock.motion}`;
+      if (result.phase !== this.phase || label !== this.chipLabel) {
+        this.phase = result.phase;
+        this.chipLabel = label;
         this.updateChip();
-        this.request();
-        return;
       }
-      const now = performance.now();
-      const last = this.buffer.at(-1);
-      const reset = sample.k !== this.key || !last || !finite(sample.t) || !finite(last.t)
-        || sample.t < last.t - 1e-6 || sample.t - last.t > GAP_RESET_S || sample.m !== this.motion;
-      const entry = { ...sample, wall: now };
-      if (reset) {
-        const newRun = sample.k !== this.key;
-        this.buffer = [entry];
-        this.clock = finite(sample.t) ? sample.t : 0;
-        if (newRun && sample.q) {
-          this.heading = headingOf(sample.q, 0);
-          this.anchor = this.heading;
-        }
-      } else if (Math.abs(sample.t - last.t) < 1e-6) {
-        this.buffer[this.buffer.length - 1] = entry;
-      } else {
-        this.buffer.push(entry);
-        while (this.buffer.length > 48 || (this.buffer.length > 2 && sample.t - this.buffer[1].t > 3)) this.buffer.shift();
-      }
-      // A frozen frame shows pose and surfaces only (no spin or discs); skip re-rendering it unchanged.
-      const look = JSON.stringify([sample.k, sample.m, sample.q, sample.da]);
-      const unchanged = sample.m !== LIVE && look === this.look;
-      this.look = look;
-      this.key = sample.k;
-      this.motion = sample.m;
-      if (sample.m !== LIVE || this.reduced?.matches) this.clock = finite(sample.t) ? sample.t : this.clock;
-      this.updateChip();
-      if (!unchanged) this.request();
-    },
-    timing() {
-      const b = this.buffer;
-      if (b.length < 2) return { interval: 0.1, pace: 1 };
-      const steps = [];
-      for (let i = Math.max(1, b.length - 8); i < b.length; i++) steps.push(b[i].t - b[i - 1].t);
-      steps.sort((x, y) => x - y);
-      const interval = clamp(steps[Math.floor(steps.length / 2)], 0.02, 1);
-      const first = b[Math.max(0, b.length - 12)], last = b.at(-1);
-      const wall = (last.wall - first.wall) / 1000;
-      return { interval, pace: wall > 0.2 ? clamp((last.t - first.t) / wall, 0.2, 2) : 1 };
-    },
-    advance(dt) {
-      // Move the display clock toward newest - delay; never past the newest sample.
-      const b = this.buffer, newest = b.at(-1);
-      if (!newest) return false;
-      if (this.motion !== LIVE || this.reduced?.matches || b.length < 2) {
-        this.clock = newest.t;
-        return false;
-      }
-      const { interval, pace } = this.timing();
-      const delay = clamp(1.6 * interval, 0.12, 0.8);
-      this.clock += dt * pace;
-      this.clock += (newest.t - delay - this.clock) * Math.min(1, dt * 2.5);
-      this.clock = clamp(this.clock, b[0].t, newest.t);
-      const waited = (performance.now() - newest.wall) / 1000;
-      const stalled = waited > Math.max(1.5, (3 * interval) / pace);
-      return !(stalled && this.clock >= newest.t - 1e-4);
-    },
-    interpolated() {
-      const b = this.buffer;
-      if (!b.length) return null;
-      let i = b.length - 1;
-      while (i > 0 && b[i - 1].t > this.clock) i--;
-      const hi = b[i], lo = i > 0 ? b[i - 1] : hi;
-      const span = hi.t - lo.t, u = span > 0 ? clamp((this.clock - lo.t) / span, 0, 1) : 1;
-      const q = lo.q && hi.q ? slerp(lo.q, hi.q, u) : hi.q || lo.q;
-      return {
-        q, da: lerp(lo.da, hi.da, u), push: lerp(lo.push, hi.push, u),
-        lift: hi.lift ? hi.lift.map((v, k) => lerp(lo.lift?.[k], v, u)) : null,
-      };
+      return result;
     },
     // ------------------------------------------------------------ camera
     setView(index) {
@@ -698,10 +800,30 @@ export default {
     updateChip() {
       if (!this.chip) return;
       if (this.loading && !this.renderer) return;
-      let text = MOTION_TEXT[this.buffer.length ? this.motion : 0] || MOTION_TEXT[0];
-      if (this.motion === LIVE && this.stalledLive) text = "Live · waiting for the next sample";
-      this.chip.textContent = text;
-      this.chip.dataset.motion = String(this.buffer.length ? this.motion : 0);
+      const motion = this.phase === "empty" ? 0 : this.motionClock.motion;
+      this.chip.textContent = this.phase === "waiting" ? WAITING_TEXT : MOTION_TEXT[motion] || MOTION_TEXT[0];
+      this.chip.dataset.motion = this.phase === "waiting" ? "waiting" : String(motion);
+    },
+    overlayBottom() {
+      return this.overlay ? this.overlay.offsetTop + this.overlay.offsetHeight + 6 : 0;
+    },
+    toolbarTop() {
+      return this.toolbar && !this.toolbar.hidden ? this.stage.clientHeight - this.toolbar.offsetTop + 6 : 0;
+    },
+    placeCompass(frame, camera, width, height) {
+      const R = 2.05 + 0.34;
+      ["N", "E", "S", "W"].forEach((_, i) => {
+        const span = this.compass[i], a = (i * Math.PI) / 2;
+        const dir = [Math.sin(a), 0, -Math.cos(a)];
+        const d = dir.map((v, k) => R * v - frame.target[k]);
+        const x = d[0] * camera.right[0] + d[1] * camera.right[1] + d[2] * camera.right[2];
+        const y = d[0] * camera.up[0] + d[1] * camera.up[1] + d[2] * camera.up[2];
+        const along = Math.abs(dir[0] * camera.cam[0] + dir[2] * camera.cam[2]);
+        const opacity = frame.ring > 0 ? clamp(1.25 - 1.5 * along, 0, 1) * Math.min(1, frame.ring * 2.4) : 0;
+        span.style.opacity = opacity.toFixed(2);
+        span.style.transform = `translate(${((x * camera.scale + 1) / 2 * width).toFixed(1)}px, `
+          + `${((1 - (y * camera.scale * camera.aspect + frame.shift)) / 2 * height).toFixed(1)}px) translate(-50%, -50%)`;
+      });
     },
     // ------------------------------------------------------------ fullscreen
     canFullscreen() {
@@ -745,40 +867,37 @@ export default {
         return;
       }
       const dt = this.lastFrame === null ? 0 : Math.min(0.1, (now - this.lastFrame) / 1000);
-      const moving = this.advance(dt);
-      const stalled = this.motion === LIVE && !moving && this.buffer.length > 1;
-      if (stalled !== this.stalledLive) { this.stalledLive = stalled; this.updateChip(); }
-      const state = this.interpolated();
+      const { phase, animate } = this.evaluate(now, dt);
+      const state = this.motionClock.sampleAt();
       const q = state?.q || IDENTITY;
       if (state?.q) this.heading = headingOf(q, this.heading);
-      if (!this.buffer.length) { this.heading = 0; this.anchor = 0; }
-      const spinning = moving && !this.reduced?.matches;
-      const angles = {};
+      if (phase === "empty") { this.heading = 0; this.anchor = 0; }
+      // Rotors turn and discs show only while fresh live data keeps arriving.
+      const running = phase === "live";
+      const spinning = animate && running;
+      const angles = surfaceAngles(state);
       const discs = {};
       LIFT_NODES.forEach((name, i) => {
         const command = state?.lift?.[i];
-        const on = finite(command) && command > 0.02 && moving;
+        const on = running && finite(command) && command > 0.02;
         if (on && spinning) {
           // Illustrative rotation in the modelled direction; not an RPM scale.
           const rate = (0.8 + 2.2 * command) * 2 * Math.PI * (this.config?.liftSpin?.[i] || 1);
           this.spin[name] = (this.spin[name] + rate * dt) % (2 * Math.PI);
         }
         angles[name] = this.spin[name];
-        discs[name] = on ? 0.05 + 0.12 * command : 0;
+        discs[name] = on && spinning ? 0.05 + 0.12 * command : 0;
       });
       // Pusher rotation direction is not modelled: show its swept disc only.
-      discs.Pusher_prop = finite(state?.push) && state.push > 0.02 && moving ? 0.05 + 0.12 * state.push : 0;
-      const da = finite(state?.da) ? state.da : 0;
-      angles.AileronL = da;
-      angles.AileronR = -da;
-      // Ruddervators stay neutral: the simulation carries virtual elevator/rudder only.
+      discs.Pusher_prop = spinning && finite(state?.push) && state.push > 0.02 ? 0.05 + 0.12 * state.push : 0;
       const { yaw, pitch } = this.cameraAngles();
       const cg = this.config?.cg || [0, 0, 0], t = this.config?.target || [0, -0.02, 0.28];
       const ch = Math.cos(this.heading), sh = Math.sin(this.heading);
       const ox = t[0] - cg[0], oy = t[1] - cg[1], oz = t[2] - cg[2];
       const target = [ox * ch - oz * sh, oy, ox * sh + oz * ch];
       const scale = this.renderer.software ? 0.8 * Math.min(window.devicePixelRatio || 1, 1) : Math.min(window.devicePixelRatio || 1, 2);
-      let width = Math.round(this.canvas.clientWidth * scale), height = Math.round(this.canvas.clientHeight * scale);
+      const cssWidth = this.canvas.clientWidth, cssHeight = this.canvas.clientHeight;
+      let width = Math.round(cssWidth * scale), height = Math.round(cssHeight * scale);
       if (width * height > MAX_PIXELS) {
         const f = Math.sqrt(MAX_PIXELS / (width * height));
         width = Math.round(width * f);
@@ -789,14 +908,20 @@ export default {
         this.canvas.width = width;
         this.canvas.height = height;
       }
-      const ring = !this.buffer.length ? 0 : VIEWS[this.viewIndex].follow && !this.custom ? 0.5 : 0.2;
-      this.renderer.draw({ width, height, yaw, pitch, zoom: this.zoom, heading: this.heading, q, cg, target, angles, discs, ring });
+      // Keep the aircraft clear of the status overlay above and the camera toolbar below.
+      const top = this.overlayBottom?.() ?? 0, bottom = this.toolbarTop?.() ?? 0;
+      const frame = { width, height, yaw, pitch, zoom: this.zoom, heading: this.heading, q, cg, target, angles, discs,
+                      ring: phase === "empty" ? 0 : VIEWS[this.viewIndex].follow && !this.custom ? 0.5 : 0.22,
+                      shift: cssHeight > 0 ? (bottom - top) / cssHeight : 0,
+                      usable: cssHeight > 0 ? Math.max(0.5, (cssHeight - top - bottom) / cssHeight) : 1 };
+      const camera = this.renderer.draw(frame);
+      this.placeCompass(frame, camera, cssWidth, cssHeight);
       this.lastFrame = now;
-      if (moving || this.pointers.size) this.request();
+      if (animate || this.pointers.size) this.request();
       else this.lastFrame = null;
     },
   },
 };
 
 // Pure helpers, exported for tests (tests/test_fly_view.py runs them with Node when available).
-export { parseGlb, slerp, quatMatrix, headingOf };
+export { parseGlb, slerp, quatMatrix, headingOf, surfaceAngles, MotionClock };
