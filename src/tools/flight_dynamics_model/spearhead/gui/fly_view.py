@@ -738,12 +738,17 @@ def viewer_elements():
             self._props["model"] = MODEL_URL
             self._props["config"] = viewer_config({})
             self._props["sample"] = None
+            self._props["plan"] = None
 
-        def show(self, sample, config):
-            """Send a sample only when it changed; returns whether anything was sent."""
-            if sample == self._props["sample"] and config == self._props["config"]:
+        def show(self, sample, config, plan=None):
+            """Send a sample only when it changed; returns whether anything was sent.
+
+            ``plan`` (``plan_view.plan_overlay``) switches the viewer to the stationary planning
+            state with its annotations; ``None`` returns it to flight data.
+            """
+            if sample == self._props["sample"] and config == self._props["config"] and plan == self._props["plan"]:
                 return False
-            self._props["sample"], self._props["config"] = sample, config
+            self._props["sample"], self._props["config"], self._props["plan"] = sample, config, plan
             self.update()
             return True
 

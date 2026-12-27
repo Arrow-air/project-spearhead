@@ -499,6 +499,67 @@ class Renderer {
 
 // ---------------------------------------------------------------- component
 
+// ---------------------------------------------------------------- planning overlay helpers
+
+// FRD body axes in viewer coordinates: x forward = -Z, y right = +X, z down = -Y.
+const BODY_AXES = [["x", [0, 0, -1], "x forward"], ["y", [1, 0, 0], "y right"], ["z", [0, -1, 0], "z down"]];
+const PLAN_LAYERS = { motors: true, cg: true, axes: false, wind: true };
+const LAYER_KEY = "spearhead.plan.layers";
+
+function mulMat3(m, v) {
+  // Column-major 3x3 (as quatMatrix returns) times a vector.
+  return [0, 1, 2].map((r) => m[r] * v[0] + m[3 + r] * v[1] + m[6 + r] * v[2]);
+}
+
+function screenPoint(d, camera, shift, width, height) {
+  // Same projection as the vertex shader, in CSS pixels; depth grows toward the camera.
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  return {
+    x: (1 + dot(d, camera.right) * camera.scale) * width / 2,
+    y: (1 - (dot(d, camera.up) * camera.scale * camera.aspect + shift)) * height / 2,
+    depth: dot(d, camera.cam),
+  };
+}
+
+function projectModelPoint(p, frame, camera, width, height) {
+  // A point fixed to the airframe (GLB metres): rotated with the attitude about the CG.
+  const att = quatMatrix(frame.q || IDENTITY);
+  const P = mulMat3(att, [p[0] - frame.cg[0], p[1] - frame.cg[1], p[2] - frame.cg[2]]);
+  return screenPoint([P[0] - frame.target[0], P[1] - frame.target[1], P[2] - frame.target[2]], camera, frame.shift ?? 0, width, height);
+}
+
+function projectWorldPoint(p, frame, camera, width, height) {
+  // A point fixed to the world (level, north = -Z), relative to the CG.
+  return screenPoint([p[0] - frame.target[0], p[1] - frame.target[1], p[2] - frame.target[2]], camera, frame.shift ?? 0, width, height);
+}
+
+function windToward(fromDeg) {
+  // Meteorological "from" direction (clockwise from north) to the direction the air moves,
+  // in viewer coordinates (north = -Z, east = +X). From 0 deg the air moves south (+Z).
+  const a = (fromDeg * Math.PI) / 180;
+  const v = [-Math.sin(a), 0, Math.cos(a)];
+  return v.map((c) => (Math.abs(c) < 1e-12 ? 0 : c));
+}
+
+function placeLabels(points, width, height, gap = 20) {
+  // Labels go outward from the centre of the marked points, kept inside the stage and apart.
+  const cx = points.reduce((s, p) => s + p.x, 0) / Math.max(1, points.length);
+  const cy = points.reduce((s, p) => s + p.y, 0) / Math.max(1, points.length);
+  const used = [];
+  return points.map((p) => {
+    const dx = p.x - cx, dy = p.y - cy, n = Math.hypot(dx, dy) || 1;
+    const reach = Math.min(64, width * 0.09);
+    const half = (p.text.length * 7) / 2 + 6;
+    let x = clamp(p.x + (dx / n) * reach, half + 4, width - half - 4);
+    let y = clamp(p.y + (dy / n) * reach * 0.7, 18, height - 18);
+    for (let k = 0; k < 8 && used.some((u) => Math.abs(u.x - x) < u.half + half && Math.abs(u.y - y) < gap); k++) {
+      y = clamp(y + (dy < 0 ? -gap : gap), 18, height - 18);
+    }
+    used.push({ x, y, half });
+    return { ...p, lx: x, ly: y };
+  });
+}
+
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -517,7 +578,7 @@ function iconButton(icon, label) {
 
 export default {
   template: "<div class='fd-fly-viewer'></div>",
-  props: ["model", "config", "sample"],
+  props: ["model", "config", "sample", "plan"],
   mounted() {
     this.alive = true;
     this.motionClock = new MotionClock();
@@ -538,6 +599,7 @@ export default {
     this.build();
     this.listen();
     this.onSample(this.sample);
+    this.updatePlan();
     if (this.enabled) this.start();
     else this.showOff();
   },
@@ -552,6 +614,7 @@ export default {
   watch: {
     sample(value) { this.onSample(value); },
     config() { this.request(); },
+    plan() { this.updatePlan(); this.request(); },
   },
   methods: {
     build() {
@@ -605,7 +668,40 @@ export default {
       });
       this.overlay = top;
       this.toolbar = bar;
-      this.stage.append(this.canvas, ...this.compass, top, this.message, this.hint, bar);
+      // Planning: stage label, Layers menu, SVG markers and a marker inspector.
+      this.planTools = element("div", "fd-plan-tools");
+      this.planLabel = element("span", "fd-plan-eyebrow", "Plan · stationary aircraft");
+      this.layersMenu = element("details", "fd-plan-layers");
+      const summary = element("summary", "", "Layers");
+      summary.setAttribute("aria-label", "Visualization layers");
+      const list = element("div", "fd-plan-layer-list");
+      try { this.layers = { ...PLAN_LAYERS, ...JSON.parse(window.localStorage.getItem(LAYER_KEY) || "{}") }; }
+      catch { this.layers = { ...PLAN_LAYERS }; }
+      this.layerBoxes = {};
+      for (const [key, label] of [["motors", "Motor labels"], ["cg", "CG marker"], ["axes", "Body axes"], ["wind", "Wind"]]) {
+        const row = element("label", "fd-plan-layer");
+        const box = element("input");
+        box.type = "checkbox";
+        box.checked = Boolean(this.layers[key]);
+        box.addEventListener("change", () => {
+          this.layers[key] = box.checked;
+          try { window.localStorage.setItem(LAYER_KEY, JSON.stringify(this.layers)); } catch { /* optional */ }
+          this.request();
+        });
+        this.layerBoxes[key] = box;
+        row.append(box, document.createTextNode(" " + label));
+        list.appendChild(row);
+      }
+      this.layersMenu.append(summary, list);
+      this.planTools.append(this.planLabel, this.layersMenu);
+      this.markers = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      this.markers.setAttribute("class", "fd-plan-markers");
+      this.markers.setAttribute("aria-label", "Aircraft annotations");
+      this.inspector = element("div", "fd-plan-inspector");
+      this.inspector.setAttribute("role", "status");
+      this.inspector.hidden = true;
+      this.planTools.hidden = this.markers.hidden = true;
+      this.stage.append(this.canvas, ...this.compass, top, this.markers, this.planTools, this.inspector, this.message, this.hint, bar);
       this.off = element("div", "fd-fly-off");
       this.offText = element("span", "", "3D view hidden · attitude and values remain live");
       this.showButton = element("button", "fd-fly-button", "Show 3D");
@@ -628,6 +724,16 @@ export default {
       add(this.showButton, "click", () => this.setEnabled(true));
       add(this.retry, "click", () => { this.message.hidden = true; this.start(); });
       add(this.expand, "click", () => this.toggleExpand());
+      const pick = (e) => {
+        const g = e.target.closest?.("[data-marker]");
+        if (!g) return;
+        if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        this.inspect(g.dataset.marker);
+      };
+      add(this.markers, "click", pick);
+      add(this.markers, "keydown", pick);
+      add(this.inspector, "click", () => this.inspect(null));
       add(document, "fullscreenchange", () => this.afterExpand());
       add(document, "keydown", (e) => { if (e.key === "Escape" && this.$el.classList.contains("fd-fly-expanded")) this.toggleExpand(); });
       add(c, "pointerdown", (e) => {
@@ -827,6 +933,112 @@ export default {
           + `${((1 - (y * camera.scale * camera.aspect + frame.shift)) / 2 * height).toFixed(1)}px) translate(-50%, -50%)`;
       });
     },
+    // ------------------------------------------------------------ planning
+    updatePlan() {
+      const plan = this.plan;
+      const on = Boolean(plan);
+      this.$el.classList.toggle("fd-fly-planning", on);
+      if (!this.planTools) return;
+      this.planTools.hidden = this.markers.hidden = !on;
+      if (!on) { this.inspect(null); this.markers.replaceChildren(); return; }
+      this.planLabel.textContent = plan.label || (plan.editable ? "Plan · stationary aircraft" : "Plan · read-only");
+      if (this.inspected && !plan.markers?.some((m) => m.id === this.inspected)) this.inspect(null);
+      else if (this.inspected) this.inspect(this.inspected, true);
+    },
+    inspect(id, keep = false) {
+      if (!keep && id && id === this.inspected) id = null;
+      this.inspected = id;
+      const marker = this.plan?.markers?.find((m) => m.id === id);
+      if (!marker) { this.inspector.hidden = true; this.request(); return; }
+      const failure = this.plan.failure?.marker === marker.id ? this.plan.failure : null;
+      const title = marker.kind === "pusher" ? "Pusher" : `${marker.id} · ${marker.location}`;
+      const lines = [marker.motor, marker.propeller].filter(Boolean);
+      this.inspector.replaceChildren(element("strong", "", title), ...lines.map((l) => element("span", "", l)),
+        element("span", failure ? "fd-plan-inspector-fault" : "fd-plan-inspector-note",
+          failure ? `${failure.text} · not active` : "Inspection only · failures are set in Failure injection"));
+      this.inspector.hidden = false;
+      this.request();
+    },
+    placeMarkers(frame, camera, width, height) {
+      const plan = this.plan, svg = this.markers;
+      if (!plan || !this.renderer) return;
+      const NS = "http://www.w3.org/2000/svg";
+      const node = (tag, attrs, text) => {
+        const n = document.createElementNS(NS, tag);
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+        if (text !== undefined) n.textContent = text;
+        return n;
+      };
+      const out = [];
+      const cgScreen = projectModelPoint(frame.cg, frame, camera, width, height);
+      const focus = plan.focus;
+      const failed = plan.failure?.marker;
+      const shown = (plan.markers || []).filter((m) => this.renderer.byName[m.node]).map((m) => {
+        const p = projectModelPoint(this.renderer.byName[m.node].origin, frame, camera, width, height);
+        const selected = focus === m.id || this.inspected === m.id || (focus === "lift" && m.kind === "lift") || (focus === "pusher" && m.kind === "pusher");
+        const scheduled = failed === m.id;
+        const always = this.layers.motors && m.kind === "lift";
+        return { ...p, m, selected, scheduled, visible: always || selected || scheduled, text: m.id === "P" ? "Pusher" : m.id };
+      }).filter((p) => p.visible && p.x >= 0 && p.y >= 0 && p.x <= width && p.y <= height);
+      // A hub hidden behind a nearer one at the same screen spot is named with it, not drawn twice.
+      shown.sort((a, b) => b.depth - a.depth);
+      const kept = [];
+      for (const p of shown) {
+        const near = kept.find((k) => Math.hypot(k.x - p.x, k.y - p.y) < 16);
+        if (near) { near.text += ` · ${p.text} behind`; near.scheduled ||= p.scheduled; near.selected ||= p.selected; }
+        else kept.push(p);
+      }
+      for (const p of kept) if (p.scheduled) p.text += " · cut scheduled";
+      const items = placeLabels(kept, width, height);
+      if (this.layers.cg && plan.cg) {
+        // The CG label sits above the CG, clear of the motor labels.
+        const lx = clamp(cgScreen.x - 30, 50, width - 50), half = (plan.cg.text.length * 7) / 2 + 6;
+        let ly = clamp(cgScreen.y - Math.min(110, height * 0.24), 18, height - 18);
+        for (let k = 0; k < 6 && items.some((u) => Math.abs(u.lx - lx) < half + (u.text.length * 7) / 2 + 6 && Math.abs(u.ly - ly) < 20); k++) ly = clamp(ly + 20, 18, height - 18);
+        items.push({ ...cgScreen, text: plan.cg.text, cg: true, lx, ly });
+      }
+      for (const p of items) {
+        const color = p.scheduled ? "#ff8a7e" : p.selected || p.cg ? "#7deee3" : "#d0e0ed";
+        const g = node("g", p.cg ? { class: "fd-plan-cg" } : { "data-marker": p.m.id, tabindex: "0", role: "button",
+          "aria-label": `${p.text.replace(" · cut scheduled", "")}: ${p.m.location}${p.scheduled ? ", failure scheduled" : ""}` });
+        // A 44 px touch target around the hub, plus the label itself.
+        if (!p.cg) g.appendChild(node("circle", { cx: p.x, cy: p.y, r: 22, fill: "transparent" }));
+        if (!p.cg) g.appendChild(node("rect", { x: p.lx - (p.text.length * 7) / 2 - 6, y: p.ly - 14, width: p.text.length * 7 + 12, height: 24, fill: "transparent" }));
+        if (p.selected || p.scheduled) g.appendChild(node("circle", { cx: p.x, cy: p.y, r: 15, fill: color, "fill-opacity": 0.16, stroke: color }));
+        g.appendChild(node("line", { x1: p.x, y1: p.y, x2: p.lx, y2: p.ly, stroke: color, "stroke-width": 1.2 }));
+        g.appendChild(node("circle", { cx: p.x, cy: p.y, r: p.cg ? 7 : 4, fill: "#0c1723", stroke: color, "stroke-width": 2 }));
+        g.appendChild(node("text", { x: p.lx, y: p.ly + 4, "text-anchor": "middle", fill: color }, p.text));
+        out.push(g);
+      }
+      if (this.layers.axes) {
+        for (const [name, dir, label] of BODY_AXES) {
+          const end = projectModelPoint(frame.cg.map((c, k) => c + 0.55 * dir[k]), frame, camera, width, height);
+          const color = { x: "#ff8a7e", y: "#8ee8a9", z: "#7fb1ff" }[name];
+          out.push(node("line", { x1: cgScreen.x, y1: cgScreen.y, x2: end.x, y2: end.y, stroke: color, "stroke-width": 2 }));
+          out.push(node("text", { x: end.x, y: end.y - 6, "text-anchor": "middle", fill: color, class: "fd-plan-axis" }, label));
+        }
+      }
+      if (this.layers.wind && plan.wind) {
+        // World-referenced arrow through the CG in the level plane, pointing where the air moves.
+        const dir = windToward(plan.wind.from_deg), L = 1.5;
+        const a = projectWorldPoint(dir.map((c) => -c * L), frame, camera, width, height);
+        const b = projectWorldPoint(dir.map((c) => c * L * 0.6), frame, camera, width, height);
+        const north = projectWorldPoint([0, 0, -2.0], frame, camera, width, height);
+        const ang = Math.atan2(b.y - a.y, b.x - a.x), h = 9;
+        out.push(node("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y, stroke: "#83ebff", "stroke-width": 2, "stroke-dasharray": "6 4" }));
+        out.push(node("path", { d: `M${b.x} ${b.y} L${b.x - h * Math.cos(ang - 0.45)} ${b.y - h * Math.sin(ang - 0.45)} M${b.x} ${b.y} L${b.x - h * Math.cos(ang + 0.45)} ${b.y - h * Math.sin(ang + 0.45)}`, stroke: "#83ebff", "stroke-width": 2, fill: "none" }));
+        const label = `Wind from ${Math.round(plan.wind.from_deg)}° · ${plan.wind.speed_m_s} m/s` + (plan.wind.gust_m_s ? ` + ${plan.wind.gust_m_s} m/s gust` : "");
+        // The legend sits under the stage label, clear of the motor labels and the north mark.
+        const left = Math.max(12, width * 0.04);
+        out.push(node("text", { x: left, y: 56, fill: "#83ebff", class: "fd-plan-axis" }, label));
+        out.push(node("text", { x: left, y: 74, fill: "#9fb6c8", class: "fd-plan-axis" }, "Arrow: where the air moves · world frame · N = north"));
+        // World north from the CG, so the arrow reads against the ground frame, not the screen.
+        out.push(node("line", { x1: cgScreen.x, y1: cgScreen.y, x2: north.x, y2: north.y, stroke: "#ffd797", "stroke-width": 1, "stroke-dasharray": "2 4", opacity: 0.7 }));
+        out.push(node("text", { x: clamp(north.x, 12, width - 12), y: clamp(north.y + 4, 14, height - 6), "text-anchor": "middle", fill: "#ffd797", class: "fd-plan-axis" }, "N"));
+      }
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      svg.replaceChildren(...out);
+    },
     // ------------------------------------------------------------ fullscreen
     canFullscreen() {
       return Boolean(document.fullscreenEnabled && this.$el.requestFullscreen);
@@ -918,6 +1130,7 @@ export default {
                       usable: cssHeight > 0 ? Math.max(0.5, (cssHeight - top - bottom) / cssHeight) : 1 };
       const camera = this.renderer.draw(frame);
       this.placeCompass(frame, camera, cssWidth, cssHeight);
+      if (this.plan) this.placeMarkers(frame, camera, cssWidth, cssHeight);
       this.lastFrame = now;
       if (animate || this.pointers.size) this.request();
       else this.lastFrame = null;
@@ -926,4 +1139,5 @@ export default {
 };
 
 // Pure helpers, exported for tests (tests/test_fly_view.py runs them with Node when available).
-export { parseGlb, slerp, quatMatrix, headingOf, surfaceAngles, MotionClock };
+export { parseGlb, slerp, quatMatrix, headingOf, surfaceAngles, MotionClock,
+         mulMat3, screenPoint, projectModelPoint, projectWorldPoint, windToward, placeLabels, BODY_AXES };
