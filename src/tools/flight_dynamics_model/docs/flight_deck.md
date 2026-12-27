@@ -92,25 +92,40 @@ Startup (calibration, EKF, arming, motor start) takes about 1–2 minutes before
 clock starts. The page shows the stage, the simulator clock and the measured simulation speed;
 below 1× the computer is slower than real time, which does not change the physics.
 
+While a flight is shown, the page header, workflow steps and plan fold into one **flight bar**:
+phase (details behind its information button), mode, arming, flight time and progress,
+simulation speed, readiness, **Plan** (reopens the plan) and **Stop flight**. Alerts follow in
+three kinds: lost or stale connections (red), operational limits and injected failures (amber),
+and one line of model coverage notes that expands to every original message.
+
 **3D aircraft.** The PT1.5 visual model (`spearhead/gui/assets/models`) moves with the FDM
 attitude, rotated about the simulation CG; the browser renders it with WebGL 2 and interpolates
 between received samples (at most one sample interval behind, never ahead of the newest one).
-Stale, held, stopped and recorded frames stay still. Lift propellers turn in their modelled
-direction at an illustrative rate (not RPM) only while their delivered command is above zero;
+Held, stale, stopped and recorded frames stay still. If no new sample arrives for three expected
+intervals (at least 1.5 s), the view settles on the newest sample, stops the rotors and shows
+"no new data" until samples return. Lift propellers turn in their modelled direction at an
+illustrative rate (not RPM) only while fresh live data shows their delivered command above zero;
 the pusher shows a swept disc because its direction is not modelled. The ailerons follow the
-virtual aileron command; the ruddervators stay neutral because the simulation has no physical
-ruddervator mixer. Cameras: Orbit (world-fixed; drag, pinch or Ctrl/⌘ + scroll, Reset), and
-Chase, Top, Side, Front and Rear, which follow the heading. The thin ring is a level reference at
-the CG with a north tick. **2D** hides the 3D view; the instruments stay live, and they are also
-used when WebGL 2 or the model is unavailable. The 3D model shows the PT1.5 visual reference
-hardware; the information button lists the hardware the run actually simulates.
+aileron command (left +, right −). Ruddervator positions are reconstructed from the simulated
+elevator and rudder inputs using the aerodynamic surface mapping (left = elevator + rudder,
+right = elevator − rudder, information note 0002); actual servo positions are not measured. The
+view draws surfaces up to the proposed ±30° travel and the strip marks larger reconstructed
+values. Cameras: Orbit (world-fixed; drag, pinch or Ctrl/⌘ + scroll, Reset), and Chase, Top,
+Side, Front and Rear, which follow the heading. The thin ring is a level reference at the CG with
+N, E, S and W marks. **2D** hides the 3D view; the instruments stay live, and they are also used
+when WebGL 2 or the model is unavailable. The 3D model shows the PT1.5 visual reference hardware;
+the information button compares it with the hardware the run simulates (motor model and KV,
+propeller diameter and pitch) as matching, different or not fully recorded.
 
 **Flight instruments** beside the aircraft: artificial horizon, true airspeed (the recorded
 air-relative speed, never groundspeed), altitude, heading, climb rate, body rates, the firmware's
 own attitude estimate for comparison, and under *More values* wind and the lift pack. Below the
 aircraft, the lift motors (seen from above, with ArduPilot motor numbers), the pusher and the
-virtual control deflections show command, PWM and bench-curve thrust and RPM estimates. Missing
-values show a dash, zero shows 0; stale and recorded values are labelled.
+control surfaces show command, PWM and bench-curve thrust and RPM estimates. Missing values show
+a dash, zero shows 0; stale and recorded values are labelled. On phones the aircraft and the four
+primary values come first; the horizon, rates and propulsion open as sections. The *Flight plots*
+show the recorded air-relative TAS, angle of attack and sideslip; recordings without them leave
+gaps.
 
 **Live alerts:** elevator beyond the measured ±15° data (or any other control beyond measured
 coverage), forward flight between 3 and 20 m/s where the aerodynamic data are least reliable,
