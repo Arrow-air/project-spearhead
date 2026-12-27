@@ -619,3 +619,24 @@ def test_new_rows_alone_keep_the_four_hertz_table_limit():
     assert panels_due(panel_stamp({**view, "truth": {"hold": False, "time_s": 10.1}}, "engineering"),
                       last, 50.1, active=True, failure=None)                              # view switch: at once
     assert panels_due(stamp(10.1), last, 50.1, active=False, failure=None)             # recordings are not limited
+
+
+def test_narrow_header_keeps_the_views_and_moves_secondary_pages_into_a_menu():
+    """Browser evidence is in the review package; this guards the rules that produce it."""
+    import inspect
+    import re
+    from pathlib import Path
+    from spearhead.gui import app
+    css = (Path(app.__file__).parent / "arrow_theme.css").read_text()
+    phone = css[css.index("@media (max-width: 600px)"):]
+    assert ".fd-nav .fd-nav-secondary, .fd-nav .fd-nav-divider { display: none; }" in phone
+    assert re.search(r"\.fd-nav \.fd-nav-more\.q-btn \{ display: inline-flex;", phone)
+    narrow = css[css.index("@media (max-width: 480px)"):]
+    assert "flex: 1 0 100%" in narrow and "--fd-header-h: 82px" in narrow
+    assert css.rindex("@media (max-width: 480px)") > css.rindex("@media (max-width: 490px)")   # wins over the older rule
+    # Desktop: the menu button is hidden and nothing else changes.
+    assert ".fd-nav .fd-nav-more.q-btn { display: none; }" in css[:css.index("@media")]
+    shell = inspect.getsource(app._render_page_shell)
+    assert 'aria-label="More pages" aria-haspopup="menu" aria-expanded="false"' in shell
+    # The menu holds exactly the secondary routes, which hosted (public) mode does not have.
+    assert "if not _public else []" in shell and "for label, target, active in routes:" in shell

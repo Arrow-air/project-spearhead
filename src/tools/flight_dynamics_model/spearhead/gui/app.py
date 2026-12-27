@@ -704,9 +704,22 @@ def _render_page_shell(ui, *, fly_views=False):
             if routes:
                 ui.element("span").classes("fd-nav-divider").props('aria-hidden="true"')
             for label, target, active in routes:
-                link = ui.link(label, target).classes("fd-nav-item")
+                link = ui.link(label, target).classes("fd-nav-item fd-nav-secondary")
                 if active:
                     link.props('aria-current="page"')
+            if routes:
+                # On narrow screens the secondary pages move into this menu, so the three Flight
+                # Deck views and the session state stay visible without scrolling the header.
+                more = ui.button(icon="more_horiz", color=None).props(
+                    'flat dense no-caps aria-label="More pages" aria-haspopup="menu" aria-expanded="false"').classes(
+                    "fd-nav-item fd-nav-more")
+                with more, ui.menu().props('anchor="bottom right" self="top right"').classes("fd-nav-menu") as menu:
+                    menu.on_value_change(lambda event, button=more: button.props(f'aria-expanded="{str(bool(event.value)).lower()}"'))
+                    for label, target, active in routes:
+                        item = ui.menu_item(label, on_click=lambda target=target: ui.navigate.to(target))
+                        item.classes("fd-nav-menu-item")
+                        if active:
+                            item.props('aria-current="page"')
         side = ui.row().classes("items-center no-wrap fd-header-side")
     return {"views": views, "side": side} if fly and fly_views else None
 
