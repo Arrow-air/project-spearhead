@@ -1723,6 +1723,8 @@ def create_app() -> None:
     ui = _require_nicegui()
     from nicegui import app as nicegui_app
     nicegui_app.add_static_file(url_path="/embed-preview", local_file=Path(__file__).with_name("embed_preview.html"))
+    import mimetypes
+    mimetypes.add_type("model/gltf-binary", ".glb")  # Fly view airframe; not in every system MIME table.
     nicegui_app.add_static_files(url_path="/flight-deck-assets", local_directory=Path(__file__).with_name("assets"))
     from .sitl_page import register_sitl_page
     from .session_pool import FlightPool
