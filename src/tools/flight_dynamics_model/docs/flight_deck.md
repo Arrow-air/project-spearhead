@@ -14,7 +14,7 @@ flight clearance.
 | Area | Content |
 |---|---|
 | **Plan** | Aircraft, starting point, test, duration; collapsible starting conditions (CG, wind, failure) |
-| **Fly** | Attitude view, flight values, live alerts, progress and simulation speed |
+| **Fly** | 3D aircraft, flight instruments, propulsion and control outputs, live alerts, progress and simulation speed |
 | **Review** | Overview, Messages, Flight plots, Technical details, Compare with aircraft; Recorded flights |
 | **Analyze** | Model Lab (model only, no firmware) and the CG window |
 
@@ -92,10 +92,25 @@ Startup (calibration, EKF, arming, motor start) takes about 1–2 minutes before
 clock starts. The page shows the stage, the simulator clock and the measured simulation speed;
 below 1× the computer is slower than real time, which does not change the physics.
 
-**Flight values** beside the attitude view: true airspeed, altitude, climb rate, heading, body
-rates, elevator angle, pusher command and current, lift-pack voltage, current and charge used,
-wind, and the four lift PWM values (FL/FR above RL/RR). Missing values show a dash; stale and
-recorded values are labelled.
+**3D aircraft.** The PT1.5 visual model (`spearhead/gui/assets/models`) moves with the FDM
+attitude, rotated about the simulation CG; the browser renders it with WebGL 2 and interpolates
+between received samples (at most one sample interval behind, never ahead of the newest one).
+Stale, held, stopped and recorded frames stay still. Lift propellers turn in their modelled
+direction at an illustrative rate (not RPM) only while their delivered command is above zero;
+the pusher shows a swept disc because its direction is not modelled. The ailerons follow the
+virtual aileron command; the ruddervators stay neutral because the simulation has no physical
+ruddervator mixer. Cameras: Orbit (world-fixed; drag, pinch or Ctrl/⌘ + scroll, Reset), and
+Chase, Top, Side, Front and Rear, which follow the heading. The thin ring is a level reference at
+the CG with a north tick. **2D** hides the 3D view; the instruments stay live, and they are also
+used when WebGL 2 or the model is unavailable. The 3D model shows the PT1.5 visual reference
+hardware; the information button lists the hardware the run actually simulates.
+
+**Flight instruments** beside the aircraft: artificial horizon, true airspeed (the recorded
+air-relative speed, never groundspeed), altitude, heading, climb rate, body rates, the firmware's
+own attitude estimate for comparison, and under *More values* wind and the lift pack. Below the
+aircraft, the lift motors (seen from above, with ArduPilot motor numbers), the pusher and the
+virtual control deflections show command, PWM and bench-curve thrust and RPM estimates. Missing
+values show a dash, zero shows 0; stale and recorded values are labelled.
 
 **Live alerts:** elevator beyond the measured ±15° data (or any other control beyond measured
 coverage), forward flight between 3 and 20 m/s where the aerodynamic data are least reliable,
