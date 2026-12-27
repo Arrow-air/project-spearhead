@@ -29,11 +29,13 @@ class LogWriter:
         self.define(129, "UNIT", "QbZ", "TimeUS,Id,Label")
         self.define(130, "MULT", "Qbd", "TimeUS,Id,Mult")
         self.define(131, "FMTU", "QBNN", "TimeUS,FmtType,UnitIds,MultIds")
+        # A subset of ArduPilot's UNIT and MULT tables (LogStructure.h), including its '?' placeholders.
         for uid, label in (("s", "s"), ("d", "deg"), ("h", "degheading"), ("E", "rad/s"), ("-", ""), ("#", "instance"),
-                           ("D", "deglatitude"), ("U", "deglongitude")):
+                           ("D", "deglatitude"), ("U", "deglongitude"), ("G", "Gauss"), ("n", "m/s"), ("o", "m/s/s"),
+                           ("k", "deg/s"), ("?", "UNKNOWN")):
             self.write("UNIT", 0, ord(uid), label.encode())
-        for mid, value in (("-", 0.), ("F", 1e-6), ("G", 1e-7)):
-            self.write("MULT", 0, ord(mid), value)
+        for mid, value in (("-", 0.), ("?", 1.), ("0", 1.), ("B", 1e-2), ("C", 1e-3), ("F", 1e-6), ("G", 1e-7), ("!", 3.6)):
+            self.write("MULT", 0, ord(mid), struct.unpack("<f", struct.pack("<f", value))[0])   # logged as float32
 
     def define(self, type_id, name, fmt, columns, units=None, mults=None):
         record, length = _fmt(type_id, name, fmt, columns)
@@ -65,8 +67,15 @@ def truth_angles(t):
 
 
 def write_recording(directory, *, duration=20., dt=.05, release=2., sim_lag=0., with_sim=True, nan_tas_at=(),
-                    gap=None, report=None, cancelled=False, failure_at=None, logs=("00000001.BIN",), corrupt_log=None):
-    """A recording directory with truth, telemetry, events, report, session and DataFlash logs."""
+                    gap=None, report=None, cancelled=False, failure_at=None, logs=("00000001.BIN",), corrupt_log=None,
+                    log_options=None, flat_attitude=False):
+    """A recording directory with truth, telemetry, events, report, session and DataFlash logs.
+
+    ``sim_lag``: SIM(t) = truth(t − sim_lag), so the alignment's candidate lag is −sim_lag.
+    ``log_options``: per log file, overrides of ``with_sim`` and ``sim_lag``. ``flat_attitude``:
+    the aircraft holds a constant attitude (no excitation for the clock alignment).
+    """
+    angles = (lambda t: (1.0, 2.0, 350.0)) if flat_attitude else truth_angles
     directory = Path(directory)
     directory.mkdir(parents=True)
     rows = []
@@ -75,7 +84,7 @@ def write_recording(directory, *, duration=20., dt=.05, release=2., sim_lag=0., 
         if gap and gap[0] < t < gap[1]:
             t = round(t + dt, 6)
             continue
-        roll, pitch, yaw = truth_angles(t)
+        roll, pitch, yaw = angles(t)
         tas = None if any(abs(t - x) < 1e-9 for x in nan_tas_at) else 10 + 0.5*t
         rows.append({"time_s": t, "hold": t < release, "frame": k,
                      "state": [0., 0., -(50 + t), 10 + 0.5*t, 0., 0., math.radians(roll), math.radians(pitch), math.radians(yaw),
@@ -103,24 +112,25 @@ def write_recording(directory, *, duration=20., dt=.05, release=2., sim_lag=0., 
                                                         "config": {"scenario": "quad_hover", "firmware": "4.7.3"}}))
     (directory.parent / (directory.name + ".session.json")).write_text(json.dumps({"cancelled": cancelled}))
     for name in logs:
+        options = {"with_sim": with_sim, "sim_lag": sim_lag, **((log_options or {}).get(name) or {})}
         log = LogWriter()
         log.define(140, "ATT", "Qffff", "TimeUS,DesRoll,Roll,DesPitch,Pitch", "sdddd", "F----")
         log.define(141, "IMU", "QBff", "TimeUS,I,GyrX,GyrY", "s#EE", "F---")
         log.define(142, "MODE", "QMBB", "TimeUS,Mode,ModeNum,Rsn", "s---", "F---")
         log.define(143, "POS", "QBLLf", "TimeUS,I,Lat,Lng,Alt", "s#DU-", "F----")
         log.define(144, "YAWS", "Qf", "TimeUS,Yaw", "sh", "F-")
-        if with_sim:
+        if options["with_sim"]:
             log.define(145, "SIM", "Qcc", "TimeUS,Roll,Pitch", "sdd", "F--")
         tl = 0.
         while tl <= duration:
             us = int(round(tl*1e6))
-            roll, pitch, yaw = truth_angles(tl)
+            roll, pitch, yaw = angles(tl)
             log.write("ATT", us, 0., roll + .01, 0., pitch)
             log.write("IMU", us, 0, 0.1, 0.2)
             log.write("IMU", us, 1, 0.3, 0.4)
             log.write("YAWS", us, yaw)
-            if with_sim:
-                sr, sp, _ = truth_angles(tl - sim_lag)
+            if options["with_sim"]:
+                sr, sp, _ = angles(tl - options["sim_lag"])
                 log.write("SIM", us, sr, sp)
             if abs(tl - 8.) < 1e-9:
                 log.write("MODE", us, 5, 5, 1)

@@ -8,11 +8,23 @@ The Flight Deck's analysis reads a SITL run's own firmware log without decoding 
 2. ``DataFlashLog`` memory-maps the file and decodes one message type at a time with numpy from
    those offsets: a structured view over the selected records, never the whole log.
 
-Values follow pymavlink's DFReader (the format scaling of ``c``/``C``/``e``/``E``/``L``); FMTU
-multipliers are reported, not applied, because pymavlink does not apply them either (for
-example ``L`` latitudes are already scaled). Units come from the log's own FMTU/UNIT tables.
-Strings, arrays and geodetic position fields are not offered. ``tests/test_dataflash.py``
-compares decoded values with pymavlink record by record.
+Units and scaling (one rule, applied exactly once):
+
+* ``decode`` returns the values pymavlink's DFReader returns: the stored number, divided by the
+  format's own scale for the scaled format characters ``c``/``C``/``e``/``E`` (×0.01) and ``L``
+  (×1e-7). Its unit is pymavlink's effective unit: the FMTU unit with the FMTU multiplier's SI
+  prefix (``h`` MagX with unit Gauss and multiplier 1e-3 is "mGauss"); for scaled characters the
+  FMTU multiplier describes the format scaling itself and adds no prefix.
+* ``field_units`` derives, per field, the conversion to the FMTU *base* unit: the FMTU multiplier
+  for unscaled characters (MagX ×1e-3 -> Gauss, BARO.SMS ×1e-3 -> s, CTUN.GU ×0.01 -> m/s), none
+  for scaled characters (already in the base unit, e.g. XKF1.Roll in deg). ``to_base`` applies
+  it. The analysis shows base units; CSV exports carry the stored value as well.
+* Metadata that does not determine the unit is never guessed: no FMTU for the message, an unknown
+  unit or multiplier id, or a scaled character whose FMTU multiplier contradicts the format
+  scale. Such fields keep the pymavlink value, say why in ``unit_status`` and are never overlaid.
+
+Strings, arrays and geodetic position fields are not offered. The tests compare decoded values
+with pymavlink record by record and the units with pymavlink's effective units.
 """
 
 from __future__ import annotations
@@ -38,9 +50,89 @@ PRIVATE_UNITS = {"D", "U"}           # deglatitude, deglongitude
 CIRCULAR_UNITS = {"h"}               # degheading: wraps at 360
 STATE_NAME = re.compile(r"(Mode|ModeNum|Rsn|Flags|Flag|Status|State|Stat|SS|Inst|Id|ID|Type|Mask|Health|Fix)$")
 MAX_RESYNC_BYTES = 1 << 20          # give up on a log that is mostly not DataFlash
-# Display spelling of the log's own unit labels (the label itself is kept as unit_raw).
+# Display spelling of FMTU base-unit labels (the log's own label is kept as unit_raw).
 DISPLAY_UNITS = {"deg": "°", "degheading": "°", "deg/s": "°/s", "deg/s/s": "°/s²", "us": "µs", "m/s/s": "m/s²",
-                 "rad/s/s": "rad/s²", "degC": "°C", "percent": "%", "Pa": "Pa", "gauss": "G"}
+                 "rad/s/s": "rad/s²", "degC": "°C", "percent": "%"}
+# pymavlink MULT_TO_PREFIX: how pymavlink names a multiplier on an unscaled field.
+MULT_PREFIX = {1e-1: "d", 1e-2: "c", 1e-3: "m", 1e-6: "µ", 1e-9: "n"}
+SCALED_FORMATS = {c for c, (_, scale) in NUMERIC.items() if scale}
+
+
+def mult_value(raw):
+    """A logged MULT value as pymavlink reads it (a float32 cast to double, rounded to 7 digits)."""
+    return float("%.7g" % raw)
+
+
+def to_base(values, scale):
+    """Stored (pymavlink) value -> FMTU base unit, exactly once. ``scale`` None or 1: unchanged.
+
+    Decimal multipliers (1e-k) divide by the exact integer 10**k, so 59209 ms becomes exactly
+    59.209 s (correctly rounded); other multipliers multiply.
+    """
+    if scale is None or scale == 1:
+        return values
+    inverse = 1 / scale
+    if 0 < scale < 1 and abs(inverse - round(inverse)) <= 1e-9 * inverse:
+        return values / float(round(inverse))
+    return values * scale
+
+
+def field_units(log, kind):
+    """Per column of message ``kind``: the unit of the decoded value and its base-unit conversion.
+
+    Returns ``{column: {"unit_raw": FMTU base label or "", "pymavlink_unit": effective unit of
+    ``decode``'s value, "scale": factor ``to_base`` applies (None for none), "unit_status": one of
+    "ok", "dimensionless", "multiplier unspecified" (ArduPilot's '?', "not worked out yet": the
+    value is kept as logged, as pymavlink does, and its unit is not confirmed), "no FMTU",
+    "unknown unit", "unknown multiplier" or "multiplier contradicts format"}}``. Units are never
+    guessed: only "ok" and "dimensionless" fields overlay with fields of other statuses.
+    """
+    spec = log["types"][kind]
+    columns = spec["columns"].split(",")
+    fmtu = log["fmtu"].get(kind)
+    out = {}
+    for i, (char, column) in enumerate(zip(spec["format"], columns)):
+        if char not in NUMERIC:
+            continue
+        info = {"unit_raw": "", "pymavlink_unit": "", "scale": None, "unit_status": "ok"}
+        out[column] = info
+        if fmtu is None:
+            info["unit_status"] = "no FMTU"
+            continue
+        unit_ids, mult_ids = fmtu
+        uid = unit_ids[i] if i < len(unit_ids) else None
+        mid = mult_ids[i] if i < len(mult_ids) else None
+        # ArduPilot's own placeholders: unit '?' is "UNKNOWN", multiplier '?' is "not worked out yet".
+        if uid is None or uid == "?" or uid not in log["units"]:
+            info["unit_status"] = "unknown unit"
+            continue
+        label = log["units"][uid]
+        label = "" if label in ("-", "") else label
+        info["unit_raw"] = info["pymavlink_unit"] = label
+        if mid == "?":
+            info["unit_status"] = "multiplier unspecified"
+            continue
+        mult = log["mults"].get(mid) if mid is not None else None
+        format_scale = NUMERIC[char][1]
+        if char in SCALED_FORMATS:
+            # pymavlink: the format scale is applied and the FMTU multiplier adds no prefix. A
+            # multiplier other than none, 1 or the format scale contradicts that.
+            if mult is not None and mult not in (0., 1.) and abs(mult - format_scale) > 1e-6 * format_scale:
+                info["unit_status"] = "multiplier contradicts format"
+            elif not label:
+                info["unit_status"] = "dimensionless"
+            continue
+        if mult is None:
+            info["unit_status"] = "unknown multiplier" if label else "dimensionless"
+            continue
+        if not label:
+            info["unit_status"] = "dimensionless"
+        if mult in (0., 1.):
+            continue
+        info["scale"] = mult
+        if label:
+            info["pymavlink_unit"] = (MULT_PREFIX[mult] + label if mult in MULT_PREFIX else "%.4g %s" % (mult, label))
+    return out
 
 
 def _text(raw):
@@ -118,7 +210,7 @@ def scan_log(path):
             if name == "UNIT":
                 log["units"][chr(row["Id"])] = row["Label"]
             elif name == "MULT":
-                log["mults"][chr(row["Id"])] = float(row["Mult"])
+                log["mults"][chr(row["Id"])] = mult_value(row["Mult"])
             else:
                 log["fmtu"][int(row["FmtType"])] = (row["UnitIds"], row["MultIds"])
     reader.close()
@@ -206,9 +298,11 @@ def field_catalog(log):
     """Numeric, non-private fields grouped by message and instance, with units and kinds.
 
     Returns ``[{"group": "IMU[0]", "type": id, "message": "IMU", "instance_field": "I" or None,
-    "instance": 0 or None, "fields": [{"name", "unit", "mult", "kind"}], "count": n}]``. The
-    instance comes from the field FMTU marks with '#'. Kinds: "value", "circular" (unit
-    degheading) or "state" (integer, dimensionless, a mode/flag/status-like name).
+    "instance": 0 or None, "fields": [{"name", "unit", "unit_raw", "pymavlink_unit", "scale",
+    "unit_status", "kind"}], "count": n}]``. ``unit`` is the display spelling of the base unit the
+    analysis shows (see ``field_units``); "" when dimensionless or unknown (then ``unit_status``
+    says which). The instance comes from the field FMTU marks with '#'. Kinds: "value",
+    "circular" (unit degheading) or "state" (integer, dimensionless, a mode/flag/status-like name).
     """
     groups = []
     reader = None
@@ -223,22 +317,25 @@ def field_catalog(log):
         for i, column in enumerate(columns):
             if i < len(unit_ids) and unit_ids[i] == "#":
                 instance_field = column
+        units = field_units(log, kind)
         fields = []
         for i, (char, column) in enumerate(zip(spec["format"], columns)):
             if char not in NUMERIC or column in ("TimeUS", instance_field):
                 continue
             uid = unit_ids[i] if i < len(unit_ids) else "?"
-            mid = mult_ids[i] if i < len(mult_ids) else "?"
             if uid in PRIVATE_UNITS or PRIVATE_FIELD.match(column):
                 continue
-            unit = log["units"].get(uid, "")
-            mult = log["mults"].get(mid)
-            dimensionless = uid in ("-", "?", "") or unit in ("", "-")
-            kind_name = ("circular" if uid in CIRCULAR_UNITS else
-                         "state" if char in INTEGER and dimensionless and STATE_NAME.search(column) else "value")
-            unit = "" if unit == "-" else unit
-            fields.append({"name": column, "unit": DISPLAY_UNITS.get(unit, unit), "unit_raw": unit,
-                           "mult": None if mult in (None, 0., 1.) else mult, "kind": kind_name})
+            info = units[column]
+            status = info["unit_status"]
+            labelled = status in ("ok", "dimensionless", "multiplier unspecified")
+            kind_name = ("circular" if uid in CIRCULAR_UNITS and labelled else
+                         "state" if char in INTEGER and status == "dimensionless" and STATE_NAME.search(column)
+                         else "value")
+            unit = DISPLAY_UNITS.get(info["unit_raw"], info["unit_raw"]) if labelled else ""
+            # Overlay only within one class: confirmed units, or the same unconfirmed ArduPilot '?'.
+            overlay = {"ok": "confirmed", "dimensionless": "confirmed", "multiplier unspecified": "unspecified"}.get(status)
+            fields.append({"name": column, "unit": unit, **info, "kind": kind_name, "overlay": overlay,
+                           "stored_integer": char in INTEGER})
         if not fields:
             continue
         if instance_field is None:

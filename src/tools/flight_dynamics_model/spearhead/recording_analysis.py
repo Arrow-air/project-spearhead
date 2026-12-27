@@ -5,7 +5,7 @@ A recording directory holds ``truth.jsonl`` (FDM truth at the physics rate), ``t
 firmware's own DataFlash log under ``logs/``. Nothing here starts, stops or changes a flight.
 
 Two index stages, each built once per recording in a worker process and stored next to the
-recording (``analysis/v1``), so the server never keeps decoded JSON rows in memory and a second
+recording (``analysis/v2``), so the server never keeps decoded JSON rows in memory and a second
 look costs only a file read:
 
 * stage ``fdm`` (Overview): FDM truth channels as a float64 column file, the byte offset of
@@ -19,6 +19,21 @@ columns and decode one DataFlash message type at a time. The analysis clock is s
 minus ``t0``: the release time of air starts, otherwise the first truth sample outside the
 bootstrap hold. Callers resolve run ids through the owner's own recording list; this module never
 accepts a path from a browser.
+
+Index validity: ``stamp.json`` records, per stage, the complete set of source files (name, size,
+mtime and ctime in ns, inode) and the size of every artifact. A stage is ready only when both sets
+match exactly, so an added, removed, renamed, replaced (even same-size, same-mtime) or
+(de)compressed source, or a damaged artifact, triggers a rebuild. Builds write into a fresh
+directory and replace the index in one rename; every build has its own id, which keys the caches.
+
+DataFlash units: see ``spearhead.dataflash`` (values in the FMTU base unit, converted once; the
+stored value is exported next to it). Clock: a log's TimeUS is shifted onto the FDM clock only when
+``_alignment`` verifies a unique lag; otherwise the log keeps its own labelled time base and is
+never overlaid with, or linked to, another time base.
+
+Intervals are inclusive at 1 ns resolution (``BOUNDARY_S``): analysis times are differences of two
+clocks and carry about 1e-11 s of float noise, so a sample within half a nanosecond of a boundary
+is on it. Native spacing is 1 µs (DataFlash) or more, so no sample outside is admitted.
 """
 
 from __future__ import annotations
@@ -28,15 +43,25 @@ import json
 import math
 import os
 import re
+import shutil
+import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
 
-INDEX_VERSION = 1
+# v2: DataFlash values in base units, per-log clock policy with candidate/applied lag, source-set stamps.
+INDEX_VERSION = 2
 INDEX_DIR = Path("analysis") / f"v{INDEX_VERSION}"
+BOUNDARY_S = 5e-10                 # half of the 1 ns interval resolution
+FDM_SOURCES = ("truth.jsonl", "telemetry.jsonl", "report.json", "events.json", "manifest.json")
+
+
+class AnalysisError(Exception):
+    """A failure whose message is safe to show to any visitor (no paths, no internals)."""
 MODE_NAMES = {16: "INITIALISING", 0: "MANUAL", 1: "CIRCLE", 2: "STABILIZE", 3: "TRAINING", 4: "ACRO", 5: "FBWA", 6: "FBWB", 7: "CRUISE",
               8: "AUTOTUNE", 10: "AUTO", 11: "RTL", 12: "LOITER", 13: "TAKEOFF", 15: "GUIDED", 17: "QSTABILIZE",
               18: "QHOVER", 19: "QLOITER", 20: "QLAND", 21: "QRTL", 22: "QAUTOTUNE", 23: "QACRO", 24: "THERMAL"}
@@ -101,14 +126,77 @@ def _open_text(path):
     return None
 
 
-def _source_stamp(directory, names):
+def _file_stamp(path):
+    st = path.stat()
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+
+
+def _source_set(directory, stage):
+    """The complete source set of a stage: {relative name: [size, mtime_ns, ctime_ns, inode]}.
+
+    ``fdm``: the recording's truth, telemetry (plain or .gz), report, events and manifest.
+    ``dataflash``: every ``logs/*.BIN`` and ``logs/*.BIN.gz``. Comparing whole sets detects added,
+    removed, renamed and replaced files; ctime and inode change even when size and mtime are kept.
+    """
+    directory = Path(directory)
     stamp = {}
-    for name in names:
-        for candidate in (directory / name, directory / (name + ".gz")):
-            if candidate.exists():
-                st = candidate.stat()
-                stamp[candidate.name] = [st.st_size, int(st.st_mtime)]
+    if stage == "fdm":
+        for name in FDM_SOURCES:
+            for candidate in (directory / name, directory / (name + ".gz")):
+                if candidate.is_file():
+                    stamp[candidate.name] = _file_stamp(candidate)
+    else:
+        logs = directory / "logs"
+        if logs.is_dir():
+            for path in sorted(list(logs.glob("*.BIN")) + list(logs.glob("*.BIN.gz"))):
+                if path.is_file():
+                    stamp["logs/" + path.name] = _file_stamp(path)
     return stamp
+
+
+def _artifact_sizes(index_dir, names):
+    return {name: (index_dir / name).stat().st_size for name in names}
+
+
+def _write_json(path, data):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, path)
+
+
+def _new_build(directory):
+    """A fresh, private build directory next to the index (published with ``_publish``)."""
+    base = Path(directory) / "analysis"
+    base.mkdir(exist_ok=True)
+    build = base / f".build-{uuid.uuid4().hex}"
+    build.mkdir()
+    return build
+
+
+def _publish(directory, build):
+    """Replace the index with ``build`` (rename) and remove older versions and leftovers."""
+    base = Path(directory) / "analysis"
+    final = Path(directory) / INDEX_DIR
+    old = None
+    if final.exists():
+        old = base / f".old-{uuid.uuid4().hex}"
+        os.rename(final, old)          # readers holding memory maps keep their (unlinked) files
+    os.rename(build, final)
+    if old is not None:
+        shutil.rmtree(old, ignore_errors=True)
+    for item in base.iterdir():
+        stale_version = re.fullmatch(r"v\d+", item.name) and item.name != final.name
+        leftover = item.name.startswith((".build-", ".old-")) and item != build and time.time() - item.stat().st_mtime > 3600
+        if item.is_dir() and (stale_version or leftover):
+            shutil.rmtree(item, ignore_errors=True)
+
+
+def invalidate(directory):
+    """Forget the index (it is rebuilt on the next look), e.g. after a damaged artifact was found."""
+    try:
+        (Path(directory) / INDEX_DIR / "stamp.json").unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _finite(value):
@@ -228,14 +316,23 @@ def build_fdm_index(directory):
     """
     from array import array
     directory = Path(directory)
-    out = directory / INDEX_DIR
-    out.mkdir(parents=True, exist_ok=True)
+    sources = _source_set(directory, "fdm")          # taken first: a later change makes it stale
+    out = _new_build(directory)
+    try:
+        return _build_fdm(directory, out, sources, array)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+
+
+def _build_fdm(directory, out, sources, array):
     started = time.monotonic()
     columns = [array("d") for _ in range(len(FDM_CHANNELS) + 1)]
     offsets, holds = array("Q"), array("b")
+    position_ned = array("d")            # truth position, only for clock alignment (fdm_ned.npy)
     truth = _open_text(directory / "truth.jsonl")
     if truth is None:
-        raise FileNotFoundError("this recording has no FDM truth")
+        raise AnalysisError("This recording has no FDM truth record.")
     position = 0
     bad_lines = 0
     first_free = None
@@ -254,6 +351,9 @@ def build_fdm_index(directory):
             for column, value in zip(columns, values):
                 column.append(value)
             columns[TIME_COLUMN].append(t)
+            state = row.get("state") or ()
+            ned = state[:3] if len(state) >= 3 and all(_finite(v) for v in state[:3]) else (math.nan,)*3
+            position_ned.extend(float(v) for v in ned)
             offsets.append(start)
             hold = bool(row.get("hold"))
             holds.append(1 if hold else 0)
@@ -269,6 +369,8 @@ def build_fdm_index(directory):
     os.replace(out / "fdm.npy.tmp", out / "fdm.npy")
     data = np.load(out / "fdm.npy", mmap_mode="r")
     np.save(out / "fdm_offsets.npy", np.frombuffer(offsets, dtype=np.uint64))
+    np.save(out / "fdm_ned.npy", np.frombuffer(position_ned, dtype=np.float64).reshape(-1, 3))
+    del position_ned
     hold_mask = np.frombuffer(holds, dtype=np.int8).astype(bool)
     # Confirmed modes and arming from HEARTBEAT; the firmware sends about one per second.
     heartbeats, gaps_tm = [], 0
@@ -292,8 +394,7 @@ def build_fdm_index(directory):
     t0 = release if release is not None else first_free if first_free is not None else (float(t_sim[0]) if len(t_sim) else 0.)
     origin = ("release (report)" if release is not None else
               "first sample outside the bootstrap hold" if first_free is not None else "first truth sample")
-    meta = {"version": INDEX_VERSION, "stage": "fdm", "source": _source_stamp(directory, ["truth.jsonl", "telemetry.jsonl",
-                                                                                         "report.json", "events.json"]),
+    meta = {"version": INDEX_VERSION, "stage": "fdm", "build_id": uuid.uuid4().hex,
             "built_s": round(time.monotonic() - started, 3), "samples": int(len(t_sim)), "bad_lines": bad_lines,
             "t0_s": t0, "time_origin": origin, "outcome": outcome,
             "channels": [{"name": n, "unit": u, "source": s, "kind": k, "description": d} for n, u, s, k, d in FDM_CHANNELS]}
@@ -350,10 +451,13 @@ def build_fdm_index(directory):
                          or outcome.get("test_kind"),
                          "firmware": (manifest.get("config") or {}).get("firmware"),
                          "physics_rate_hz": (manifest.get("config") or {}).get("physics_rate_hz")}
-    tmp = out / "meta.json.tmp"
-    tmp.write_text(json.dumps(meta))
-    tmp.replace(out / "meta.json")
-    return str(out / "meta.json")
+    del data
+    _write_json(out / "meta.json", meta)
+    artifacts = ["fdm.npy", "fdm_offsets.npy", "fdm_ned.npy", "meta.json"]
+    _write_json(out / "stamp.json", {"version": INDEX_VERSION, "build_id": meta["build_id"], "fdm": sources,
+                                     "fdm_artifacts": _artifact_sizes(out, artifacts)})
+    _publish(directory, out)
+    return meta["build_id"]
 
 
 # ------------------------------------------------------------------------------ stage: dataflash
@@ -362,26 +466,73 @@ def _logs(directory):
     return sorted((Path(directory) / "logs").glob("*.BIN"))
 
 
+def _safe_log_error(exc):
+    """Visitor-safe reason for an unreadable log (the details go to the server log)."""
+    if isinstance(exc, ValueError) and str(exc) in ("not a DataFlash log",):
+        return "not a DataFlash log"
+    print(f"Flight Deck analysis: DataFlash log unreadable: {exc!r}", file=sys.stderr, flush=True)
+    return "could not be read"
+
+
 def build_dataflash_index(directory):
     """Stage ``dataflash``: scan every .BIN once; offsets, catalog and clock alignment.
 
     Runs in a worker process. Several logs are indexed separately (a firmware restart writes a new
-    file); a corrupt or empty log is reported, not guessed around.
+    file); a corrupt or empty log is reported, not guessed around. The FDM artifacts are linked
+    into the new build, so the published index is always one consistent set.
     """
-    from . import dataflash
     directory = Path(directory)
-    out = directory / INDEX_DIR
-    out.mkdir(parents=True, exist_ok=True)
-    meta_path = out / "meta.json"
-    meta = json.loads(meta_path.read_text())
-    t0 = meta["t0_s"]
+    current = Path(directory) / INDEX_DIR
+    stamp = _read_json(current / "stamp.json")
+    meta = _read_json(current / "meta.json")
+    if not isinstance(stamp, dict) or not isinstance(meta, dict):
+        raise AnalysisError("The FDM index is missing; open the recording again.")
+    sources = _source_set(directory, "dataflash")
+    out = _new_build(directory)
+    try:
+        for name in stamp.get("fdm_artifacts", {}):
+            if name in ("meta.json",):
+                continue
+            try:
+                os.link(current / name, out / name)
+            except OSError:
+                shutil.copy2(current / name, out / name)
+        _build_dataflash(directory, out, meta, sources)
+        stamp["dataflash"] = sources
+        stamp["dataflash_artifacts"] = _artifact_sizes(out, [f"df{log['number']}_offsets.npy" for log in meta["dataflash"]["logs"]
+                                                             if log.get("status") in ("ok", "truncated")])
+        _write_json(out / "meta.json", meta)
+        stamp["fdm_artifacts"]["meta.json"] = (out / "meta.json").stat().st_size
+        stamp["build_id"] = meta["build_id"]
+        _write_json(out / "stamp.json", stamp)
+        _publish(directory, out)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    return meta["build_id"]
+
+
+def _build_dataflash(directory, out, meta, sources):
+    from . import dataflash
+    meta["build_id"] = uuid.uuid4().hex                 # new build: caches keyed by the old id expire
+    fdm = np.load(out / "fdm.npy", mmap_mode="r")
+    ned = np.load(out / "fdm_ned.npy", mmap_mode="r")
+    truth = {"t": np.asarray(fdm[:, TIME_COLUMN]), "roll": np.asarray(fdm[:, FDM_NAMES.index("Roll")]),
+             "pitch": np.asarray(fdm[:, FDM_NAMES.index("Pitch")]), "yaw": np.asarray(fdm[:, FDM_NAMES.index("Heading")]),
+             "north": np.asarray(ned[:, 0]), "east": np.asarray(ned[:, 1]), "down": np.asarray(ned[:, 2])}
     logs = []
-    for number, path in enumerate(_logs(directory)):
-        entry = {"file": path.name, "number": number, "bytes": path.stat().st_size}
+    number = 0
+    for name in sources:
+        path = directory / name
+        entry = {"file": path.name, "number": number, "bytes": sources[name][0]}
+        number += 1
+        if path.name.endswith(".gz"):
+            logs.append({**entry, "status": "unsupported", "error": "compressed log; not read"})
+            continue
         try:
             scanned = dataflash.scan_log(path)
         except (OSError, ValueError) as exc:
-            logs.append({**entry, "status": "unreadable", "error": str(exc)[:200]})
+            logs.append({**entry, "status": "unreadable", "error": _safe_log_error(exc)})
             continue
         scanned["path"] = str(path)
         catalog = dataflash.field_catalog(scanned)
@@ -393,22 +544,18 @@ def build_dataflash_index(directory):
                                 "length": spec["length"], "start": position, "count": int(len(array))}
             offsets.append(array)
             position += len(array)
-        np.save(out / f"df{number}_offsets.npy", np.concatenate(offsets) if offsets else np.zeros(0, np.uint64))
+        np.save(out / f"df{entry['number']}_offsets.npy", np.concatenate(offsets) if offsets else np.zeros(0, np.uint64))
         reader = dataflash.DataFlashLog(path, scanned)
         time_info = _time_checks(reader, scanned)
-        alignment = _alignment(reader, scanned, directory / INDEX_DIR, t0)
+        kind = reader.type_id("SIM")
+        sim = reader.decode(kind) if kind is not None else None
         reader.close()
+        alignment = alignment_for(sim, truth, time_info, start_s=meta["t0_s"])
         logs.append({**entry, "status": "truncated" if scanned["truncated"] else "ok", "records": scanned["records"],
                      "skipped_bytes": scanned["skipped_bytes"], "truncated": scanned["truncated"],
-                     "types": table, "units": scanned["units"], "mults": scanned["mults"],
-                     "fmtu": {str(k): list(v) for k, v in scanned["fmtu"].items()},
-                     "catalog": catalog, "time": time_info, "alignment": alignment})
-    meta["dataflash"] = {"logs": logs, "built_s": None}
-    meta["source"].update(_source_stamp(directory, [f"logs/{p.name}" for p in _logs(directory)]))
-    tmp = out / "meta.json.tmp"
-    tmp.write_text(json.dumps(meta))
-    tmp.replace(meta_path)
-    return str(meta_path)
+                     "types": table, "catalog": catalog, "time": time_info, "alignment": alignment,
+                     "time_base": "fdm" if alignment["status"] == "verified" else f"log:{path.name}"})
+    meta["dataflash"] = {"logs": logs}
 
 
 def _time_checks(reader, scanned):
@@ -428,40 +575,157 @@ def _time_checks(reader, scanned):
             "status": "monotonic" if backwards == 0 else "restarts or reordering"}
 
 
-def _alignment(reader, scanned, index_dir, t0):
-    """Offset between DataFlash TimeUS and the FDM clock, verified with the SIM message.
+# Clock alignment of one DataFlash log with FDM truth. SITL's SIM message is the simulator state as
+# the firmware received it (attitude, heading, position), so it is the same motion as FDM truth on
+# the log's clock. Thresholds are evidence requirements; they never adjust a result.
+ALIGN = {"search_s": .25, "step_s": .0025, "accept_s": .2, "min_samples": 100, "min_overlap_s": 10.,
+         "max_sim_gap_s": 1., "max_attitude_rms_deg": .5, "probe_s": .05, "informative_ratio": 5., "agree_steps": 2}
+# Channel: (SIM fields, truth key, floor of the residual (resolution of SIM), unit). Positions are
+# compared after removing their mean (the frames' origins differ); yaw as a wrapped difference.
+ALIGN_CHANNELS = (("roll", "deg", .005), ("pitch", "deg", .005), ("yaw", "deg", .005),
+                  ("north", "m", .02), ("east", "m", .02), ("down", "m", .02))
+ALIGN_METHOD = ("SIM attitude, heading and position against FDM truth over candidate lags ±0.25 s (2.5 ms steps); "
+                "verified only with enough overlap, at least one channel whose match changes clearly with the lag, "
+                "channels agreeing on one sharp, unique lag within ±0.2 s, and SIM attitude within 0.5° RMS of truth")
 
-    SITL's SIM message logs the simulator's attitude as the firmware received it, i.e. FDM truth.
-    Candidate lags ±0.25 s are tested; the alignment is "verified" only when roll and pitch agree to
-    within 0.5° RMS over at least 100 samples. Otherwise the DataFlash clock is labelled and
-    cross-source overlays are disabled.
+
+def _sim_channels(sim):
+    """SIM fields -> alignment channels (degrees, metres), whichever the log has."""
+    out = {}
+    for key, field in (("roll", "Roll"), ("pitch", "Pitch"), ("yaw", "Yaw")):
+        if field in sim:
+            out[key] = np.asarray(sim[field], dtype=np.float64)
+    if "Lat" in sim and "Lng" in sim:
+        lat, lng = np.asarray(sim["Lat"], np.float64), np.asarray(sim["Lng"], np.float64)
+        ref = float(np.nanmedian(lat)) if len(lat) else 0.
+        out["north"] = np.radians(lat - ref) * 6378137.
+        out["east"] = np.radians(lng - float(np.nanmedian(lng) if len(lng) else 0.)) * 6378137. * math.cos(math.radians(ref))
+    if "Alt" in sim:
+        out["down"] = -np.asarray(sim["Alt"], np.float64)
+    return out
+
+
+def _unwrap_deg(values):
+    values = np.asarray(values, dtype=np.float64)
+    good = np.isfinite(values)
+    out = np.full(len(values), np.nan)
+    out[good] = np.degrees(np.unwrap(np.radians(values[good])))
+    return out
+
+
+def alignment_for(sim, truth, time_info=None, start_s=None):
+    """Clock policy for one log. ``sim``: decoded SIM (pymavlink values) or None; ``truth``:
+    {"t": simulation s, "roll", "pitch", "yaw": degrees, optionally "north", "east", "down": m}.
+    ``start_s``: simulation time from which truth is free flight (t0); the startup hold, where the
+    aircraft is placed rather than flown, is not used as evidence.
+
+    Returns ``{"status": "verified" | "unverified", "reason", "candidate_lag_s", "applied_lag_s",
+    "attitude_rms_deg", "channels": {name: {"lag_s", "rms", "contrast", "informative"}}, "samples",
+    "overlap_s", "method"}``. ``candidate_lag_s`` is the best lag found (None when none could be
+    evaluated); ``applied_lag_s`` is what shifts the log's timestamps: the candidate when verified,
+    otherwise exactly 0.0, and the log then keeps its own time base.
+
+    A low residual alone is no evidence: a channel that barely moves matches at every lag. A
+    channel is informative only if moving 50 ms off its best lag raises its residual by at least
+    five times the residual (or SIM's resolution). Verification needs one informative channel,
+    agreement of all informative channels within 5 ms, and no second minimum of their combined
+    curve that matches almost as well.
     """
-    kind = next((k for k, s in scanned["types"].items() if s["name"] == "SIM"), None)
-    base = {"method": "DataFlash TimeUS/1e6 − t0 compared with SIM.Roll/SIM.Pitch against FDM truth"}
-    if kind is None:
-        return {**base, "status": "unverified", "reason": "no SIM message in this log", "lag_s": 0.}
-    sim = reader.decode(kind)
-    if "Roll" not in sim or "Pitch" not in sim or len(sim["TimeUS"]) < 100:
-        return {**base, "status": "unverified", "reason": "SIM has too few samples", "lag_s": 0.}
-    data = np.load(index_dir / "fdm.npy", mmap_mode="r")
-    t_truth = np.asarray(data[:, TIME_COLUMN])
-    roll, pitch = np.asarray(data[:, FDM_NAMES.index("Roll")]), np.asarray(data[:, FDM_NAMES.index("Pitch")])
-    t_df = sim["TimeUS"]/1e6
-    keep = (t_df >= t_truth[0] + .3) & (t_df <= t_truth[-1] - .3) & np.isfinite(sim["Roll"])
-    if np.count_nonzero(keep) < 100 or np.any(np.diff(sim["TimeUS"]) < 0):
-        return {**base, "status": "unverified", "reason": "too little overlap or a non-monotonic clock", "lag_s": 0.}
-    best = None
-    for lag in np.arange(-.25, .2501, .0025):
-        r = np.interp(t_df[keep] + lag, t_truth, roll) - sim["Roll"][keep]
-        p = np.interp(t_df[keep] + lag, t_truth, pitch) - sim["Pitch"][keep]
-        rms = float(np.sqrt(np.mean(np.concatenate([r, p])**2)))
-        if best is None or rms < best[1]:
-            best = (float(lag), rms)
-    lag, rms = best
-    verified = rms <= .5 and abs(lag) < .2
-    return {**base, "status": "verified" if verified else "unverified", "lag_s": round(lag, 4), "rms_deg": round(rms, 4),
-            "samples": int(np.count_nonzero(keep)),
-            "reason": None if verified else f"SIM and FDM attitude differ by {rms:.2f}° RMS at the best lag"}
+    c = ALIGN
+    out = {"status": "unverified", "reason": None, "candidate_lag_s": None, "applied_lag_s": 0., "attitude_rms_deg": None,
+           "channels": {}, "samples": 0, "overlap_s": 0., "method": ALIGN_METHOD}
+
+    def reject(reason):
+        out["reason"] = reason
+        return out
+    if sim is None or "TimeUS" not in sim:
+        return reject("no SIM message in this log")
+    channels = _sim_channels(sim)
+    if "roll" not in channels or "pitch" not in channels:
+        return reject("no SIM attitude in this log")
+    if time_info and time_info.get("backwards_steps"):
+        return reject(f"clock restart or reordering in this log ({time_info['backwards_steps']} backward steps)")
+    us = np.asarray(sim["TimeUS"], dtype=np.int64)
+    if len(us) < c["min_samples"]:
+        return reject(f"SIM has too few samples ({len(us)})")
+    steps = np.diff(us)
+    if np.any(steps <= 0):
+        return reject("SIM timestamps are not strictly increasing (clock discontinuity)")
+    if steps.max() > c["max_sim_gap_s"] * 1e6:
+        return reject(f"gap of {steps.max()/1e6:.2f} s in SIM timestamps (clock discontinuity)")
+    t_df = us / 1e6
+    tt = np.asarray(truth["t"], dtype=np.float64)
+    if len(tt) < 2 or np.any(np.diff(tt) <= 0):
+        return reject("FDM truth time is not strictly increasing")
+    margin = c["search_s"] + .05
+    first = max(tt[0], start_s if start_s is not None and math.isfinite(start_s) else tt[0])
+    keep = (t_df >= first + margin) & (t_df <= tt[-1] - margin)
+    for key in ("roll", "pitch"):
+        keep &= np.isfinite(channels[key])
+    out["samples"] = int(np.count_nonzero(keep))
+    out["overlap_s"] = float(t_df[keep][-1] - t_df[keep][0]) if out["samples"] > 1 else 0.
+    if out["samples"] < c["min_samples"] or out["overlap_s"] < c["min_overlap_s"]:
+        return reject(f"insufficient overlap with FDM truth ({out['samples']} samples over {out['overlap_s']:.1f} s)")
+    ts = t_df[keep]
+    lags = np.round(np.arange(-c["search_s"], c["search_s"] + c["step_s"]/2, c["step_s"]), 6)
+    probe = int(round(c["probe_s"] / c["step_s"]))
+    curves, info = {}, {}
+    for key, unit, floor in ALIGN_CHANNELS:
+        if key not in channels or key not in truth:
+            continue
+        simv = channels[key][keep]
+        reference = np.asarray(truth[key], dtype=np.float64)
+        if key == "yaw":                       # headings wrap at 360: compare continuous angles
+            simv, reference = _unwrap_deg(simv), _unwrap_deg(reference)
+        if not np.all(np.isfinite(simv)) or not np.any(np.isfinite(reference)):
+            continue
+        curve = np.empty(len(lags))
+        for k, lag in enumerate(lags):
+            r = np.interp(ts + lag, tt, reference) - simv
+            if key == "yaw":
+                r = (r + 180.) % 360. - 180.
+            if key in ("yaw", "north", "east", "down"):          # unwrap offsets and frame origins
+                r = r - np.mean(r)
+            curve[k] = math.sqrt(float(np.mean(r*r)))
+        if not np.all(np.isfinite(curve)):
+            continue
+        best = int(np.argmin(curve))
+        sides = [curve[j] for j in (best - probe, best + probe) if 0 <= j < len(curve)]
+        contrast = float(min(sides) - curve[best]) if sides else 0.
+        level = max(float(curve[best]), floor)
+        informative = contrast >= c["informative_ratio"] * level
+        curves[key] = (curve, level)
+        info[key] = {"lag_s": round(float(lags[best]), 4), "rms": round(float(curve[best]), 5), "unit": unit,
+                     "contrast": round(contrast, 5), "informative": bool(informative)}
+    out["channels"] = info
+    attitude = [np.interp(ts, tt, truth[k]) - channels[k][keep] for k in ("roll", "pitch")]
+    informative = [k for k in info if info[k]["informative"]]
+    if not informative:
+        return reject("insufficient excitation: no SIM channel changes enough with the lag to identify it")
+    picks = sorted(info[k]["lag_s"] for k in informative)
+    if picks[-1] - picks[0] > c["agree_steps"] * c["step_s"] + 1e-9:
+        return reject("ambiguous: channels disagree on the lag ("
+                      + ", ".join(f"{k} {info[k]['lag_s']*1000:+.1f} ms" for k in informative) + ")")
+    combined = sum(curves[k][0] / curves[k][1] for k in informative) / len(informative)
+    best = int(np.argmin(combined))
+    lag = float(lags[best])
+    out["candidate_lag_s"] = round(lag, 4)
+    attitude = [np.interp(ts + lag, tt, truth[k]) - channels[k][keep] for k in ("roll", "pitch")]
+    out["attitude_rms_deg"] = round(math.sqrt(float(np.mean(np.concatenate(attitude)**2))), 4)
+    sides = [combined[j] for j in (best - probe, best + probe) if 0 <= j < len(combined)]
+    contrast = float(min(sides) - combined[best]) if sides else 0.
+    interior = (combined[1:-1] <= combined[:-2]) & (combined[1:-1] <= combined[2:])
+    for j in np.flatnonzero(interior) + 1:
+        if abs(j - best) > probe and combined[j] <= combined[best] + .5 * contrast:
+            return reject(f"ambiguous: another lag ({lags[j]*1000:+.0f} ms) matches almost as well")
+    if abs(lag) >= c["search_s"] - c["step_s"]/2:
+        return reject(f"best lag at the search limit ({lag*1000:+.0f} ms)")
+    if out["attitude_rms_deg"] > c["max_attitude_rms_deg"]:
+        return reject(f"SIM and FDM attitude differ by {out['attitude_rms_deg']:.2f}° RMS at the best lag")
+    if abs(lag) > c["accept_s"]:
+        return reject(f"best lag {lag*1000:+.0f} ms is outside the accepted ±{c['accept_s']*1000:.0f} ms")
+    out["status"], out["applied_lag_s"] = "verified", round(lag, 4)
+    return out
 
 
 # ---------------------------------------------------------------------------------- queries
@@ -501,6 +765,8 @@ def reduce_series(t, y, left, right, width, *, step=False):
         idx = np.arange(len(tt))
     else:
         valid = np.flatnonzero(np.isfinite(yy))
+        if not len(valid):                    # nothing recorded here (e.g. no wind field): no points
+            return {"t": [], "y": [], "native": native, "gap_s": None if math.isinf(gap) else gap}
         bucket = np.clip(((tt[valid] - left)/(right - left)*width).astype(np.int64), -1, width)
         order = np.lexsort((yy[valid], bucket))
         b_sorted = bucket[order]
@@ -545,15 +811,20 @@ def nearest(t, y, at, *, tolerance=None):
     return {"index": k, "time_s": float(t[k]), "value": float(y[k])}
 
 
+def interval_indices(t, a, b):
+    """Index range [i0, i1) of the samples in [min(a, b), max(a, b)], inclusive at 1 ns (BOUNDARY_S)."""
+    lo, hi = min(a, b), max(a, b)
+    return int(np.searchsorted(t, lo - BOUNDARY_S, "left")), int(np.searchsorted(t, hi + BOUNDARY_S, "right"))
+
+
 def interval_stats(t, y, a, b, kind="value"):
-    """Native-sample statistics over [min(a, b), max(a, b)] (inclusive), NaN excluded.
+    """Native-sample statistics over [min(a, b), max(a, b)] (inclusive at 1 ns), NaN excluded.
 
     Circular signals report a circular mean and no RMS; state signals report the number of changes
     and no mean or RMS. ``samples`` counts finite native samples; ``duplicates`` repeated times.
     """
-    lo, hi = min(a, b), max(a, b)
     t, y = np.asarray(t), np.asarray(y)
-    i0, i1 = int(np.searchsorted(t, lo, "left")), int(np.searchsorted(t, hi, "right"))
+    i0, i1 = interval_indices(t, a, b)
     window = y[i0:i1]
     finite = window[np.isfinite(window)]
     out = {"samples": int(len(finite)), "missing": int(len(window) - len(finite)),
@@ -614,24 +885,35 @@ class RunAnalysis:
         self.directory = Path(directory).resolve()
         self.index_dir = self.directory / INDEX_DIR
         self.meta = json.loads((self.index_dir / "meta.json").read_text())
+        if self.meta.get("version") != INDEX_VERSION:
+            raise AnalysisError("The analysis index is from another version.")
+        self.build_id = self.meta["build_id"]
         self.t0 = self.meta["t0_s"]
         self._fdm = np.load(self.index_dir / "fdm.npy", mmap_mode="r")
+        if self._fdm.shape != (self.meta["samples"], TIME_COLUMN + 1):
+            raise AnalysisError("The analysis index is damaged.")
         self._time = np.asarray(self._fdm[:, TIME_COLUMN]) - self.t0
 
     # ---------------------------------------------------------------- state
     @staticmethod
     def stage_ready(directory, stage):
-        meta = _read_json(Path(directory) / INDEX_DIR / "meta.json")
-        if not isinstance(meta, dict) or meta.get("version") != INDEX_VERSION:
+        """True only if the stage's recorded source set equals the current one exactly and every
+        artifact is present with its recorded size (``stamp.json``)."""
+        index_dir = Path(directory) / INDEX_DIR
+        stamp = _read_json(index_dir / "stamp.json")
+        if not isinstance(stamp, dict) or stamp.get("version") != INDEX_VERSION:
             return False
-        names = ["truth.jsonl", "telemetry.jsonl", "report.json", "events.json"]
-        if stage == "dataflash":
-            if "dataflash" not in meta:
-                return False
-            names += [f"logs/{p.name}" for p in _logs(directory)]
-        current = _source_stamp(Path(directory), names)
-        recorded = meta.get("source") or {}
-        return all(recorded.get(k) == v for k, v in current.items())
+        needed = ["fdm"] + (["dataflash"] if stage == "dataflash" else [])
+        try:
+            for name in needed:
+                if name not in stamp or stamp[name] != _source_set(directory, name):
+                    return False
+                for artifact, size in (stamp.get(f"{name}_artifacts") or {}).items():
+                    if (index_dir / artifact).stat().st_size != size:
+                        return False
+        except OSError:
+            return False
+        return True
 
     def overview(self):
         keys = ("samples", "t0_s", "time_origin", "outcome", "metrics", "flags", "modes", "requested_modes", "armed",
@@ -644,20 +926,23 @@ class RunAnalysis:
     # --------------------------------------------------------------- catalog
     def catalog(self):
         """Signals of this recording: FDM channels, then each DataFlash group (with alignment)."""
-        groups = [{"source": "FDM", "group": "FDM", "fields": [{"name": c["name"], "unit": c["unit"], "kind": c["kind"],
-                                                                 "origin": c["source"], "description": c["description"]}
-                                                                for c in self.meta["channels"]], "count": self.meta["samples"]}]
+        groups = [{"source": "FDM", "group": "FDM", "time_base": "fdm",
+                   "fields": [{"name": c["name"], "unit": c["unit"], "kind": c["kind"], "origin": c["source"],
+                               "description": c["description"], "overlay": "confirmed", "unit_status": "ok"}
+                              for c in self.meta["channels"]], "count": self.meta["samples"]}]
         logs = (self.meta.get("dataflash") or {}).get("logs", [])
         for log in logs:
             if log.get("status") not in ("ok", "truncated"):
                 continue
             prefix = "" if len(logs) == 1 else f"{log['file']}:"
             for group in log["catalog"]:
-                groups.append({"source": "DataFlash", "group": prefix + group["group"], "log": log["number"],
+                groups.append({"source": "DataFlash", "group": prefix + group["group"], "log": log["file"],
+                               "time_base": log["time_base"],
                                "fields": [{**f, "origin": "ArduPilot DataFlash"} for f in group["fields"]],
                                "count": group["count"]})
         return {"groups": groups, "logs": [{k: log.get(k) for k in ("file", "status", "records", "skipped_bytes", "truncated",
-                                                                       "time", "alignment", "error", "bytes")} for log in logs],
+                                                                       "time", "alignment", "error", "bytes", "time_base")}
+                                           for log in logs],
                 "dataflash_indexed": "dataflash" in self.meta}
 
     def _log(self, number):
@@ -690,21 +975,32 @@ class RunAnalysis:
         if source == "FDM":
             column = FDM_NAMES.index(field)
             channel = FDM_CHANNELS[column]
-            return {"t": self._time, "y": np.asarray(self._fdm[:, column]), "unit": channel[1], "kind": channel[3],
-                    "origin": channel[2], "source_t": np.asarray(self._fdm[:, TIME_COLUMN]), "source_unit": "s (simulation)",
-                    "aligned": True}
+            y = np.asarray(self._fdm[:, column])
+            return {"t": self._time, "y": y, "stored": y, "unit": channel[1], "stored_unit": channel[1], "conversion": "none",
+                    "kind": channel[3], "origin": channel[2], "source_t": np.asarray(self._fdm[:, TIME_COLUMN]),
+                    "source_unit": "s (simulation)", "time_base": "fdm", "aligned": True}
+        from . import dataflash
         decoded = self._decode(log, group)
         spec = next(f for f in group["fields"] if f["name"] == field)
         alignment = log["alignment"]
-        lag = alignment.get("lag_s") or 0.
+        verified = alignment.get("status") == "verified"
+        # Only a verified alignment moves timestamps; a rejected candidate never does.
+        lag = float(alignment.get("applied_lag_s") or 0.) if verified else 0.
         t = decoded["TimeUS"]/1e6 + lag - self.t0
-        return {"t": t, "y": decoded[field], "unit": spec["unit"], "kind": spec["kind"], "origin": "ArduPilot DataFlash",
-                "source_t": decoded["TimeUS"], "source_unit": "µs (DataFlash TimeUS)",
-                "aligned": alignment.get("status") == "verified", "mult": spec.get("mult")}
+        stored = decoded[field]
+        scale = spec.get("scale")
+        conversion = f"×{scale:g} ({spec['pymavlink_unit']} → {spec['unit_raw']})" if scale else "none"
+        if spec.get("unit_status") not in ("ok", "dimensionless"):
+            conversion += f"; unit {spec['unit_status']}"
+        return {"t": t, "y": dataflash.to_base(stored, scale), "stored": stored, "unit": spec["unit"],
+                "stored_unit": spec.get("pymavlink_unit", ""), "conversion": conversion, "kind": spec["kind"],
+                "origin": "ArduPilot DataFlash", "source_t": decoded["TimeUS"], "source_unit": "µs (DataFlash TimeUS)",
+                "time_base": log["time_base"], "aligned": verified, "applied_lag_s": lag,
+                "stored_integer": bool(spec.get("stored_integer"))}
 
     def _decode(self, log, group):
         from . import dataflash
-        key = (str(self.directory), log["number"], group["group"])
+        key = (str(self.directory), self.build_id, log["number"], group["group"])
 
         def make():
             offsets = np.load(self.index_dir / f"df{log['number']}_offsets.npy", mmap_mode="r")
@@ -739,7 +1035,8 @@ class RunAnalysis:
                 out[signal] = {"missing": True}
                 continue
             reduced = reduce_series(s["t"], s["y"], left, right, width, step=s["kind"] == "state")
-            out[signal] = {**reduced, "unit": s["unit"], "kind": s["kind"], "origin": s["origin"], "aligned": s["aligned"]}
+            out[signal] = {**reduced, "unit": s["unit"], "kind": s["kind"], "origin": s["origin"], "aligned": s["aligned"],
+                           "time_base": s["time_base"]}
         return out
 
     def values_at(self, signals, at):
@@ -768,32 +1065,39 @@ class RunAnalysis:
             except KeyError:
                 out[signal] = None
                 continue
-            out[signal] = {**interval_stats(s["t"], s["y"], a, b, s["kind"]), "unit": s["unit"],
+            out[signal] = {**interval_stats(s["t"], s["y"], a, b, s["kind"]), "unit": s["unit"], "time_base": s["time_base"],
                            "a": self.values_at([signal], a)[signal], "b": self.values_at([signal], b)[signal]}
         return out
 
     def csv_lines(self, signals, a, b):
-        """CSV text lines over [min(a, b), max(a, b)]: native samples, never the plot reduction.
+        """CSV text lines over [min(a, b), max(a, b)] (inclusive at 1 ns): native samples only.
 
-        Values are written with Python's shortest round-trip float repr (exactly the stored
-        float64; DataFlash integers stay exact). Columns: analysis time (s from t0), the source
-        time in its own unit, signal, value, unit, source.
+        Columns: analysis time (s from t0, 1 ns resolution), its time base ("fdm", or "log:<file>"
+        for a log whose clock is not verified against FDM time), the source time in its own unit
+        (DataFlash TimeUS exact), signal, value in the analysis unit, unit, the stored value and
+        unit (as pymavlink decodes it), the conversion between them, and the source. Floats use
+        Python's shortest round-trip repr.
         """
-        lo, hi = min(a, b), max(a, b)
-        yield "analysis_time_s,source_time,source_time_unit,signal,value,unit,source\n"
+        yield ("analysis_time_s,time_base,source_time,source_time_unit,signal,value,unit,stored_value,stored_unit,"
+               "conversion,source\n")
         for signal in signals:
             try:
                 s = self.series(signal)
             except KeyError:
                 continue
-            t, y, st = s["t"], s["y"], s["source_t"]
-            i0, i1 = int(np.searchsorted(t, lo, "left")), int(np.searchsorted(t, hi, "right"))
-            unit = s["unit"].replace(",", " ")
+            t, y, raw, st = s["t"], s["y"], s["stored"], s["source_t"]
+            i0, i1 = interval_indices(t, a, b)
+            unit, stored_unit = s["unit"].replace(",", " "), s["stored_unit"].replace(",", " ")
+            conversion = s["conversion"].replace(",", ";")
+            dataflash_source = s["origin"] == "ArduPilot DataFlash"
             for k in range(i0, i1):
-                value = y[k]
+                value, stored = y[k], raw[k]
                 text = "" if not math.isfinite(value) else repr(float(value))
-                source_time = int(st[k]) if s["origin"] == "ArduPilot DataFlash" else repr(float(st[k]))
-                yield f"{float(t[k])!r},{source_time},{s['source_unit']},{signal},{text},{unit},{s['origin']}\n"
+                stored_text = ("" if not math.isfinite(stored) else str(int(stored)) if s.get("stored_integer")
+                               else repr(float(stored)))
+                source_time = int(st[k]) if dataflash_source else repr(float(st[k]))
+                yield (f"{float(t[k]):.9f},{s['time_base']},{source_time},{s['source_unit']},{signal},{text},{unit},"
+                       f"{stored_text},{stored_unit},{conversion},{s['origin']}\n")
 
     def truth_row(self, at):
         """The recorded truth row nearest to analysis time ``at`` (exact line), with its offset."""
@@ -836,11 +1140,17 @@ _JOBS_LOCK = threading.Lock()
 
 
 def _worker(directory, stage, result_path):
+    """Worker entry. The result file holds "ok" or a visitor-safe message; details go to stderr
+    (the server log), never to the page."""
+    import traceback
     try:
         build_stage(directory, stage)
         Path(result_path).write_text("ok")
-    except BaseException as exc:                                    # reported to the page
-        Path(result_path).write_text(f"error: {type(exc).__name__}: {exc}"[:400])
+    except AnalysisError as exc:
+        Path(result_path).write_text(f"error: {exc}"[:300])
+    except BaseException:
+        traceback.print_exc(file=sys.stderr)
+        Path(result_path).write_text("error: indexing this recording failed")
 
 
 # The worker is a plain interpreter that loads only this module and dataflash.py (numpy, no GUI and
@@ -858,10 +1168,10 @@ def ensure_stage(directory, stage, timeout_s=600):
     """Build ``stage`` for ``directory`` in a fresh worker process (blocking; call from a thread).
 
     One job runs at a time on the server; pages asking for the same recording share it. The worker
-    exits afterwards, so its memory returns to the system. Raises RuntimeError with the reason.
+    exits afterwards, so its memory returns to the system. Raises AnalysisError with a
+    visitor-safe reason; the worker's own output goes to the server log.
     """
     import subprocess
-    import sys
     import tempfile
     directory = str(Path(directory).resolve())
     if RunAnalysis.stage_ready(directory, stage):
@@ -875,7 +1185,7 @@ def ensure_stage(directory, stage, timeout_s=600):
     if not owner:
         event.wait(timeout_s)
         if not RunAnalysis.stage_ready(directory, stage):
-            raise RuntimeError("Indexing this recording did not finish")
+            raise AnalysisError("Indexing this recording did not finish.")
         return
     try:
         with _JOB_LOCK:
@@ -893,13 +1203,16 @@ def ensure_stage(directory, stage, timeout_s=600):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.communicate()
-                    raise RuntimeError("Indexing this recording took too long")
+                    raise AnalysisError("Indexing this recording took too long.")
                 result = Path(result_path).read_text()
             finally:
                 os.unlink(result_path)
+            if stderr:
+                print(f"Flight Deck analysis worker ({stage}, {Path(directory).name}):\n"
+                      + stderr.decode(errors="replace")[-4000:], file=sys.stderr, flush=True)
             if result != "ok":
-                detail = result.removeprefix("error: ") or (stderr or b"").decode(errors="replace").strip()[-300:]
-                raise RuntimeError(detail or f"indexing stopped (exit code {process.returncode})")
+                message = result.removeprefix("error: ").strip() or f"indexing stopped (exit code {process.returncode})"
+                raise AnalysisError(message[:1].upper() + message[1:] + ("" if message.endswith(".") else "."))
     finally:
         with _JOBS_LOCK:
             _JOBS.pop(key, None)

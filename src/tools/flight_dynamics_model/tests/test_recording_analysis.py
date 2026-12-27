@@ -182,21 +182,22 @@ def test_known_interval_against_a_direct_calculation(tmp_path):
     lines = list(run.csv_lines(["FDM.Roll", "ATT.Roll"], a, b))
     body = [line.rstrip("\n").split(",") for line in lines[1:]]
     assert len(body) == len(direct) + len(inside)
-    att_values = [float(r[4]) for r in body if r[3] == "ATT.Roll"]
+    att_values = [float(r[5]) for r in body if r[4] == "ATT.Roll"]
     assert np.array_equal(np.array(att_values), inside)                  # exact float round trip
-    assert all(r[2] == "µs (DataFlash TimeUS)" for r in body if r[3] == "ATT.Roll")
+    assert all(r[3] == "µs (DataFlash TimeUS)" and r[1] == "fdm" for r in body if r[4] == "ATT.Roll")
 
 
 def test_clock_alignment_is_verified_or_labelled(tmp_path):
     run, _ = indexed(tmp_path)
     alignment = run.catalog()["logs"][0]["alignment"]
-    assert alignment["status"] == "verified" and abs(alignment["lag_s"]) < .01
+    assert alignment["status"] == "verified" and alignment["applied_lag_s"] == alignment["candidate_lag_s"] == 0.
     shifted, _ = indexed(tmp_path, "shifted", sim_lag=.1)
-    assert shifted.catalog()["logs"][0]["alignment"]["lag_s"] == pytest.approx(-.1, abs=.005)
+    info = shifted.catalog()["logs"][0]["alignment"]
+    assert info["status"] == "verified" and info["applied_lag_s"] == pytest.approx(-.1, abs=.0026)
     blind, _ = indexed(tmp_path, "blind", with_sim=False)
     info = blind.catalog()["logs"][0]["alignment"]
-    assert info["status"] == "unverified" and "SIM" in info["reason"]
-    assert blind.series("ATT.Roll")["aligned"] is False
+    assert info["status"] == "unverified" and "SIM" in info["reason"] and info["applied_lag_s"] == 0.
+    assert blind.series("ATT.Roll")["aligned"] is False and blind.series("ATT.Roll")["time_base"] == "log:00000001.BIN"
 
 
 def test_fdm_only_multiple_and_corrupt_logs(tmp_path):
@@ -235,3 +236,30 @@ def test_the_cache_is_bounded(tmp_path):
         key = (str(run.directory), 0, group)
         cache.get(key, lambda: {"x": np.zeros(10)}, ra._series_bytes)
     assert len(cache.items) == 1
+
+
+def test_interval_boundaries_are_inclusive_at_one_nanosecond():
+    # Analysis times are clock differences: the samples meant to be at 12 s and 22 s carry float noise.
+    t = np.array([11.995, 12.000000000006139, 12.005, 21.995, 22.000000000003972, 22.000001, 22.005])
+    y = np.arange(len(t), dtype=float)
+    s = ra.interval_stats(t, y, 12., 22.)
+    assert s["samples"] == 4 and s["min"] == 1. and s["max"] == 4.        # both noisy boundary samples in
+    assert ra.interval_indices(t, 12., 22.) == (1, 5)                      # 1 µs past the end stays out
+    assert ra.interval_indices(t, 22., 12.) == (1, 5)
+    assert ra.interval_indices(np.array([12.0 - 2e-9]), 12., 13.) == (1, 1)   # 2 ns before: out
+    assert ra.interval_stats(np.array([5.]), np.array([1.]), 5., 5.)["samples"] == 1
+
+
+def test_csv_and_statistics_share_the_interval(tmp_path):
+    run, rows = indexed(tmp_path)
+    for a, b in ((3., 7.), (3.0000000001, 7.)):
+        stats = run.stats(["FDM.Roll"], a, b)["FDM.Roll"]["samples"]
+        lines = list(run.csv_lines(["FDM.Roll"], a, b))
+        assert len(lines) - 1 == stats
+        assert all(len(line.split(",")[0].split(".")[1]) == 9 for line in lines[1:])   # 1 ns resolution
+
+
+def test_reduction_of_a_signal_that_is_never_recorded():
+    t = np.arange(0, 100, .005)
+    out = ra.reduce_series(t, np.full(len(t), np.nan), 0, 100, 300)
+    assert out["t"] == [] and out["y"] == [] and out["native"] == len(t)

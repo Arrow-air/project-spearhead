@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import math
 import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -26,12 +27,25 @@ _exports_lock = threading.Lock()
 _route_registered = False
 _runs_cache = OrderedDict()
 _runs_lock = threading.Lock()
+# Signals per plot, statistics or export request: the server's limit, published to the page.
+MAX_SIGNALS = 24
+MAX_PER_PLOT = 6
+
+
+class RequestError(ValueError):
+    """A request the page should not have sent; the message is safe to show."""
+
+
+class RecordingUnavailable(RequestError, LookupError):
+    """The run id is not one of this visitor's completed recordings (message safe to show)."""
 
 
 def _runs(directory):
-    """A small process-wide cache of opened recordings (memory-mapped; a few KB each)."""
+    """A small process-wide cache of opened recordings (memory-mapped; a few KB each), keyed by
+    the published index (its meta.json inode and mtime), so a rebuilt index is never served stale."""
     meta = Path(directory) / ra.INDEX_DIR / "meta.json"
-    key = (str(directory), meta.stat().st_mtime_ns)
+    st = meta.stat()
+    key = (str(directory), st.st_ino, st.st_mtime_ns)
     with _runs_lock:
         run = _runs_cache.get(key)
         if run is not None:
@@ -45,6 +59,15 @@ def _runs(directory):
         while len(_runs_cache) > 8:
             _runs_cache.popitem(last=False)
     return run
+
+
+def forget_quietly(run_id, controller):
+    try:
+        directory = controller._paths().get(run_id)
+    except Exception:
+        return
+    if directory is not None:
+        forget(directory)
 
 
 def forget(directory):
@@ -79,8 +102,12 @@ def register_export_route(app):
         if job is None:
             raise HTTPException(status_code=404, detail="This export link has expired. Export again.")
         try:
+            if not ra.RunAnalysis.stage_ready(job["directory"], "fdm" if job["signals"] is None else "dataflash"):
+                raise HTTPException(status_code=410, detail="This recording changed since the export was requested. Export again.")
             run = _runs(job["directory"])
-        except (OSError, ValueError, KeyError):
+            if run.build_id != job["build_id"]:
+                raise HTTPException(status_code=410, detail="This recording changed since the export was requested. Export again.")
+        except (OSError, ValueError, KeyError, ra.AnalysisError):
             raise HTTPException(status_code=410, detail="This recording is no longer available.")
         lines = (run.csv_lines(job["signals"], job["a"], job["b"]) if job["signals"] is not None
                  else fdm_wide_csv(run, job["a"], job["b"]))
@@ -110,28 +137,34 @@ def fdm_wide_csv(run, a, b):
                                                         for n, c in zip(names, run.meta["channels"])]
     yield ",".join(h.replace(",", " ") for h in header) + "\n"
     t = run._time
-    i0, i1 = int(np.searchsorted(t, lo, "left")), int(np.searchsorted(t, hi, "right"))
+    i0, i1 = ra.interval_indices(t, lo, hi)
     block = 4096
     for start in range(i0, i1, block):
         rows = np.asarray(run._fdm[start:min(i1, start+block)])
         for k, row in enumerate(rows):
             values = ["" if not math.isfinite(v) else repr(float(v)) for v in row[:len(names)]]
-            yield f"{float(t[start+k])!r},{float(row[ra.TIME_COLUMN])!r}," + ",".join(values) + "\n"
+            yield f"{float(t[start+k]):.9f},{float(row[ra.TIME_COLUMN])!r}," + ",".join(values) + "\n"
 
 
 def _clean_float(value, default):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else default
 
 
-def _signals(value, limit=24):
+def _signals(value, limit=MAX_SIGNALS):
+    """The requested signal names, duplicates removed in order. Never truncated: a request over
+    the limit, or with an invalid name, is refused as a whole."""
     if value is None:
         return None
-    if not isinstance(value, list):
-        raise ValueError("signals must be a list")
+    if not isinstance(value, list) or len(value) > 4 * limit:
+        raise RequestError("The signal list is not valid.")
     out = []
-    for item in value[:limit]:
-        if isinstance(item, str) and 0 < len(item) <= 120:
+    for item in value:
+        if not isinstance(item, str) or not 0 < len(item) <= 120:
+            raise RequestError("The signal list is not valid.")
+        if item not in out:
             out.append(item)
+    if len(out) > limit:
+        raise RequestError(f"{len(out)} signals requested; at most {limit} at a time. Remove some signals or plots.")
     return out
 
 
@@ -149,15 +182,15 @@ class AnalyzeController:
 
     def resolve(self, run_id):
         if not isinstance(run_id, str) or not run_id:
-            raise LookupError("Select a recording.")
+            raise RecordingUnavailable("Select a recording.")
         directory = self._paths().get(run_id)
         if directory is None:
-            raise LookupError("This recording is not available (it may have been removed).")
+            raise RecordingUnavailable("This recording is not available (it may have been removed).")
         observer = getattr(getattr(self.manager, "manager", self.manager), "observer", None)
         process = getattr(getattr(self.manager, "manager", self.manager), "process", None)
         if (observer is not None and process is not None and process.poll() is None
                 and Path(observer.directory).resolve() == Path(directory).resolve()):
-            raise LookupError("This flight is still running; analyze it after it ends.")
+            raise RecordingUnavailable("This flight is still running; analyze it after it ends.")
         return Path(directory)
 
     def reply(self, rid, kind, payload):
@@ -176,7 +209,8 @@ class AnalyzeController:
                         self.reply(rid, kind, {"indexing": True})
                     await asyncio.to_thread(ra.ensure_stage, directory, "fdm")
                     forget(directory)
-            if kind in ("catalog", "plot", "stats", "csv") and ra._logs(directory) and not ra.RunAnalysis.stage_ready(directory, "dataflash"):
+            # Checked even when no log is present now: a log removed since indexing makes it stale.
+            if kind in ("catalog", "plot", "stats", "csv") and not ra.RunAnalysis.stage_ready(directory, "dataflash"):
                 if kind == "catalog":
                     self.reply(rid, kind, {"indexing": True})
                 await asyncio.to_thread(ra.ensure_stage, directory, "dataflash")
@@ -186,18 +220,27 @@ class AnalyzeController:
                 self.reply(rid, kind, {"message": message})
                 return
             payload = await asyncio.to_thread(self.query, kind, directory, request)
-        except LookupError as exc:
+        except RequestError as exc:                          # our own visitor-safe messages only
             payload = {"error": str(exc)}
-        except (FileNotFoundError, OSError):
-            payload = {"error": "This recording is no longer available."}
-        except RuntimeError as exc:
+        except ra.AnalysisError as exc:
             payload = {"error": f"Analysis unavailable: {exc}"}
-        except (ValueError, KeyError, TypeError) as exc:
-            payload = {"error": f"Request not understood: {exc}"}
+        except FileNotFoundError:
+            forget_quietly(request.get("run"), self)
+            payload = {"error": "This recording is no longer available."}
+        except Exception as exc:                               # details to the server log only
+            print(f"Flight Deck analysis request failed ({kind}): {exc!r}", file=sys.stderr, flush=True)
+            payload = {"error": "This request could not be completed."}
         self.reply(rid, kind, payload)
 
     def query(self, kind, directory, request):
-        run = _runs(directory)
+        try:
+            run = _runs(directory)
+        except (ra.AnalysisError, ValueError, KeyError, OSError) as exc:
+            # A damaged or partial index: drop it, so the next look rebuilds it.
+            print(f"Flight Deck analysis: index of {directory.name} unreadable ({exc!r}); rebuilding", file=sys.stderr, flush=True)
+            forget(directory)
+            ra.invalidate(directory)
+            raise ra.AnalysisError("The analysis index was damaged and is being rebuilt; try again.")
         if kind == "overview":
             return {**run.overview(), "dataflash_logs": len(ra._logs(directory)), "run": directory.name}
         if kind in ("group", "exact"):
@@ -212,7 +255,7 @@ class AnalyzeController:
                               int(_clean_float(request.get("width"), 900)))
             return {"signals": names, "series": {n: series[i] for n, i in zip(names, ids)}}
         if kind == "catalog":
-            return run.catalog()
+            return {**run.catalog(), "max_signals": MAX_SIGNALS, "max_per_plot": MAX_PER_PLOT}
         signals = _signals(request.get("signals"))
         if kind == "plot":
             return {"series": run.plot(signals, _clean_float(request.get("left"), 0.), _clean_float(request.get("right"), 1.),
@@ -220,13 +263,19 @@ class AnalyzeController:
         if kind == "stats":
             return {"stats": run.stats(signals, _clean_float(request.get("a"), 0.), _clean_float(request.get("b"), 0.))}
         if kind == "csv":
+            for signal in signals or []:            # every requested signal is exported, or none
+                try:
+                    run._parse_signal(signal)
+                except KeyError:
+                    raise RequestError(f"{signal} is not in this recording; nothing was exported.")
             token = secrets.token_urlsafe(24)
             a, b = _clean_float(request.get("a"), 0.), _clean_float(request.get("b"), 0.)
             suffix = "AB" if signals is not None else "FDM"
             filename = f"Spearhead-{directory.name}-{suffix}.csv"
             with _exports_lock:
                 _exports[token] = {"directory": str(directory), "signals": signals, "a": a, "b": b, "filename": filename,
-                                   "expires": time.monotonic() + EXPORT_TTL_S, "browser": self.browser}
+                                   "expires": time.monotonic() + EXPORT_TTL_S, "browser": self.browser,
+                                   "build_id": run.build_id}
             return {"url": EXPORT_PATH + token, "filename": filename}
         raise ValueError(kind)
 
