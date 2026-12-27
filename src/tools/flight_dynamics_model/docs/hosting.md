@@ -156,7 +156,7 @@ The image starts the Flight Deck with `--public`. Compared with a local run:
   global session and accept uploads, so they stay local-only (Model tools);
 - **Analyze** reads only the visitor's own completed recordings, resolved on the server for
   every request and CSV download. The first look at a recording builds an index next to it
-  (`analysis/v1/`, a few MB) in a short-lived worker process, one job at a time per server;
+  (`analysis/v2/`, a few MB) in a short-lived worker process, one job at a time per server;
   queries then read it memory-mapped, and decoded DataFlash messages share a bounded cache
   (`FLIGHT_DECK_ANALYSIS_CACHE_MB`);
 - visitor recordings are deleted by the limits above.

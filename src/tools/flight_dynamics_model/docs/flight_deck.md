@@ -255,7 +255,7 @@ A `.param` file gives the parameter comparison only.
 **Analyze** (`/?view=analyze`) opens after a flight (**Analyze** on the flight line) or from
 **Recorded flights**. It reads one completed recording of your own session; it never starts a
 simulation and never shows a running flight. Plan drafts, the queue and an active flight are not
-affected. The first look at a recording builds a small index next to it (`analysis/v1/`, a few
+affected. The first look at a recording builds a small index next to it (`analysis/v2/`, a few
 MB) in a separate process; later looks read that index.
 
 Times are seconds from **t0**: the release time in the report, else the first sample outside
@@ -279,39 +279,64 @@ the startup hold. The note under the plots names the origin and the analysis win
   active) with a jump to their first sample in the window.
 - **View in Fly** opens the same recording frozen at the nearest FDM sample, with its offset from
   the requested time. Nothing runs; **Back to Analyze** returns to the same place.
-- **Export CSV**: every FDM channel over the window, one row per native sample.
+- **Export CSV**: every FDM channel over the window, one row per native sample (analysis time at
+  1 ns resolution, simulation time exact).
 
 **Data Explorer**
 
 The catalog is read when the tab opens. It lists the FDM channels and every DataFlash log of the
-recording, grouped by message and instance (`IMU[0]`, `IMU[1]`). Units and scaling follow the
-log's own FMT, FMTU, UNIT and MULT tables as pymavlink applies them. Location fields are not
-offered. A recording without a log is analysed from FDM data only; an unreadable log is reported
-and skipped; with several logs each keeps its own groups.
+recording, grouped by message and instance (`IMU[0]`, `IMU[1]`). Location fields are not offered.
+A recording without a log is analysed from FDM data only; an unreadable or compressed log is
+reported and skipped; with several logs each keeps its own groups (`00000002.BIN:ATT`).
 
-- Each log's clock is checked against FDM truth: SIM roll and pitch are matched to the truth
-  attitude (lag search ±0.25 s). When the match holds, DataFlash time is TimeUS minus t0 (plus
-  the measured lag) and log and FDM signals can share a plot. When it does not, or the log has
-  no SIM message, the time base is labelled and log and FDM signals are never overlaid; View in
-  Fly then uses FDM time only.
-- Plots: signals with the same unit overlay (up to six), other units get their own plot. Drag
-  to zoom, **Fit A–B**, **Full range**, ◀ ▶ or the arrow keys to pan, + and − to zoom.
+*Units.* Values are decoded as pymavlink decodes them, then shown in the FMTU **base unit**: a
+field stored with a multiplier is converted once (MAG MagX 247 mGauss → 0.247 Gauss, BARO SMS
+59209 ms → 59.209 s, CTUN GU cm/s → m/s, RATE A cm/s² → m/s²). Fields whose format already scales
+them (`c`, `C`, `e`, `E`, `L`, e.g. XKF1 Roll in degrees) are not scaled again. Missing or
+contradictory metadata is labelled, not guessed: no FMTU, an unknown unit, an unknown multiplier,
+or a format scale that contradicts the multiplier keeps the decoded value and is never overlaid.
+ArduPilot's `?` multiplier ("not worked out yet") keeps the value as logged, as pymavlink does,
+and overlays only with other `?` fields of the same unit. The field tooltip shows the stored unit
+and the conversion.
+
+*Clock.* Each log's clock is checked against FDM truth: SIM attitude, heading and position are
+matched to the truth over lags of ±0.25 s, using free flight only (from t0). The lag is accepted
+only if at least one channel changes clearly with the lag, all such channels agree within 5 ms,
+the best lag is sharp and unique, lies within ±0.2 s and SIM attitude matches truth within 0.5°
+RMS. Then the log's time is TimeUS − t0 plus that lag, on the FDM clock. Otherwise (no SIM, a
+clock restart or gap, too little overlap, a steady flight that does not identify the lag, an
+ambiguous or too large lag) no lag is applied: the log keeps its own clock, labelled on its plots,
+is never overlaid with FDM data or another log, and **View A in Fly** is off while its signals are
+plotted. The reason is shown above the plots.
+
+- Plots: one unit on one clock per plot, up to six signals; other units or clocks get their own
+  plot. At most 24 signals at a time (the server's limit, shown next to the field count); a
+  request over the limit is refused, never cut short. Drag to zoom, **Fit A–B**, **Full range**,
+  ◀ ▶ or the arrow keys to pan, + and − to zoom.
 - Cursors **A** and **B** (click, Shift-click, or the A and B keys) read the nearest native
   sample within half a gap tolerance and show its source time; that sample can lie just outside
-  [A, B]. The table gives the samples in [A, B] and their min, max, mean and RMS, NaN excluded. Headings use a circular mean and have
-  no RMS; mode and status fields count changes.
+  [A, B]. The table gives the samples in [A, B] and their min, max, mean and RMS, NaN excluded.
+  Headings use a circular mean and have no RMS; mode and status fields count changes.
+- Intervals are inclusive at 1 ns resolution: analysis times are differences of two clocks and
+  carry about 1e-11 s of float noise, so a sample within half a nanosecond of A or B is on it.
+  Statistics and CSV use the same interval.
 - Presets from the approved design (Attitude tracking, Rate tracking, Transition, Lift balance,
   Vibration, Estimator, Pusher, Aerodynamics) are offered only when every signal exists in the
-  recording. A missing `RATE` message or sensor instance is never replaced by another.
-- **Export A–B CSV**: native samples of the plotted signals in [A, B], long format with source
-  time, units and source; floats at full precision (Python `repr`).
+  recording. A missing `RATE` message or sensor instance is never replaced by another; a preset
+  plot is split where its signals do not share a unit and clock.
+- **Export A–B CSV**: native samples of the plotted signals in [A, B], long format: analysis time
+  (1 ns resolution), time base (`fdm` or `log:<file>`), source time (TimeUS exact), signal, value
+  and unit as shown, the stored value and unit as decoded, the conversion, and the source. Floats
+  at full precision (Python `repr`). Every requested signal is exported, or the export is refused.
 
 Plots are reduced on the server to each pixel's minimum and maximum, so peaks survive; values
 under the cursors and in the table always come from the native samples. Nothing is
 interpolated.
 
 CSV links are single use, expire after two minutes and work only in the browser that asked for
-them. On a hosted server every request is resolved through the visitor's own recordings.
+them. On a hosted server every request is resolved through the visitor's own recordings. The
+index (`analysis/v2/`) is rebuilt whenever a source file is added, removed, renamed, replaced or
+(de)compressed, or an index file is damaged; errors shown on the page never contain server paths.
 
 ## Model tools
 
