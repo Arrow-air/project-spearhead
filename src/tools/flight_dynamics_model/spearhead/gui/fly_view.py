@@ -121,8 +121,8 @@ def _fraction_list(values, count=4):
 
 def motion_state(view):
     """Whether the displayed row is a live moving sample or a frame to hold still."""
-    if not view.get("active"):
-        return "recorded"
+    if not view.get("active") or view.get("finishing"):
+        return "recorded"     # a finishing run shows its last sample while the recording is saved
     if view.get("stale_truth") or view.get("error"):
         return "stale"
     if (view.get("truth") or {}).get("hold"):
@@ -208,6 +208,10 @@ def _lift_curve(aircraft):
         return None, None
 
 
+def _rounded(value, digits):
+    return round(float(value), digits) if _finite(value) else None
+
+
 def propulsion_readout(view):
     """Text for the propulsion and controls strip, from one truth row and its manifest."""
     row = view.get("truth") or {}
@@ -231,37 +235,52 @@ def propulsion_readout(view):
     for index in LIFT_DISPLAY_ORDER:
         location, motor, _ = LIFT_MOTORS[index]
         item = {"location": location, "label": f"{LIFT_LOCATIONS[location]} · M{motor}", "short": f"{location} · M{motor}",
-                "pwm": "—", "command": "—", "thrust": "—", "rpm": "—", "state": "unavailable"}
+                "pwm": "—", "command": "—", "thrust": "—", "rpm": "—", "state": "unavailable",
+                "cmd": None, "out": None, "pwm_us": None, "thrust_n": None, "rpm_value": None}
         if channels is None:
             item["state"] = "absent"
         elif row:
             number = channels[index]
             raw = pwm[number-1] if len(pwm) >= number else None
             if raw == 0:
-                item.update(pwm="No PWM signal", state="no_signal")
+                item.update(pwm="No PWM signal", state="no_signal", pwm_us=0)
             elif _finite(raw):
-                item.update(pwm=f"{raw:.0f} µs", state="output")
+                item.update(pwm=f"{raw:.0f} µs", state="output", pwm_us=int(round(raw)))
             if requested is not None:
                 item["command"] = _text(100*requested[index], 0, " %")
+                item["cmd"] = round(100*requested[index], 1)
+            if delivered is not None:
+                item["out"] = round(100*delivered[index], 1)
             if delivered is not None and requested is not None and delivered[index] < requested[index]:
                 item["state"] = "failed"
             if samples is not None:
                 item["thrust"] = _text(samples[index]["thrust_n"], 1, " N")
                 item["rpm"] = _text(samples[index]["rpm"], 0)
+                item["thrust_n"] = _rounded(samples[index]["thrust_n"], 1)
+                item["rpm_value"] = _rounded(samples[index]["rpm"], 0)
         lift.append(item)
     pusher_row = row.get("pusher") or {}
-    pusher = {"command": "—", "thrust": "—", "current": "—", "rpm": "—", "state": "unavailable"}
+    pusher = {"command": "—", "thrust": "—", "current": "—", "rpm": "—", "state": "unavailable",
+              "cmd": None, "out": None, "pwm_us": None, "thrust_n": None, "current_a": None}
     throttle_requested, throttle_delivered = commanded.get("throttle"), control.get("throttle")
     if _finite(throttle_requested):
-        pusher.update(command=_text(100*throttle_requested, 0, " %"), state="output")
+        pusher.update(command=_text(100*throttle_requested, 0, " %"), state="output",
+                      cmd=round(100*min(1., max(0., throttle_requested)), 1))
         if _finite(throttle_delivered) and throttle_delivered < throttle_requested:
             pusher["state"] = "failed"
+    if _finite(throttle_delivered):
+        pusher["out"] = round(100*min(1., max(0., throttle_delivered)), 1)
+    if aircraft.get("pusher_installed") is False:
+        pusher["state"] = "absent"
     pusher["thrust"] = _text(pusher_row.get("thrust_n"), 1, " N")
     pusher["current"] = _text(pusher_row.get("current_a"), 1, " A")
     pusher["rpm"] = _text(pusher_row.get("rpm"), 0)
+    pusher["thrust_n"] = _rounded(pusher_row.get("thrust_n"), 1)
+    pusher["current_a"] = _rounded(pusher_row.get("current_a"), 1)
     pusher_channel = (((manifest.get("config") or {}).get("channels") or {}).get("pusher") or {}).get("number", 3)
     raw = pwm[pusher_channel-1] if isinstance(pusher_channel, int) and len(pwm) >= pusher_channel else None
     pusher["pwm"] = "No PWM signal" if raw == 0 else f"{raw:.0f} µs" if _finite(raw) else "—"
+    pusher["pwm_us"] = 0 if raw == 0 else int(round(raw)) if _finite(raw) else None
     surfaces = {key: _text(math.degrees(control[key]) if _finite(control.get(key)) else None, 1, "°")
                 for key in ("da", "de", "dr")}
     ruddervators = ruddervator_deflections(control.get("de"), control.get("dr"))
@@ -274,6 +293,275 @@ def propulsion_readout(view):
     return {"lift": lift, "pusher": pusher, "surfaces": surfaces,
             "failure": failure if row.get("failure_active") else "",
             "curve": curve is not None, "voltage": voltage}
+
+
+def pusher_details(view):
+    """Requested, delivered and output-limited pusher throttle, from the row and its manifest.
+
+    ``control.throttle`` is the commanded pusher throttle (0..1 over the channel's PWM range,
+    after any injected failure); ``commanded_control.throttle`` is the request before a failure.
+    Where the run's profile records an output limit (the pusher servo endpoint), the ESC sees
+    ``throttle × output_limit``; the limit is applied once, here for display only, exactly as the
+    simulation applies it. Electrical duty equals that limited throttle only when the profile has
+    no ESC throttle-duty map; with a map, and for the solver's current and power limits, the
+    effective duty is not recorded and is shown as unavailable.
+    """
+    row = view.get("truth") or {}
+    aircraft = (view.get("manifest") or {}).get("aircraft") or {}
+    estimate = aircraft.get("pusher_estimate") if isinstance(aircraft.get("pusher_estimate"), dict) else {}
+    control = row.get("control") or {}
+    requested = (row.get("commanded_control") or control).get("throttle")
+    delivered = control.get("throttle")
+    limit = estimate.get("output_limit")
+    limit = float(limit) if _finite(limit) and 0 < limit <= 1 else None
+    pusher_row = row.get("pusher") or {}
+    details = {"installed": aircraft.get("pusher_installed"),
+               "requested_pct": _rounded(100*requested, 2) if _finite(requested) else None,
+               "delivered_pct": _rounded(100*delivered, 2) if _finite(delivered) else None,
+               "output_limit_pct": _rounded(100*limit, 2) if limit is not None else None,
+               "limited_pct": _rounded(100*delivered*limit, 2) if limit is not None and _finite(delivered) else None,
+               "duty_pct": None, "duty_note": "",
+               "current_a": _rounded(pusher_row.get("current_a"), 2),
+               "thrust_n": _rounded(pusher_row.get("thrust_n"), 2),
+               "current_limit_a": _rounded(pusher_row.get("sustainable_current_a"), 1),
+               "current_limit_label": pusher_row.get("current_limit_label") if isinstance(pusher_row.get("current_limit_label"), str) else "",
+               "above_limit": bool(pusher_row.get("above_sustainable_current"))}
+    if "output_limit" not in estimate:
+        details["duty_note"] = "This recording does not state a pusher output limit or ESC map."
+    elif estimate.get("throttle_duty_map") is None:
+        details["duty_pct"] = details["limited_pct"]
+        details["duty_note"] = ("Requested electrical duty equals the limited throttle (no ESC throttle-duty map); the "
+                                "solver may deliver less at its current or power limit, which is not recorded.")
+    else:
+        details["duty_note"] = "This ESC maps throttle to duty nonlinearly; the effective duty is not recorded."
+    return details
+
+
+SURFACE_ROWS = (("da", "Aileron", "aileron"), ("de", "Elevator", "elevator"), ("dr", "Rudder", "rudder"),
+                ("rv_left", "Ruddervator L", None), ("rv_right", "Ruddervator R", None))
+
+
+def surface_rows(view):
+    """Signed deflections in degrees for the control-surface table.
+
+    Aileron, elevator and rudder are the effective virtual inputs of the aerodynamic model, with
+    the run's measured deflection range (outer bound of the CFD data; the row flags whether the
+    current alpha and speed are covered) and the row's held/extrapolated flags. Ruddervators are
+    reconstructed (left = de + dr, right = de − dr) and have no coverage of their own.
+    """
+    row = view.get("truth") or {}
+    control = row.get("control") or {}
+    aircraft = (view.get("manifest") or {}).get("aircraft") or {}
+    measured = (((row.get("control_coverage") or {}).get("coverage"))
+                or ((aircraft.get("control_data") or {}).get("coverage")) or {})
+    flags = row.get("control_coverage") or {}
+    ruddervators = ruddervator_deflections(control.get("de"), control.get("dr")) or (None, None)
+    values = {"da": control.get("da"), "de": control.get("de"), "dr": control.get("dr"),
+              "rv_left": ruddervators[0], "rv_right": ruddervators[1]}
+    rows = []
+    for key, label, surface in SURFACE_ROWS:
+        degrees = math.degrees(values[key]) if _finite(values[key]) else None
+        bounds = ((measured.get(surface) or {}).get("deflection_deg") if surface else None)
+        bounds = [float(b) for b in bounds] if (isinstance(bounds, (list, tuple)) and len(bounds) == 2
+                                                 and all(_finite(b) for b in bounds) and bounds[0] < bounds[1]) else None
+        flag = ("extrapolated" if surface in (flags.get("extrapolated_surfaces") or ()) else
+                "held" if surface in (flags.get("held_surfaces") or ()) else None) if surface else None
+        rows.append({"key": key, "label": label, "deg": None if degrees is None else round(degrees, 1),
+                     "beyond": degrees is not None and abs(degrees) > SURFACE_TRAVEL_DEG + 1e-9,
+                     "measured": bounds, "flag": flag, "reconstructed": surface is None})
+    return rows
+
+
+def panel_data(view):
+    """Numbers and fixed labels for the propulsion and control-surface tables (FlyTables)."""
+    readout = propulsion_readout(view)
+    row = view.get("truth")
+
+    def motor(item, label):
+        return {"label": label, "state": item["state"], "cmd": item["cmd"], "out": item["out"], "pwm": item["pwm_us"],
+                "thrust": item.get("thrust_n"), "rpm": item.get("rpm_value")}
+    lift = [motor(item, item["short"]) for item in readout["lift"]]
+    pusher = motor(readout["pusher"], "Pusher")
+    pusher["current"] = readout["pusher"]["current_a"]
+    details = pusher_details(view)
+    # Only numbers and short fixed labels: this is sent up to four times a second.
+    return {"v": 1, "row": row is not None, "lift": lift, "pusher": pusher,
+            "liftAbsent": row is not None and all(item["state"] == "absent" for item in readout["lift"]),
+            "curve": readout["curve"], "failure": readout["failure"],
+            "details": {key: details[key] for key in ("current_a", "current_limit_a", "above_limit")},
+            "surfaces": surface_rows(view), "travel": SURFACE_TRAVEL_DEG, "m": MOTION[motion_state(view)]}
+
+
+MOTOR_STATES = ("unavailable", "output", "no_signal", "failed", "absent")
+SURFACE_FLAGS = (None, "held", "extrapolated")
+
+
+def table_payload(data):
+    """``panel_data`` in the compact form sent to the browser (labels are fixed in fly_tables.js).
+
+    ``M``: five motors (FL, FR, RL, RR, pusher) as [state, command %, delivered %, PWM µs, thrust N,
+    RPM]; ``P``: pusher [current A, current limit A, above limit]; ``S``: five surfaces (aileron,
+    elevator, rudder, ruddervator L, R) as [deg, beyond travel, measured low, measured high, flag].
+    States and flags are indices into MOTOR_STATES and SURFACE_FLAGS; None stays None.
+    """
+    def motor(m):
+        return [MOTOR_STATES.index(m["state"]), m["cmd"], m["out"], m["pwm"], m["thrust"], m["rpm"]]
+    surfaces = [[s["deg"], int(s["beyond"]), *(s["measured"] or (None, None)), SURFACE_FLAGS.index(s["flag"])]
+                for s in data["surfaces"]]
+    details = data["details"]
+    return {"v": 1, "r": int(data["row"]), "a": int(data["liftAbsent"]), "m": data["m"], "t": data["travel"],
+            "M": [motor(m) for m in data["lift"]] + [motor(data["pusher"])],
+            "P": [details["current_a"], details["current_limit_a"], int(details["above_limit"])], "S": surfaces}
+
+
+def instrument_sample(view, key):
+    """Numbers for the instrument column (FlyInstruments): FDM truth in display units.
+
+    ``tas`` is the recorded true airspeed only; heading is 0..360 degrees; climb is the earth-axis
+    vertical speed, positive up. Missing values are None (shown as a dash and a gap in trends).
+    """
+    from .flight_values import earth_velocity
+    row = view.get("truth")
+    if row is None:
+        return None
+    state = row.get("state") or ()
+    finite = len(state) >= 12 and all(_finite(v) for v in state[:12])
+    ned = earth_velocity(state) if finite else None
+    tas = row.get("true_airspeed_m_s")
+    t = row.get("time_s")
+
+    def degrees(value, digits=2):
+        return round(math.degrees(value), digits) if finite else None
+    return {"v": SAMPLE_VERSION, "k": int(key), "t": round(float(t), 3) if _finite(t) else None,
+            "m": MOTION[motion_state(view)],
+            "roll": degrees(state[6]) if finite else None, "pitch": degrees(state[7]) if finite else None,
+            "hdg": round(math.degrees(state[8]) % 360, 2) if finite else None,
+            "tas": round(float(tas), 3) if _finite(tas) else None,
+            "alt": round(-float(state[2]), 3) if finite else None,
+            "climb": round(-ned[2], 3) if ned is not None else None,
+            "p": degrees(state[9]) if finite else None, "q": degrees(state[10]) if finite else None,
+            "r": degrees(state[11]) if finite else None}
+
+
+TREND_SECONDS = 10.
+TREND_STEP_S = .2
+
+
+def instrument_seed(view, key):
+    """Recorded history for the trend charts when a run is first shown: up to the last 10 s.
+
+    Rows are ``[t, tas, alt, hdg, climb]`` every 0.2 s from the page's existing display history
+    (no extra server work); live samples then extend the browser's bounded buffer.
+    """
+    from .flight_values import air_value, earth_velocity
+    history = view.get("history") or ()
+    if not history:
+        return {"k": int(key), "rows": []}
+    end = history[-1].get("time_s")
+    if not _finite(end):
+        return {"k": int(key), "rows": []}
+    rows, last = [], None
+    for item in history:
+        t = item.get("time_s")
+        if not _finite(t) or t < end - TREND_SECONDS - 1e-9 or (last is not None and t - last < TREND_STEP_S - 1e-6):
+            continue
+        state = item.get("state") or ()
+        if len(state) < 12 or not all(_finite(v) for v in state[:12]):
+            rows.append([round(t, 3), None, None, None, None])
+        else:
+            ned = earth_velocity(state)
+            rows.append([round(t, 3), _rounded(air_value(item, 0), 3), round(-state[2], 3),
+                         round(math.degrees(state[8]) % 360, 2), None if ned is None else round(-ned[2], 3)])
+        last = t
+    return {"k": int(key), "rows": rows}
+
+
+# Engineering view: (key, label, unit, explanation). Values come from engineering_values().
+ENGINEERING_ITEMS = (
+    ("alpha", "Angle of attack", "°", "Recorded angle of attack; hidden below 1 m/s true airspeed"),
+    ("beta", "Sideslip", "°", "Recorded sideslip angle; hidden below 1 m/s true airspeed"),
+    ("tas", "True airspeed", "m/s", "Recorded air-relative speed (wind removed by the FDM)"),
+    ("groundspeed", "Groundspeed", "m/s", "Horizontal earth-relative speed"),
+    ("inertial", "Inertial speed", "m/s", "Magnitude of the 3-D inertial velocity; the hover acceptance speed"),
+    ("roll", "Roll", "°", "FDM truth"),
+    ("pitch", "Pitch", "°", "FDM truth"),
+    ("heading", "Heading", "°", "FDM truth, 0–360°"),
+    ("fw_roll", "Firmware roll", "°", "ArduPilot's own attitude estimate"),
+    ("fw_pitch", "Firmware pitch", "°", "ArduPilot's own attitude estimate (pitch display trim removed)"),
+    ("fw_heading", "Firmware heading", "°", "ArduPilot's own heading estimate"),
+    ("d_roll", "Roll · FDM − firmware", "°", "Difference between FDM truth and the firmware estimate"),
+    ("d_pitch", "Pitch · FDM − firmware", "°", "Difference between FDM truth and the firmware estimate"),
+    ("d_heading", "Heading · FDM − firmware", "°", "Difference, wrapped to ±180°"),
+    ("rates", "p · q · r", "°/s", "Body roll, pitch and yaw rates, FDM truth"),
+    ("pusher_cmd", "Pusher requested / delivered", "%", "Commanded throttle before / after any injected failure"),
+    ("output_limit", "Pusher output limit", "%", "Fraction of the ESC range at 100 % command (pusher servo endpoint)"),
+    ("limited", "Pusher limited throttle", "%", "Delivered throttle × output limit: what the ESC receives"),
+    ("duty", "Pusher requested duty", "%", "Electrical duty requested from the motor model"),
+    ("pusher_current", "Pusher current", "A", "Model estimate"),
+    ("pusher_thrust", "Pusher thrust", "N", "Model estimate"),
+    ("wind", "Wind", "m/s", "Steady wind and gust at the aircraft, horizontal speed and the direction it blows from"),
+    ("pack", "Lift pack", "V / A", "Simulated lift battery voltage and current"),
+    ("coverage", "Aero coverage", "", "Whether this sample's control inputs lie within the measured aerodynamic data"),
+)
+
+
+def _deg_text(value, digits=1):
+    return _text(value, digits) if _finite(value) else "—"
+
+
+def engineering_values(view):
+    """Text for each ENGINEERING_ITEMS key from one snapshot; '—' when unavailable."""
+    from .flight_values import speed_values
+    values = dict.fromkeys((key for key, *_ in ENGINEERING_ITEMS), "—")
+    row = view.get("truth")
+    if row is None:
+        return values
+    state = row.get("state") or ()
+    finite = len(state) >= 12 and all(_finite(v) for v in state[:12])
+    speeds = speed_values(row)
+    tas = speeds["true_airspeed"]
+    if tas is not None and tas >= 1:
+        values["alpha"], values["beta"] = _deg_text(row.get("alpha_deg"), 2), _deg_text(row.get("beta_deg"), 2)
+    values["tas"] = _text(tas, 2)
+    values["groundspeed"] = _text(speeds["groundspeed"], 2)
+    values["inertial"] = _text(speeds["inertial_speed"], 2)
+    fdm = None
+    if finite:
+        fdm = (math.degrees(state[6]), math.degrees(state[7]), math.degrees(state[8]) % 360)
+        values["roll"], values["pitch"], values["heading"] = _text(fdm[0], 2), _text(fdm[1], 2), _text(fdm[2], 1)
+        values["rates"] = " · ".join(_text(math.degrees(v), 1) for v in state[9:12])
+    estimate = view.get("estimate") or {}
+    fw = [estimate.get(k) for k in ("roll_deg", "pitch_deg", "heading_deg")]
+    if all(_finite(v) for v in fw):
+        values["fw_roll"], values["fw_pitch"], values["fw_heading"] = _text(fw[0], 2), _text(fw[1], 2), _text(fw[2] % 360, 1)
+        if fdm is not None:
+            values["d_roll"], values["d_pitch"] = _text(fdm[0]-fw[0], 2), _text(fdm[1]-fw[1], 2)
+            values["d_heading"] = _text((fdm[2]-fw[2]+180) % 360 - 180, 1)
+    details = pusher_details(view)
+    if details["installed"] is False:
+        values["pusher_cmd"] = "not installed"
+    elif details["requested_pct"] is not None or details["delivered_pct"] is not None:
+        values["pusher_cmd"] = f"{_text(details['requested_pct'], 1)} / {_text(details['delivered_pct'], 1)}"
+    values["output_limit"] = _text(details["output_limit_pct"], 1) if details["output_limit_pct"] is not None else "not recorded"
+    values["limited"] = _text(details["limited_pct"], 1)
+    values["duty"] = _text(details["duty_pct"], 1) if details["duty_pct"] is not None else "not recorded"
+    values["pusher_current"] = _text(details["current_a"], 1)
+    values["pusher_thrust"] = _text(details["thrust_n"], 1)
+    wind = row.get("wind_ned_m_s")
+    if isinstance(wind, (list, tuple)) and len(wind) >= 2 and all(_finite(v) for v in wind[:2]):
+        speed = math.hypot(wind[0], wind[1])
+        values["wind"] = _text(speed, 1) + (f" from {math.degrees(math.atan2(-wind[1], -wind[0])) % 360:.0f}°" if speed > .05 else "")
+    elif "wind_ned_m_s" in row and row["wind_ned_m_s"] is None:
+        values["wind"] = "none set"    # the run has no wind model
+    battery = (row.get("sensor") or {}).get("battery") or {}
+    if _finite(battery.get("voltage")):
+        values["pack"] = f"{_text(battery['voltage'], 1)} / {_text(battery.get('current'), 0)}"
+    coverage = row.get("control_coverage")
+    if isinstance(coverage, dict) and "within_measured_coverage" in coverage:
+        outside = sorted(set(coverage.get("extrapolated_surfaces") or ()) | set(coverage.get("held_surfaces") or ()))
+        values["coverage"] = ("within measured data" if coverage["within_measured_coverage"] else
+                              "outside: " + ", ".join(outside) if outside else "outside measured data")
+    return values
 
 
 # The PT1.5 hardware the 3D model depicts (visual reference), as comparable numbers. A motor
@@ -406,7 +694,7 @@ _ELEMENTS = None
 
 
 def viewer_elements():
-    """The FlyViewer and FlyHorizon element classes (NiceGUI imported on first use)."""
+    """The FlyViewer, FlyInstruments and FlyTables element classes (NiceGUI imported on first use)."""
     global _ELEMENTS
     if _ELEMENTS is not None:
         return _ELEMENTS
@@ -429,27 +717,44 @@ def viewer_elements():
             self.update()
             return True
 
-    class FlyHorizon(Element, component="fly_horizon.js"):
-        """The existing artificial horizon, moved by roll and pitch in the browser.
+    class FlyInstruments(Element, component="fly_instruments.js"):
+        """Horizon, primary values with 10 s trends and body rates, drawn in the browser.
 
-        The static markup is a child element sent once; updates carry two numbers.
+        ``seed`` (recorded history) is sent once per displayed run; ``sample`` carries a dozen
+        numbers per update. The browser keeps a bounded buffer for the trends.
         """
 
-        def __init__(self, markup):
+        def __init__(self):
             super().__init__()
-            self._props["attitude"] = None
-            from nicegui import ui
-            with self:
-                ui.html(markup)
+            self._props["sample"] = None
+            self._props["seed"] = None
 
-        def show(self, attitude):
-            if attitude == self._props["attitude"]:
+        def show(self, sample, seed=None):
+            changed = sample != self._props["sample"] or (seed is not None and seed != self._props["seed"])
+            if not changed:
                 return False
-            self._props["attitude"] = attitude
+            self._props["sample"] = sample
+            if seed is not None:
+                self._props["seed"] = seed
             self.update()
             return True
 
-    _ELEMENTS = FlyViewer, FlyHorizon
+    class FlyTables(Element, component="fly_tables.js"):
+        """Propulsion and control-surface tables from ``panel_data``, sent as ``table_payload``."""
+
+        def __init__(self):
+            super().__init__()
+            self._props["data"] = None
+
+        def show(self, data):
+            payload = table_payload(data)
+            if payload == self._props["data"]:
+                return False
+            self._props["data"] = payload
+            self.update()
+            return True
+
+    _ELEMENTS = FlyViewer, FlyInstruments, FlyTables
     return _ELEMENTS
 
 

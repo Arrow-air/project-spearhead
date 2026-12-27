@@ -296,7 +296,13 @@ def cg_positions_from_x_values(config: SimulationConfig, x_values: list[float]) 
     return [np.array([x_value, base_cg[1], base_cg[2]], dtype=float) for x_value in x_values]
 
 
-def _render_page_shell(ui) -> None:
+def _render_page_shell(ui, *, fly_views=False):
+    """Shared page shell: styles and the Arrow header.
+
+    With ``fly_views`` the Flight Deck page receives its in-page view buttons (Flight Deck,
+    Engineering, Plots) and an empty status area on the right of the header; other pages link to
+    those views. Returns ``{"views": {name: button}, "side": row}`` for the Flight Deck, else None.
+    """
     ui.colors(primary="#0943bf", secondary="#191c22", accent="#527bd2")
     ui.add_head_html(
         """
@@ -674,23 +680,35 @@ def _render_page_shell(ui) -> None:
     ui.add_head_html("<style>" + Path(__file__).with_name("arrow_theme.css").read_text() + "</style>")
     path = ui.context.client.request.url.path
     if path == "/embed":
-        return
-    nav = [("Flight Deck", "/", path in ("/", "/sitl"))]
-    if not _public:
-        nav += [("Analyze", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
-                ("Scenarios", "/scenario-library", path == "/scenario-library")]
-    with ui.header().classes("items-center justify-between fd-arrow-header text-white"):
-        with ui.row().classes("items-center gap-2"):
+        return None
+    fly = path in ("/", "/sitl")
+    routes = [("Analyze", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
+              ("Scenarios", "/scenario-library", path == "/scenario-library")] if not _public else []
+    views = {}
+    with ui.header().classes("items-center fd-arrow-header text-white no-wrap"):
+        with ui.row().classes("items-center no-wrap fd-brand"):
             # Local copy of Arrow's official lockup (assets/brand/SOURCES.md); the alt text is the fallback.
             ui.html('<img src="/flight-deck-assets/brand/arrow-flint_logo-lockup-white2x.png" alt="Arrow" '
-                    'class="fd-brand-logo" width="118" height="36">')
+                    'class="fd-brand-logo" width="105" height="32">')
             ui.label("SPEARHEAD").classes("fd-brand-caption")
-        with ui.row().classes("items-center fd-nav"):
-            for label, target, active in nav:
-                link = ui.link(label, target)
+        with ui.element("nav").classes("fd-nav").props('aria-label="Main"'):
+            # Flight Deck, Engineering and Plots are views of the Flight Deck page.
+            for label, view in (("Flight Deck", "flight"), ("Engineering", "engineering"), ("Plots", "plots")):
+                if fly and fly_views:
+                    button = ui.button(label, color=None).props("flat no-caps").classes("fd-nav-item")
+                    views[view] = button
+                else:
+                    link = ui.link(label, "/" if view == "flight" else f"/?view={view}").classes("fd-nav-item")
+                    if fly and view == "flight":
+                        link.props('aria-current="page"')
+            if routes:
+                ui.element("span").classes("fd-nav-divider").props('aria-hidden="true"')
+            for label, target, active in routes:
+                link = ui.link(label, target).classes("fd-nav-item")
                 if active:
                     link.props('aria-current="page"')
-    ui.separator()
+        side = ui.row().classes("items-center no-wrap fd-header-side")
+    return {"views": views, "side": side} if fly and fly_views else None
 
 
 def _page_intro(ui, title: str, description: str) -> None:

@@ -33,6 +33,8 @@ const MOTION_TEXT = {
 };
 const WAITING_TEXT = "Live · no new data · holding last sample";
 const STORAGE_KEY = "spearhead.fly.3d";
+// Approved framing (Spearhead-Fly.html): the aircraft fills the stage at the initial zoom.
+const DEFAULT_ZOOM = 1.18;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const finite = (v) => typeof v === "number" && Number.isFinite(v);
 
@@ -522,7 +524,7 @@ export default {
     this.phase = "empty";
     this.viewIndex = 0;
     this.orbit = { yaw: VIEWS[0].yaw, pitch: VIEWS[0].pitch };
-    this.zoom = 1;
+    this.zoom = DEFAULT_ZOOM;
     this.heading = 0;
     this.anchor = 0;
     this.spin = Object.fromEntries(LIFT_NODES.map((n) => [n, 0]));
@@ -782,7 +784,7 @@ export default {
       this.request();
     },
     resetCamera() {
-      this.zoom = 1;
+      this.zoom = DEFAULT_ZOOM;
       this.anchor = this.heading;
       this.setView(0);
     },

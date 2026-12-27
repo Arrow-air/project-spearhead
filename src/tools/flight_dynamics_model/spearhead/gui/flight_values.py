@@ -113,10 +113,52 @@ def air_value(row, index):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def flight_finishing(view):
+    """True once an active run's flight clock has reached its planned duration.
+
+    The runner then stops the simulator and saves the recording, so the FDM and MAVLink streams
+    going quiet for a few seconds is the planned end of the flight, not a connection fault.
+    """
+    if not view.get("active"):
+        return False
+    duration = ((view.get("flight_setup") or {}).get("duration_s")
+                or ((view.get("manifest") or {}).get("scenario_options") or {}).get("duration_s"))
+    flight_time = view.get("free_time_s")
+    return _number(duration) and duration > 0 and _number(flight_time) and flight_time >= duration - .05
+
+
+def settle_view(view):
+    """The snapshot as the page presents it; the snapshot itself is not modified.
+
+    - Flight clock complete (``flight_finishing``): ``finishing`` is set and the stale flags are
+      cleared, so the planned shutdown is not reported as a lost connection.
+    - Startup hold before the firmware's first heartbeat: ``awaiting_firmware`` is set and the
+      MAVLink stale flag is cleared; the startup line reports progress. After the first
+      heartbeat, a silent firmware is reported as stale as before.
+    """
+    finishing = flight_finishing(view)
+    awaiting = (bool(view.get("active")) and bool((view.get("truth") or {}).get("hold"))
+                and view.get("mode") is None and bool(view.get("stale_mavlink")))
+    if not (finishing or awaiting):
+        return view
+    view = dict(view)
+    if finishing:
+        view.update(finishing=True, stale_truth=False, stale_mavlink=False)
+    else:
+        view.update(awaiting_firmware=True, stale_mavlink=False)
+    return view
+
+
 def flight_values_status(view):
     if view.get("truth") is None:
         return "WAITING FOR FLIGHT DATA", False
     if view.get("active"):
+        if view.get("finishing"):
+            return "FLIGHT COMPLETE · SAVING", False
         if view.get("stale_truth") or view.get("stale_mavlink"):
             return "STALE · LAST RECEIVED VALUES", True
         if view["truth"].get("hold"):

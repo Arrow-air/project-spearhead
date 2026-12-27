@@ -294,7 +294,7 @@ def test_model_asset_is_the_approved_glb_with_its_pivots():
 
 def test_viewer_component_files_ship_with_the_package():
     gui = fly_view.Path(fly_view.__file__).parent
-    for name in ("fly_viewer.js", "fly_horizon.js"):
+    for name in ("fly_viewer.js", "fly_instruments.js", "fly_tables.js"):
         source = (gui / name).read_text()
         assert "export default" in source and "eval(" not in source and "innerHTML" not in source
 
@@ -424,3 +424,159 @@ def test_viewer_motion_clock_and_scheduling_with_node(tmp_path):
     assert summary["reviewerCase"] == {"phase": "waiting", "clock": 0.5}
     for cadence in ("hz10", "hz2", "hz1", "irregular", "slowPace"):
         assert summary[cadence]["finalPhase"] == "waiting" and summary[cadence]["neverAhead"]
+
+
+def test_instrument_sample_is_truth_in_display_units():
+    from spearhead.gui.fly_view import instrument_sample
+    assert instrument_sample(view(None), 1) is None
+    state = [0, 0, -80, 20, 0, 0, math.radians(10), math.radians(-5), math.radians(-90), math.radians(1), math.radians(2), math.radians(3)]
+    sample = instrument_sample(view(row(state=state, true_airspeed_m_s=19.5)), 7)
+    assert sample["k"] == 7 and sample["m"] == MOTION["live"] and sample["t"] == 12.5
+    assert sample["roll"] == pytest.approx(10) and sample["pitch"] == pytest.approx(-5) and sample["hdg"] == pytest.approx(270)
+    assert sample["tas"] == 19.5 and sample["alt"] == 80
+    assert (sample["p"], sample["q"], sample["r"]) == pytest.approx((1, 2, 3))
+    # Pitched down 5°, flying forward: the aircraft descends; climb is earth-axis, positive up.
+    assert sample["climb"] == pytest.approx(-20*math.sin(math.radians(5)), abs=1e-3)
+    # TAS is never filled from the inertial velocity.
+    without = {key: value for key, value in row(state=state).items() if key != "true_airspeed_m_s"}
+    assert instrument_sample(view(without), 1)["tas"] is None
+    nan = instrument_sample(view(row(state=[float("nan")]*12)), 1)
+    assert nan["roll"] is None and nan["alt"] is None and nan["climb"] is None
+    assert instrument_sample(view(row(), active=False), 1)["m"] == MOTION["recorded"]
+
+
+def test_instrument_seed_is_the_last_ten_seconds_of_recorded_history():
+    from spearhead.gui.fly_view import instrument_seed
+    history = [{"time_s": 100 + .05*i, "state": (0, 0, -50 - .01*i, 1, 0, 0, 0, 0, math.radians(359 + .1*i) % (2*math.pi), 0, 0, 0),
+                "air": (5., None, None)} for i in range(600)]
+    seed = instrument_seed({"history": history}, 3)
+    rows = seed["rows"]
+    assert seed["k"] == 3 and rows[-1][0] >= rows[0][0] + 9.6 and rows[-1][0] - rows[0][0] <= 10 + 1e-9
+    assert all(b[0] - a[0] >= .2 - 1e-6 for a, b in zip(rows, rows[1:]))
+    assert all(r[1] == 5. for r in rows) and all(0 <= r[3] < 360 for r in rows)
+    assert instrument_seed({"history": []}, 1) == {"k": 1, "rows": []}
+    broken = instrument_seed({"history": [{"time_s": 1., "state": (0,)*6}]}, 1)
+    assert broken["rows"] == [[1., None, None, None, None]]
+
+
+def test_panel_data_keeps_unavailable_values_unavailable():
+    from spearhead.gui.fly_view import panel_data
+    data = panel_data(view(row()))
+    assert [m["label"] for m in data["lift"]] == ["FL · M3", "FR · M1", "RL · M2", "RR · M4"]
+    assert data["lift"][1]["cmd"] == 60 and data["lift"][1]["pwm"] == 1601
+    assert all(m["thrust"] is None and m["rpm"] is None for m in data["lift"])      # no curve on this view: unknown, not 0
+    assert data["pusher"]["cmd"] == 40 and data["pusher"]["pwm"] == 1700 and data["pusher"]["current"] is None
+    failed = row(failure_active=True, control={**row()["control"], "lift_motor_throttles": [0., .61, .62, .63]},
+                 commanded_control=row()["control"])
+    fr = panel_data(view(failed))["lift"][1]
+    assert fr["state"] == "failed" and fr["cmd"] == 60 and fr["out"] == 0
+    no_pusher = panel_data(view(row(), manifest={**view()["manifest"], "aircraft": {"pusher_installed": False}}))
+    assert no_pusher["pusher"]["state"] == "absent"
+    empty = panel_data(view(None))
+    assert not empty["row"] and {m["cmd"] for m in empty["lift"]} == {None} and empty["surfaces"][0]["deg"] is None
+
+
+@pytest.mark.parametrize("estimate, throttle, expected", [
+    # PT1.5 (#35): 45 % output limit and no ESC map; the limit is applied once.
+    ({"output_limit": .4494, "throttle_duty_map": None}, .8, {"output_limit_pct": 44.94, "limited_pct": 35.95, "duty_pct": 35.95}),
+    # Illustration from the review: 80 % command, 70 % limit.
+    ({"output_limit": .7, "throttle_duty_map": None}, .8, {"output_limit_pct": 70., "limited_pct": 56., "duty_pct": 56.}),
+    # A nonlinear ESC map: duty is not inferred from throttle.
+    ({"output_limit": 1., "throttle_duty_map": {"voltages_v": [40, 50], "throttles": [.5, 1], "duty": [[.4, 1], [.3, 1]]}}, .8,
+     {"output_limit_pct": 100., "limited_pct": 80., "duty_pct": None}),
+    # Older profiles without the field: no limit is assumed.
+    ({}, .8, {"output_limit_pct": None, "limited_pct": None, "duty_pct": None}),
+])
+def test_pusher_details_apply_the_configured_output_limit_once(estimate, throttle, expected):
+    from spearhead.gui.fly_view import pusher_details
+    details = pusher_details(view(row(control={**row()["control"], "throttle": throttle}),
+                                  manifest={**view()["manifest"], "aircraft": {"pusher_estimate": estimate}}))
+    assert details["requested_pct"] == details["delivered_pct"] == pytest.approx(100*throttle)
+    for key, value in expected.items():
+        assert details[key] == (None if value is None else pytest.approx(value, abs=.01)), key
+    assert details["duty_note"]
+
+
+def test_surface_rows_use_recorded_coverage_and_never_invent_ruddervator_coverage():
+    from spearhead.gui.fly_view import surface_rows
+    coverage = {"elevator": {"deflection_deg": [-15., 15.]}, "aileron": {"deflection_deg": [-30., 30.]}}
+    rows = surface_rows(view(row(control={"da": 0., "de": math.radians(-18), "dr": math.radians(2)},
+                                 control_coverage={"coverage": coverage, "extrapolated_surfaces": ["elevator"],
+                                                   "held_surfaces": [], "within_measured_coverage": False})))
+    by_key = {r["key"]: r for r in rows}
+    assert by_key["de"]["measured"] == [-15., 15.] and by_key["de"]["flag"] == "extrapolated"
+    assert by_key["da"]["measured"] == [-30., 30.] and by_key["da"]["flag"] is None
+    assert by_key["dr"]["measured"] is None                     # no rudder coverage recorded: none invented
+    assert by_key["rv_left"]["deg"] == pytest.approx(-16) and by_key["rv_right"]["deg"] == pytest.approx(-20)
+    assert by_key["rv_left"]["measured"] is None and by_key["rv_left"]["reconstructed"]
+    big = {r["key"]: r for r in surface_rows(view(row(control={"da": 0., "de": math.radians(-25), "dr": math.radians(10)})))}
+    assert big["rv_left"]["beyond"] is False and big["rv_right"]["beyond"] is True
+
+
+def test_engineering_values_name_each_speed_and_compare_attitudes():
+    from spearhead.gui.fly_view import ENGINEERING_ITEMS, engineering_values
+    state = [0, 0, -50, 0, 0, 0, math.radians(2), math.radians(1), math.radians(359), 0, 0, 0]
+    values = engineering_values(view(row(state=state, true_airspeed_m_s=5., alpha_deg=3., beta_deg=-1.,
+                                         wind_ned_m_s=[-5., 0., 0.]),
+                                     estimate={"roll_deg": 1.5, "pitch_deg": 1., "heading_deg": 1.}))
+    assert set(values) == {key for key, *_ in ENGINEERING_ITEMS}
+    assert values["tas"] == "5.00" and values["groundspeed"] == "0.00" and values["inertial"] == "0.00"
+    assert values["alpha"] == "3.00" and values["d_roll"] == "0.50" and values["d_heading"] == "-2.0"
+    assert values["wind"] == "5.0 from 0°"
+    slow = engineering_values(view(row(true_airspeed_m_s=.4, alpha_deg=80.)))
+    assert slow["alpha"] == "—" and slow["output_limit"] == "not recorded"
+    assert slow["wind"] == "—"                                  # wind not recorded: no value invented
+    assert engineering_values(view(row(wind_ned_m_s=None)))["wind"] == "none set"   # run without a wind model
+
+
+def test_session_state_distinguishes_the_lifecycle():
+    from spearhead.gui.sitl_page import session_state
+    truth = {"hold": False}
+    cases = [
+        (({"status": "READY", "active": False, "run_id": None}, {}), ("READY", "idle")),
+        (({"status": "READY", "active": False, "run_id": None}, {"queued": True}), ("QUEUED", "warn")),
+        (({"status": "READY", "active": False, "run_id": None}, {"launching": True}), ("STARTING", "warn")),
+        (({"status": "STARTING", "active": True, "run_id": "r", "truth": None}, {}), ("STARTING", "warn")),
+        (({"status": "BOOTSTRAP HOLD", "active": True, "run_id": "r", "truth": {"hold": True}}, {}), ("HELD", "warn")),
+        (({"status": "FREE FLIGHT", "active": True, "run_id": "r", "truth": truth}, {}), ("LIVE", "live")),
+        (({"status": "FREE FLIGHT", "active": True, "run_id": "r", "truth": truth, "stale_truth": True}, {}), ("STALE", "critical")),
+        (({"status": "STOPPED", "active": True, "run_id": "r", "truth": truth}, {}), ("STOPPING", "warn")),
+        (({"status": "PASSED", "active": False, "run_id": "r", "truth": truth}, {"seen_active": True}), ("FINISHED · PASSED", "idle")),
+        (({"status": "FAILED", "active": False, "run_id": "r", "truth": truth}, {}), ("RECORDED · NOT PASSED", "idle")),
+        (({"status": "ERROR", "active": False, "run_id": "r", "error": "boom"}, {}), ("FAILED", "critical")),
+        (({"status": "FREE FLIGHT", "active": True, "run_id": "r", "truth": truth}, {"spectating": True}), ("WATCHING · LIVE", "live")),
+    ]
+    for (snapshot, options), expected in cases:
+        assert session_state(snapshot, **options) == expected, snapshot
+    # A recording is never labelled live.
+    assert "LIVE" not in session_state({"status": "PASSED", "active": False, "run_id": "r", "truth": truth})[0]
+
+
+def test_new_component_helpers_with_node(tmp_path):
+    """Runs tests/js/fly_panels.test.mjs on fly_instruments.js and fly_tables.js."""
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not installed")
+    gui = fly_view.Path(fly_view.__file__).parent
+    for name in ("fly_instruments", "fly_tables"):
+        (tmp_path / f"{name}.mjs").write_text((gui / f"{name}.js").read_text())
+    # A real payload from the adapter, decoded by the component.
+    from spearhead.gui.fly_view import panel_data, table_payload
+    failed = row(failure_active=True, control={**row()["control"], "lift_motor_throttles": [0., .61, .62, .63], "de": -.4},
+                 commanded_control=row()["control"], control_coverage={"coverage": {"elevator": {"deflection_deg": [-15., 15.]}},
+                                                                    "extrapolated_surfaces": ["elevator"]})
+    data = panel_data(view(failed))
+    (tmp_path / "payload.json").write_text(json.dumps({"payload": table_payload(data), "expected": data}))
+    script = gui.parents[1] / "tests" / "js" / "fly_panels.test.mjs"
+    result = subprocess.run([node, str(script), str(tmp_path)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == {"ok": True}
+
+
+def test_tables_carry_the_verbatim_ruddervator_note():
+    from spearhead.gui.fly_view import RUDDERVATOR_NOTE
+    source = (fly_view.Path(fly_view.__file__).parent / "fly_tables.js").read_text()
+    joined = "".join(part for part in __import__("re").findall(r'"((?:[^"\\]|\\.)*)"', source.split("const RUDDERVATOR_NOTE =")[1].split(";")[0]))
+    assert joined == RUDDERVATOR_NOTE

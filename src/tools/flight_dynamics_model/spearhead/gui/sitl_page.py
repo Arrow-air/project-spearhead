@@ -8,7 +8,6 @@ from pathlib import Path
 import time
 
 from ..sitl import FIRMWARE_VERSION
-from .flight_deck import attitude_html
 from . import fast_figure
 from .fast_figure import FigureCache
 from .plotting import _flight_deck_base_figure
@@ -21,27 +20,55 @@ from ..sitl.ground_control import QUADPLANE_MODES, PLANE_MODES, MODE_HELP, MODE_
 from ..sitl.doublets import DOUBLETS, doublet_delta
 from ..sitl.hover_doublets import HOVER_DOUBLETS
 from .flight_setup import HOVER_DOUBLET_LABELS
-from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts,
+from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts, settle_view,
                             speed_values)
-from .fly_view import (RUDDERVATOR_NOTE, SURFACE_TRAVEL_DEG, fly_sample, hardware_summary, horizon_attitude,
-                       propulsion_readout, viewer_config, viewer_elements)
+from .fly_view import (ENGINEERING_ITEMS, RUDDERVATOR_NOTE, SURFACE_TRAVEL_DEG, engineering_values, fly_sample,
+                       hardware_summary, instrument_sample, instrument_seed, panel_data, viewer_config, viewer_elements)
 
-# Flight instruments in the Fly column; the propulsion strip shows the lift, pusher
-# and elevator outputs, and "More values" holds the rest.
-PRIMARY_VALUES = ("airspeed", "altitude", "heading", "climb")
-RATE_VALUES = ("roll_rate", "pitch_rate", "yaw_rate")
-MORE_VALUES = ("wind", "battery", "battery_used")
+# Values shown in the Engineering view besides ENGINEERING_ITEMS (from numeric_flight_values).
+MORE_VALUES = ("battery_used", "elevator")
 
 
 def info_note(ui, label, text=""):
     """Hover, keyboard focus or click reveals explanatory text."""
-    button = ui.button(icon="info_outline").props(f'flat round dense aria-label="{label}"').classes("fd-info")
+    return _info_note(ui, label, text)
+
+
+def _info_note(ui, label, text=""):
+    button = ui.button(icon="info_outline", color=None).props(f'flat round dense aria-label="{label}"').classes("fd-info")
     with button:
         note = ui.tooltip(text).classes("fd-info-tooltip")
     button.on("focus", lambda: note.run_method("show"))
     button.on("blur", lambda: note.run_method("hide"))
     button.on_click(lambda: note.run_method("show"))
     return note
+
+
+class DeferredText:
+    """An element whose text is edited several times per refresh but sent once, when it changed.
+
+    The refresh builds some explanations step by step (``text = …; text += …``); each step would
+    otherwise send the element again, ten times a second.
+    """
+
+    def __init__(self, element):
+        self.element = element
+        self._text = element.text
+
+    @property
+    def text(self):
+        return self._text
+
+    @text.setter
+    def text(self, value):
+        self._text = value
+
+    def flush(self):
+        if self.element.text != self._text:
+            self.element.text = self._text
+
+    def __getattr__(self, name):
+        return getattr(self.element, name)
 
 
 def arming_badge(view):
@@ -151,6 +178,39 @@ def flight_story(view):
     if view.get("interactive"):
         return "Interactive flight is running", "Watch the aircraft below. You can request a flight mode once the controls are ready.", "neutral", 1
     return "Flight test is running", "The selected test controls the aircraft automatically. Watch its motion and review the results when it finishes.", "neutral", 1
+
+
+def session_state(view, *, launching=False, queued=False, spectating=False, seen_active=False):
+    """Header label and tone for the session lifecycle.
+
+    Ready (idle), queued, starting, held, live, stale, stopping, finished, failed and recorded
+    are distinct; a saved recording is never labelled live. ``seen_active`` says whether this
+    page watched the run while it was active (finished) or opened it from the recordings.
+    """
+    status, active = view.get("status"), bool(view.get("active"))
+    if launching:
+        return "STARTING", "warn"
+    if queued:
+        return ("QUEUED · WATCHING" if spectating else "QUEUED"), "warn"
+    if view.get("error"):
+        return "FAILED", "critical"
+    if active:
+        prefix = "WATCHING · " if spectating else ""
+        if status == "STOPPED":
+            return "STOPPING", "warn"
+        if view.get("finishing"):
+            return prefix + "FINISHING", "warn"
+        if view.get("truth") is None or status == "STARTING":
+            return prefix + "STARTING", "warn"
+        if view.get("stale_truth") or view.get("stale_mavlink"):
+            return prefix + "STALE", "critical"
+        if (view.get("truth") or {}).get("hold"):
+            return prefix + "HELD", "warn"
+        return prefix + "LIVE", "live"
+    if view.get("run_id") is None:
+        return "READY", "idle"
+    verdict = {"PASSED": " · PASSED", "FAILED": " · NOT PASSED", "STOPPED": " · STOPPED", "COMPLETED": ""}.get(status, "")
+    return ("FINISHED" if seen_active else "RECORDED") + verdict, "idle"
 
 
 def flight_plan_text(setup):
@@ -411,6 +471,10 @@ def refresh_interval(*, own_active, launching, spectating, queued):
     return 1.
 
 
+PLOT_BACKGROUND, PLOT_GRID = "#111c27", "#202c38"
+PLOT_COLORS = ["#76e6de", "#ffb86b", "#9aa8ff", "#ff8383", "#66e4a2", "#d7a6ff", "#ffd07d", "#8fd3ff"]
+
+
 def sitl_figures(snapshot, fast=False):
     """The SITL flight plots: Plotly figures, or with ``fast`` the same figures as JSON dicts.
 
@@ -418,7 +482,13 @@ def sitl_figures(snapshot, fast=False):
     0.8 s per refresh (see fast_figure.py); tests check both give the same JSON.
     """
     def new_figure(title):
-        return (fast_figure.go, fast_figure.FastFigure(title)) if fast else _flight_deck_base_figure(title)
+        go, figure = (fast_figure.go, fast_figure.FastFigure(title)) if fast else _flight_deck_base_figure(title)
+        # Approved Fly plot style: flat panel colour, thin grid, cyan first.
+        figure.update_layout(paper_bgcolor=PLOT_BACKGROUND, plot_bgcolor=PLOT_BACKGROUND,
+                             font={"color": "#c9d6e3", "size": 11}, colorway=PLOT_COLORS)
+        figure.update_xaxes(gridcolor=PLOT_GRID, zerolinecolor="#314352")
+        figure.update_yaxes(gridcolor=PLOT_GRID, zerolinecolor="#314352")
+        return go, figure
     truth = snapshot["history"]
     figures = {}
     origin = flight_time_origin(snapshot)
@@ -428,7 +498,7 @@ def sitl_figures(snapshot, fast=False):
         go, figure = new_figure(f"{axis} · FDM")
         figure.add_trace(go.Scatter(x=times,
                                    y=[math.degrees(r["state"][index]) for r in truth],
-                                   name="FDM", line={"color": "#38bdf8"}))
+                                   name="FDM", line={"color": PLOT_COLORS[0]}))
         figure.update_yaxes(title_text="deg")
         figures[axis] = figure
     go, figure = new_figure("Firmware outputs")
@@ -598,15 +668,21 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
     @ui.page("/sitl")
     def sitl_page():
         manager = sessions(visitor_id(pool))
-        render_shell(ui)
+        shell = render_shell(ui, fly_views=True)
+        deferred = []
+
+        def info_note(ui, label, text=""):
+            note = DeferredText(_info_note(ui, label, text))
+            deferred.append(note)
+            return note
         preset = FlightSetup(**(manager.snapshot(include_history=False).get("flight_setup") or {}))
         with ui.dialog() as history_dialog, ui.card().classes("fd-panel text-slate-200 w-full max-w-xl p-5 gap-4"):
             with ui.row().classes("w-full items-center justify-between"):
                 ui.label("Recorded flights").classes("text-lg font-semibold")
-                ui.button(icon="close", on_click=history_dialog.close).props('flat round dense aria-label="Close recordings"')
+                ui.button(icon="close", on_click=history_dialog.close, color=None).props('flat round dense aria-label="Close recordings"')
             ui.label("Review the last physical state, messages and plots. Recording controls are read-only.").classes("fd-muted text-sm")
             recording = ui.select(manager.completed_runs(), label="Recorded flights").props("dark filled dense").classes("w-full")
-            open_recording = ui.button("Open recording", icon="history")
+            open_recording = ui.button("Open recording", icon="history", color=None).props("unelevated no-caps").classes("fd-primary-button")
         embedded = ui.context.client.request.url.path == "/embed"
         if embedded:
             ui.add_body_html('''<script>
@@ -630,7 +706,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
               connect();
             })();
             </script>''')
-        with ui.column().classes("fd-console fd-workspace w-full gap-3" + (" fd-embed" if embedded else "")) as workspace:
+        with ui.column().classes("fd-console fd-workspace fd-fly-page w-full gap-0" + (" fd-embed" if embedded else "")) as workspace:
             with ui.row().classes("w-full items-center justify-between fd-intro"):
                 with ui.column().classes("gap-1 fd-intro-main"):
                     ui.label("PROJECT SPEARHEAD / SIMULATION").classes("fd-eyebrow fd-intro-eyebrow")
@@ -642,9 +718,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         info_note(ui, "ArduPilot firmware information", f"Runs the official ArduPlane {FIRMWARE_VERSION} executable on " + ("the simulation server" if public else "this computer") + " using Software-in-the-Loop (SITL). ArduPilot runs its state estimator, flight modes and controllers, and supplies the motor and servo outputs. The Spearhead model supplies simulated sensors and aircraft physics. Binary identity and firmware version are checked before flight; the exact commit and binary hash are recorded. The aircraft model remains provisional.")
                     cg_summary = ui.label("").classes("fd-muted text-xs fd-intro-cg")
                 with ui.column().classes("items-end gap-1 fd-intro-side"):
-                    status = ui.label("READY").classes("fd-session-status")
                     progress = ui.label("").classes("fd-muted text-xs")
-                    history_button = ui.button("Recorded flights", icon="history", on_click=history_dialog.open).props("flat dense color=blue-grey-3").classes("text-xs")
+                    history_button = ui.button("Recorded flights", icon="history", on_click=history_dialog.open, color=None).props("flat dense no-caps").classes("text-xs fd-quiet-button")
             with ui.element("div").classes("fd-workflow w-full").props('aria-label="Flight workflow"'):
                 workflow_steps = []
                 for number, title, detail in [(1, "Plan", "Choose your flight"), (2, "Fly", "Follow live progress"), (3, "Review", "Understand the result")]:
@@ -654,9 +729,66 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                             ui.label(title).classes("font-medium text-sm")
                             ui.label(detail).classes("fd-muted text-xs fd-step-detail")
                     workflow_steps.append(step)
-            queue_banner = ui.label("").classes("w-full fd-panel p-3 text-sm text-amber-200").props('role="status" aria-live="polite"')
+            queue_banner = ui.label("").classes("w-full fd-notice fd-notice-queue").props('role="status" aria-live="polite"')
             queue_banner.set_visibility(False)
-            with ui.expansion("Plan your flight", value=True, icon="flight_takeoff").classes("w-full fd-panel fd-plan").props('header-class="fd-plan-header"') as plan_panel:
+            # Flight line: aircraft, flight, phase, mode, arming, time, pace, link and actions.
+            with ui.element("div").classes("fd-line w-full").props('role="region" aria-label="Flight status"') as flight_panel:
+                aircraft_tag = ui.label("PT1.5").classes("fd-line-aircraft")
+                flight_name = ui.label("").classes("fd-line-flight")
+                with ui.row().classes("items-center gap-1 no-wrap min-w-0 fd-line-phase"):
+                    flight_title = ui.label("").classes("fd-line-title").props('role="status" aria-live="polite"')
+                    flight_detail = info_note(ui, "Flight phase information")
+                current_mode = ui.label("—").classes("fd-line-modetext").props('aria-label="Firmware flight mode"')
+                arm_state = ui.label("ARMING UNKNOWN").classes("fd-arm-badge fd-arm-unknown").props('role="status" aria-live="polite"')
+                with ui.element("div").classes("fd-line-clock"):
+                    with ui.row().classes("items-baseline gap-2 no-wrap"):
+                        flight_duration = ui.label("").classes("fd-line-time").props('aria-label="Flight time"')
+                        display_scope = ui.label("").classes("fd-line-scope")
+                    flight_progress = ui.linear_progress(value=0, show_value=False, size="3px").classes("fd-line-progress")
+                with ui.row().classes("items-center gap-1 no-wrap fd-line-pace") as pace_panel:
+                    pace_readout = ui.label("").classes("fd-line-meta").props(
+                        'aria-label="Simulation speed" title="Simulation speed: 1.00× means one simulated second takes one real second. '
+                        'It measures the recent simulation clock against wall time and does not change physics or controller timing."')
+                link_status = ui.label("Link: offline").classes("fd-line-link")
+                with ui.row().classes("items-center gap-2 no-wrap fd-line-actions"):
+                    plan_toggle = ui.button("Plan", icon="tune", color=None).props('flat dense no-caps aria-expanded="false"').classes("fd-line-plan")
+                    history_mini = ui.button(icon="history", on_click=history_dialog.open, color=None).props('flat dense round aria-label="Recorded flights"').classes("fd-line-history")
+                    with history_mini:
+                        ui.tooltip("Recorded flights")
+                    plan_again = ui.button("Plan another flight", icon="add", color=None).props("flat dense no-caps").classes("fd-line-plan")
+                    start_short = ui.button("Start", icon="play_arrow", color=None).props("unelevated dense no-caps").classes("fd-line-start")
+                    stop = ui.button("Stop", icon="stop", color=None).props('outline dense no-caps').classes("fd-line-stop")
+            # Alerts: critical, operational and one merged model-coverage line with its details on demand.
+            with ui.element("div").classes("fd-notice w-full") as notice:
+                critical_alert = ui.label("").classes("fd-notice-critical").props('role="alert"')
+                operational_alert = ui.label("").classes("fd-notice-warn").props('role="status" aria-live="polite"')
+                model_line = ui.label("").classes("fd-notice-model")
+                notice_quiet = ui.label("").classes("fd-notice-quiet")
+                model_toggle = ui.button("Model notes", color=None).props('flat dense no-caps icon-right="chevron_right" aria-expanded="false"').classes("fd-notice-button")
+            with ui.element("div").classes("fd-notice-details w-full") as model_panel:
+                model_details = ui.label("").classes("whitespace-pre-line")
+            model_panel.set_visibility(False)
+            with ui.row().classes("w-full fd-subline fd-startup items-center gap-3") as startup_panel:
+                ui.spinner(size="18px", color="cyan-3")
+                with ui.column().classes("grow gap-0 min-w-0"):
+                    startup_title = ui.label("").classes("fd-subline-title").props('role="status" aria-live="polite"')
+                    startup_detail = ui.label("").classes("fd-subline-text")
+                with ui.column().classes("gap-0 items-end fd-startup-time"):
+                    startup_elapsed = ui.label("").classes("fd-subline-text fd-num")
+                    startup_estimate = ui.label("").classes("fd-subline-text")
+            with ui.row().classes("w-full fd-subline fd-health items-center") as readiness_panel:
+                gps_status = ui.label("GPS: unknown")
+                ekf_status = ui.label("EKF: unknown")
+                system_status = ui.label("System: unknown")
+                battery_status = ui.label("Simulated battery: unknown")
+                info_note(ui, "Aircraft readiness information", "Connection shows whether fresh simulator and firmware data are arriving. GPS provides position; navigation readiness comes from the firmware's EKF state estimator. Check messages for the reasons behind failed pre-arm checks. Battery values appear only when the simulated firmware supplies them.")
+                control_hint = ui.label("").classes("fd-control-hint")
+            with ui.row().classes("w-full fd-subline items-center gap-3 fd-mode-row") as mode_controls:
+                mode_select = ui.select(QUADPLANE_MODES, value=18, label="Requested mode").props("dark outlined dense").classes("w-64")
+                mode_help = info_note(ui, "Flight mode information", MODE_HELP[18])
+                apply_mode = ui.button("Change mode", icon="swap_horiz", color=None).props("flat dense no-caps").classes("fd-quiet-button")
+                command_status = ui.label("").classes("text-sm")
+            with ui.expansion("Plan your flight", value=True, icon="flight_takeoff").classes("w-full fd-plan").props('header-class="fd-plan-header"') as plan_panel:
                 with ui.column().classes("w-full gap-3"):
                     with ui.element("div").classes("fd-setup-grid"):
                         aircraft = ui.select(AIRCRAFT, value=preset.aircraft, label="Aircraft").props("dark outlined dense").classes("w-full")
@@ -665,7 +797,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                              value=preset.maneuver, label="Flight test").props("dark outlined dense").classes("w-full")
                         duration = ui.number("Flight duration (s)", value=preset.duration_s, min=15, max=600, step=5).props("dark outlined dense").classes("w-full")
                     with ui.row().classes("items-center gap-1"):
-                        plan_summary = ui.label("").classes("text-sm text-slate-300")
+                        plan_summary = ui.label("").classes("text-sm fd-plan-summary")
                         setup_hint = info_note(ui, "Flight setup information")
                     with ui.expansion("Starting conditions & model settings", icon="tune").classes("w-full fd-advanced") as advanced_settings:
                         ui.label("Adjust the starting point or compare saved model assumptions. Controller parameters stay frozen.").classes("fd-muted text-xs mb-3")
@@ -677,7 +809,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                             transition_parameters = ui.select(TRANSITION_PARAMETERS, value=preset.transition_parameters, label="Transition parameters").props("dark outlined dense").classes("grow min-w-0")
                             pusher = ui.select(PUSHERS, value=preset.pusher, label="Pusher motor (20×12 propeller)").props("dark outlined dense").classes("grow min-w-0")
                         with ui.row().classes("w-full items-center gap-1 mt-2") as cg_card_row:
-                            cg_card_label = ui.label("").classes("text-xs text-sky-100")
+                            cg_card_label = ui.label("").classes("text-xs")
                             info_note(ui, "CG summary information", "For the selected CG and pusher motor with the October AeroDB: stick-fixed static margin at 22 m/s trim, elevator trim at 20/22/24 m/s with ±30° travel, pusher command and current at 22 m/s, and the busiest lift rotor's thrust as a fraction of its thrust at 95 % spin in static hover. Elevator beyond ±15° relies on extrapolated control data. These are model estimates, not a measured CG envelope.")
                         ui.label("Wind and failures · times count from release (ground starts: from motor spin-up)").classes("fd-muted text-xs mt-3")
                         with ui.element("div").classes("fd-condition-grid w-full") as condition_choices:
@@ -688,163 +820,60 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                             failure = ui.select(FAILURES, value=preset.failure, label="Failure").props("dark outlined dense").classes("grow min-w-0")
                             failure_time = ui.number("Failure at (s)", value=preset.failure_time_s, min=0, max=600, step=1).props("dark outlined dense").classes("w-40")
                     with ui.row().classes("w-full items-center gap-3 fd-flight-actions"):
-                        start = ui.button("Start flight", icon="play_arrow")
+                        start = ui.button("Start flight", icon="play_arrow", color=None).props("unelevated no-caps").classes("fd-primary-button")
                         ui.space()
                         ui.label("Startup runs before the flight clock begins.").classes("fd-muted text-xs")
                         info_note(ui, "Flight timing information", "Startup usually takes 1–2 minutes before the flight clock starts. Flight duration is simulated time; real time depends on computer speed. " + ("Your flight stops shortly after you close this page. Stop flight ends it at once." if public else "Closing this tab keeps the simulator running. Stop flight ends the run."))
-                    setup_error = ui.label("").classes("text-amber-200 text-sm").props('role="status"')
-            with ui.row().classes("w-full fd-startup items-center gap-3 p-3") as startup_panel:
-                ui.spinner(size="24px", color="light-blue-3")
-                with ui.column().classes("grow gap-1"):
-                    startup_title = ui.label("").classes("text-sm font-semibold text-sky-100").props('role="status" aria-live="polite"')
-                    startup_detail = ui.label("").classes("text-xs text-slate-300")
-                with ui.column().classes("gap-1 items-end fd-startup-time"):
-                    startup_elapsed = ui.label("").classes("text-xs font-mono text-slate-300")
-                    startup_estimate = ui.label("").classes("text-xs text-sky-200")
-            # Flight bar: phase, mode, arming, time, pace, readiness and actions in two compact lines.
-            with ui.column().classes("w-full fd-panel fd-flight-status fd-flight-bar gap-1") as flight_panel:
-                with ui.row().classes("w-full items-center fd-bar-main"):
-                    with ui.row().classes("items-center gap-1 no-wrap min-w-0 fd-bar-phase"):
-                        flight_title = ui.label("").classes("fd-bar-title").props('role="status" aria-live="polite"')
-                        flight_detail = info_note(ui, "Flight phase information")
-                    with ui.row().classes("items-center gap-1 no-wrap fd-bar-mode"):
-                        current_mode = ui.label("Flight mode: —").classes("text-sm font-medium text-sky-100")
-                        mode_help = info_note(ui, "Flight mode information", MODE_HELP[18])
-                    arm_state = ui.label("ARMING UNKNOWN").classes("fd-arm-badge fd-arm-unknown").props('role="status" aria-live="polite"')
-                    with ui.column().classes("gap-0 fd-bar-clock"):
-                        with ui.row().classes("items-baseline gap-2 no-wrap"):
-                            ui.label("Flight time").classes("fd-muted text-xs")
-                            flight_duration = ui.label("").classes("font-mono text-xs text-slate-200")
-                            display_scope = ui.label("").classes("fd-eyebrow")
-                        flight_progress = ui.linear_progress(value=0, color="primary", show_value=False, size="3px").classes("w-full")
-                    with ui.row().classes("items-center gap-1 no-wrap fd-bar-pace") as pace_panel:
-                        pace_readout = ui.label("").classes("fd-muted text-xs").props('aria-label="Simulation speed"')
-                        info_note(ui, "Simulation speed information", "Simulation speed. 1.00× real time means one simulated second takes one real second. Below 1.00×, physics is advancing more slowly. This measures the recent simulation clock against wall time; it does not change physics or controller timing.")
-                    ui.space()
-                    with ui.row().classes("items-center gap-2 no-wrap fd-bar-actions"):
-                        plan_toggle = ui.button("Plan", icon="tune").props('flat dense no-caps aria-expanded="false"').classes("fd-bar-plan")
-                        history_mini = ui.button(icon="history", on_click=history_dialog.open).props('flat dense round aria-label="Recorded flights"').classes("fd-bar-history")
-                        with history_mini:
-                            ui.tooltip("Recorded flights")
-                        stop = ui.button("Stop flight", icon="stop").props("outline dense color=red-4").classes("fd-bar-stop")
-                        plan_again = ui.button("Plan another flight", icon="add").props("outline dense")
-                with ui.row().classes("w-full fd-health gap-x-4 gap-y-0 items-center") as readiness_panel:
-                    link_status = ui.label("Link: offline").classes("text-slate-300")
-                    gps_status = ui.label("GPS: unknown").classes("text-slate-300")
-                    ekf_status = ui.label("EKF: unknown").classes("text-slate-300")
-                    system_status = ui.label("System: unknown").classes("text-slate-300")
-                    battery_status = ui.label("Simulated battery: unknown").classes("text-slate-300")
-                    info_note(ui, "Aircraft readiness information", "Connection shows whether fresh simulator and firmware data are arriving. GPS provides position; navigation readiness comes from the firmware's EKF state estimator. Check messages for the reasons behind failed pre-arm checks. Battery values appear only when the simulated firmware supplies them.")
-                    control_hint = ui.label("").classes("text-xs text-slate-400 fd-control-hint")
-                with ui.row().classes("items-center gap-3 fd-mode-row") as mode_controls:
-                    mode_select = ui.select(QUADPLANE_MODES, value=18, label="Requested mode").props("dark outlined dense").classes("w-64")
-                    apply_mode = ui.button("Change mode", icon="swap_horiz").props("dense")
-                    command_status = ui.label("").classes("text-sm text-sky-200")
-                # Alerts by kind: connection loss, operational limits, model coverage (one line, details on demand).
-                critical_alert = ui.label("").classes("w-full fd-alert fd-alert-critical text-sm").props('role="alert"')
-                operational_alert = ui.label("").classes("w-full fd-alert text-amber-200 text-sm").props('role="status" aria-live="polite"')
-                with ui.expansion("").classes("w-full fd-model-alert").props('dense expand-icon-class="fd-model-expand" switch-toggle-side') as model_alert:
-                    model_details = ui.label("").classes("text-xs whitespace-pre-line fd-model-details")
-            error = ui.label("").classes("w-full fd-alert fd-error text-red-200 text-sm whitespace-pre-wrap").props('role="alert"')
-            FlyViewer, FlyHorizon = viewer_elements()
-            with ui.element("div").classes("fd-fly-stage w-full"):
-                with ui.column().classes("fd-fly-main fd-panel gap-0 min-w-0"):
-                    with ui.row().classes("fd-fly-head items-center gap-1 no-wrap"):
-                        model_scope = ui.label("PT1.5 · visual model").classes("fd-eyebrow")
-                        hardware_note = info_note(ui, "3D model and simulated hardware information")
-                    viewer = FlyViewer().classes("w-full fd-fly-viewer-host")
-                    with ui.expansion("Propulsion & controls", value=False).classes("w-full fd-fly-section fd-strip-section").props("dense"):
-                        with ui.element("div").classes("fd-fly-strip w-full").props('aria-label="Propulsion and control outputs"'):
-                            with ui.column().classes("fd-strip-group fd-strip-lift gap-1 min-w-0"):
-                                with ui.row().classes("items-center gap-1 no-wrap"):
-                                    ui.label("Lift motors · command").classes("fd-strip-title")
-                                    lift_note = info_note(ui, "Lift motor information",
-                                                          "Seen from above, nose up: front left (motor 3), front right (motor 1), rear left (motor 2), rear right (motor 4). "
-                                                          "Command is the firmware output normalized over the run's motor PWM range "
-                                                          "(after any injected failure, the delivered value drops to zero). PWM is the raw firmware output; "
-                                                          "\"No PWM signal\" means the channel output is zero. Thrust and RPM are static bench-curve estimates "
-                                                          "at the run's nominal pack voltage, not measurements; the simulation uses the same curve.")
-                                lift_absent = ui.label("No lift motors in this simulation").classes("fd-muted text-xs")
-                                with ui.element("div").classes("fd-lift-grid") as lift_grid:
-                                    lift_cells = []
-                                    for _ in range(4):
-                                        with ui.column().classes("fd-motor gap-0 min-w-0") as cell:
-                                            with ui.row().classes("w-full items-baseline justify-between no-wrap gap-2"):
-                                                title = ui.label("").classes("fd-motor-title")
-                                                command_text = ui.label("—").classes("fd-motor-value")
-                                            detail_text = ui.label("—").classes("fd-motor-detail")
-                                            estimate_text = ui.label("").classes("fd-motor-detail fd-motor-estimate")
-                                        lift_cells.append((cell, title, command_text, detail_text, estimate_text))
-                            with ui.column().classes("fd-strip-group gap-1 min-w-0"):
-                                ui.label("Pusher · command").classes("fd-strip-title")
-                                with ui.column().classes("fd-motor gap-0 min-w-0") as pusher_cell:
-                                    with ui.row().classes("w-full items-baseline justify-between no-wrap gap-2"):
-                                        ui.label("Rear").classes("fd-motor-title")
-                                        pusher_command = ui.label("—").classes("fd-motor-value")
-                                    pusher_detail = ui.label("—").classes("fd-motor-detail")
-                                    pusher_estimate = ui.label("").classes("fd-motor-detail fd-motor-estimate")
-                            with ui.column().classes("fd-strip-group gap-1 min-w-0"):
-                                with ui.row().classes("items-center gap-1 no-wrap w-full"):
-                                    ui.label("Control surfaces").classes("fd-strip-title")
-                                    info_note(ui, "Control surface information",
-                                              "Effective virtual aileron, elevator and rudder inputs of the aerodynamic model (FDM), in degrees. "
-                                              "The 3D ailerons move antisymmetrically (left +aileron, right −aileron). "
-                                              + RUDDERVATOR_NOTE + " Mapping: left = elevator + rudder, right = elevator − rudder, "
-                                              f"trailing edge down positive (Flight Dynamics information note 0002, AQ-09). The 3D view draws each surface "
-                                              f"up to the proposed ±{SURFACE_TRAVEL_DEG:g}° travel; larger reconstructed values are marked.")
-                                    ui.space()
-                                    plots_link = ui.button(icon="show_chart").props('flat dense round size=sm aria-label="Flight plots"')
-                                    with plots_link:
-                                        ui.tooltip("Flight plots")
-                                    report_link = ui.button(icon="fact_check").props('flat dense round size=sm aria-label="Report"')
-                                    with report_link:
-                                        ui.tooltip("Report")
-                                surface_readouts = {}
-                                with ui.element("div").classes("fd-surface-list w-full"):
-                                    for key, label in (("da", "Aileron"), ("de", "Elevator"), ("dr", "Rudder"),
-                                                       ("rv_left", "Ruddervator L"), ("rv_right", "Ruddervator R")):
-                                        with ui.row().classes("fd-surface no-wrap items-baseline justify-between w-full"):
-                                            ui.label(label).classes("fd-motor-title")
-                                            surface_readouts[key] = ui.label("—").classes("fd-surface-value")
-                with ui.column().classes("fd-fly-side fd-panel gap-2 min-w-0") as values_panel:
-                    with ui.row().classes("w-full items-center justify-between no-wrap fd-side-head"):
-                        with ui.row().classes("items-center gap-1 no-wrap"):
-                            ui.label("Flight instruments").classes("fd-section-title")
-                            info_note(ui, "Flight values information", "The horizon, airspeed, altitude, heading, climb rate and body rates come from the physical simulation (FDM truth). True airspeed is speed through the air, taken from the recorded air-relative speed; it is never replaced by groundspeed. Altitude is above the simulated ground datum. Positive climb rate means moving upward in earth axes; p/q/r are body roll/pitch/yaw rates. The firmware estimate line shows ArduPilot's own attitude estimate for comparison. A dash means unavailable; 0 means a measured zero. Saved and stale readings are labeled.")
-                        values_status = ui.label("WAITING FOR FLIGHT DATA").classes("fd-eyebrow")
+                    setup_error = ui.label("").classes("fd-warn-text text-sm").props('role="status"')
+            error = ui.label("").classes("w-full fd-notice fd-notice-error whitespace-pre-wrap").props('role="alert"')
+            FlyViewer, FlyInstruments, FlyTables = viewer_elements()
+            # Aircraft beside the instrument column; engineering values or plots on demand; then the tables.
+            with ui.element("div").classes("fd-main w-full"):
+                viewer = FlyViewer().classes("fd-main-viewer")
+                instruments = FlyInstruments().classes("fd-aside")
+            with ui.element("div").classes("fd-extra fd-engineering w-full").props('aria-label="Engineering values"') as engineering_panel:
+                engineering_readouts, engineering_units = {}, {}
+                for key, label, unit, explanation in ENGINEERING_ITEMS:
+                    with ui.element("div").classes("fd-eng-cell").props(f'title="{explanation}"'):
+                        ui.label(label).classes("fd-eng-label")
+                        with ui.row().classes("items-baseline gap-1 no-wrap"):
+                            engineering_readouts[key] = ui.label("—").classes("fd-eng-value")
+                            engineering_units[key] = ui.label(unit).classes("fd-unit")
+                with ui.element("div").classes("fd-eng-wide"):
+                    values_status = ui.label("WAITING FOR FLIGHT DATA").classes("fd-eyebrow")
                     value_readouts = {}
-
-                    def value_cell(key, extra=""):
-                        with ui.column().classes("fd-value gap-0 " + extra):
-                            ui.label(VALUE_LABELS[key]).classes("fd-value-label")
-                            value_readouts[key] = ui.label("—").classes("fd-value-number")
-                    with ui.expansion("Attitude", value=False).classes("w-full fd-fly-section fd-horizon-section").props("dense"):
-                        fdm_display = FlyHorizon(attitude_html(pitch_deg=0, roll_deg=0)).classes("w-full")
-                    with ui.element("div").classes("fd-values-grid fd-primary-values w-full"):
-                        for key in PRIMARY_VALUES:
-                            value_cell(key)
-                    with ui.expansion("Rates and firmware estimate", value=False).classes("w-full fd-fly-section fd-secondary-section").props("dense"):
-                        with ui.element("div").classes("fd-rate-values w-full"):
-                            for key in RATE_VALUES:
-                                value_cell(key, "fd-value-small")
-                        truth_readout = ui.label("Firmware estimate: —").classes("font-mono text-xs fd-muted")
-                        with ui.expansion("More values").classes("w-full fd-advanced fd-more-values").props("dense"):
-                            with ui.element("div").classes("fd-values-grid w-full"):
-                                for key in MORE_VALUES:
-                                    value_cell(key, "fd-value-small")
-            with ui.column().classes("w-full fd-panel gap-0 fd-detail-tabs"):
-                with ui.tabs().props("no-caps inline-label align=left active-color=light-blue-3").classes("w-full") as detail_tabs:
+                    with ui.row().classes("gap-x-6 gap-y-1 items-baseline") as values_panel:
+                        for key in MORE_VALUES:
+                            with ui.row().classes("items-baseline gap-2 no-wrap"):
+                                ui.label(VALUE_LABELS[key]).classes("fd-eng-label")
+                                value_readouts[key] = ui.label("—").classes("fd-eng-value")
+                    truth_readout = ui.label("Firmware estimate: —").classes("fd-eng-note")
+            # The figures (and the Plotly library) are created the first time the Plots view opens,
+            # so the flight view does not load or lay out charts it does not show.
+            plots_panel = ui.element("div").classes("fd-extra fd-plots w-full").props('aria-label="Flight plots"')
+            plots = {}
+            tables = FlyTables().classes("w-full")
+            with ui.element("div").classes("fd-footer w-full"):
+                ui.label(f"ArduPlane {FIRMWARE_VERSION}")
+                ui.label("/").classes("fd-footer-sep")
+                source_label = ui.label("SITL").classes("fd-footer-source")
+                with ui.row().classes("items-center gap-1 no-wrap fd-footer-model"):
+                    model_scope = ui.label("PT1.5 · visual model").classes("fd-footer-scope")
+                    hardware_note = info_note(ui, "3D model and simulated hardware information")
+                ui.element("span").classes("fd-footer-space")
+                ui.label("Drag to orbit · ⌘ / Ctrl + wheel to zoom · arrow keys rotate").classes("fd-footer-hint")
+            with ui.column().classes("w-full gap-0 fd-detail-tabs"):
+                with ui.tabs().props("no-caps inline-label align=left dense").classes("w-full") as detail_tabs:
                     overview_tab = ui.tab("Overview", icon="fact_check")
                     messages_tab = ui.tab("Messages", icon="chat_bubble_outline")
-                    plots_tab = ui.tab("Flight plots", icon="show_chart")
                     model_tab = ui.tab("Technical details", icon="tune")
                     compare_tab = ui.tab("Compare with aircraft", icon="compare_arrows")
                     compare_tab.set_visibility(not public)
-                with ui.tab_panels(detail_tabs, value=overview_tab).props("animated=false").classes("w-full bg-transparent text-slate-200"):
+                with ui.tab_panels(detail_tabs, value=overview_tab).props("animated=false").classes("w-full bg-transparent"):
                     with ui.tab_panel(overview_tab).classes("p-4 gap-3"):
                         ui.label("Understanding this flight").classes("fd-section-title")
-                        overview_context = ui.label("").classes("text-sm text-slate-300")
-                        report = ui.label("").classes("text-sky-100 text-sm")
+                        overview_context = ui.label("").classes("text-sm fd-body-text")
+                        report = ui.label("").classes("text-sm")
                         with ui.element("div").classes("fd-result-metrics w-full") as metrics_panel:
                             metric_readouts = {}
                             metric_labels = {}
@@ -854,7 +883,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                                ("hover_peak_abs_pitch_deg", "Initial hover peak pitch")]:
                                 with ui.column().classes("gap-1"):
                                     metric_labels[key] = ui.label(label).classes("fd-muted text-xs")
-                                    metric_readouts[key] = ui.label("—").classes("text-lg")
+                                    metric_readouts[key] = ui.label("—").classes("text-lg fd-num")
                         metrics_note = ui.label("Forward acceptance covers a sustained interval. The pitch and altitude extremes cover the whole released flight; initial hover covers its first 10 s.").classes("fd-muted text-xs")
                         with ui.row().classes("items-center gap-1"):
                             ui.label("How the test is assessed").classes("fd-muted text-sm")
@@ -870,13 +899,6 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                             {"name": "text", "label": "Message", "field": "text", "align": "left", "style": "white-space: normal"},
                         ], rows=[], row_key="id", pagination=5).props("dark flat dense wrap-cells").classes("w-full")
                         message_table.add_slot('body-cell-level', '<q-td :props="props"><q-badge :color="props.row.severity <= 3 ? \'red\' : props.row.severity === 4 ? \'amber-9\' : \'blue-grey\'">{{ props.value }}</q-badge></q-td>')
-                    with ui.tab_panel(plots_tab).classes("p-3"):
-                        with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 w-full gap-3"):
-                            from .visible_plotly import VisiblePlotly
-                            # Empty plots until the tab is opened; refresh() fills them.
-                            plots = {name: VisiblePlotly(figure).classes("w-full")
-                                     for name, figure in sitl_figures({"history": []}, fast=True).items()}
-                            plots["Doublet input"].set_visibility(False)
                     with ui.tab_panel(compare_tab).classes("p-4 gap-3"):
                         ui.label("Compare this run with the real aircraft").classes("fd-section-title")
                         ui.label("Give a DataFlash log (.BIN) to overlay lift outputs, attitude and altitude from takeoff and to compare parameters, "
@@ -884,10 +906,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         with ui.row().classes("w-full items-end gap-3"):
                             compare_path = ui.input("File path on this computer", placeholder="~/Downloads/00000017.BIN").props("dark outlined dense").classes("grow min-w-0")
                             compare_flight = ui.number("Flight in log (0 = last)", value=0, min=0, max=50, step=1).props("dark outlined dense").classes("w-48")
-                            compare_button = ui.button("Compare", icon="compare_arrows")
+                            compare_button = ui.button("Compare", icon="compare_arrows", color=None).props("flat no-caps").classes("fd-quiet-button")
                         compare_upload = ui.upload(label="…or upload a .BIN / .param file", auto_upload=True,
                                                    max_file_size=600_000_000).props("dark flat bordered accept=.bin,.BIN,.param,.parm,.params,.txt").classes("w-full")
-                        compare_status = ui.label("").classes("text-sm text-sky-100")
+                        compare_status = ui.label("").classes("text-sm")
                         with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 w-full gap-3"):
                             from .visible_plotly import VisiblePlotly
                             compare_plots = {name: VisiblePlotly({"data": [], "layout": {}}).classes("w-full") for name in ("lift", "attitude", "altitude")}
@@ -902,22 +924,30 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         compare_table.set_visibility(False)
                     with ui.tab_panel(model_tab).classes("p-4 gap-3"):
                         ui.label("Simulator & data versions").classes("font-semibold")
-                        aircraft_readout = ui.label("").classes("fd-muted text-sm break-all")
+                        aircraft_readout = DeferredText(ui.label("").classes("fd-muted text-sm break-all"))
+                        deferred.append(aircraft_readout)
                         ui.separator()
                         with ui.row().classes("items-center gap-1"):
                             ui.label("Aircraft & model assumptions").classes("font-semibold")
                             mode_limits = info_note(ui, "Aircraft model information")
-                        mode_scope = ui.label("").classes("text-sm text-slate-300")
-                        cg_readout = ui.label("").classes("text-sm font-mono text-slate-300")
-                        trim_readout = ui.label("").classes("text-sm text-sky-100")
+                        mode_scope = ui.label("").classes("text-sm fd-body-text")
+                        cg_readout = ui.label("").classes("text-sm fd-num fd-body-text")
+                        trim_readout = ui.label("").classes("text-sm")
                         with ui.row().classes("items-center gap-1"):
-                            ui.label("Control travel & measured coverage").classes("text-sm text-slate-300")
+                            ui.label("Control travel & measured coverage").classes("text-sm fd-body-text")
                             travel_readout = info_note(ui, "Control coverage information")
-                        aero_readout = ui.label("").classes("text-sm font-mono text-slate-300")
+                        aero_readout = ui.label("").classes("text-sm fd-num fd-body-text")
                         ui.separator()
                         ui.label("Run information").classes("font-semibold")
-                        connection = ui.label("Firmware not running").classes("font-mono text-xs text-slate-300")
+                        connection = ui.label("Firmware not running").classes("fd-num text-xs fd-body-text")
                         run_label = ui.label("").classes("fd-muted text-xs break-all")
+        # Session status in the header (or the flight line when embedded), separate from the flight phase.
+        if shell is not None:
+            with shell["side"]:
+                status = ui.label("READY").classes("fd-session-status").props('role="status"')
+        else:
+            with flight_panel:
+                status = ui.label("READY").classes("fd-session-status").props('role="status"')
 
         launch_pending = [False]
 
@@ -928,6 +958,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             launch_pending[0] = True
             launch_started[0] = time.monotonic()
             refresh()
+            # The introduction and plan fold away; bring the flight line, Stop and the aircraft into view
+            # (the Start button may have been far down the page, particularly on phones).
+            ui.run_javascript("requestAnimationFrame(() => window.scrollTo({top: 0}))")
             refresh_timer.interval = .1
             try:
                 await asyncio.to_thread(manager.start_configured, selected_setup())
@@ -1109,33 +1142,57 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         fly_stamp = [(None,), 0., None]  # strip: (run, row time, manifest missing), wall time, failure flag
         fly_hardware = [None]
         flying_layout = [None]
+        seen_active = set()
+        seeded = [None]
+        mode_title_shown = [None]
+        status_shown = [None]
 
         alert_state = [None]
+        model_open = [False]
 
-        def show_alerts(alerts):
-            """Critical, operational and model-coverage alerts; nothing is dropped or downgraded."""
-            if alert_state[0] == alerts:
+        def show_alerts(alerts, flying):
+            """Critical, operational and model-coverage alerts; nothing is dropped or downgraded.
+
+            Critical alerts stay visible as their own line; model notes merge into one line whose
+            details open on demand. With nothing to report during a flight the line says so.
+            """
+            state = (alerts, flying)
+            if alert_state[0] == state:
                 return
-            alert_state[0] = alerts
+            alert_state[0] = state
             prefix = "Recorded · " if alerts["recorded"] else ""
             critical_alert.text = " · ".join(alerts["critical"])
             critical_alert.set_visibility(bool(alerts["critical"]))
             operational_alert.text = prefix + " · ".join(alerts["operational"]) if alerts["operational"] else ""
             operational_alert.set_visibility(bool(alerts["operational"]))
-            model_alert.set_visibility(bool(alerts["model"]))
-            if alerts["model"]:
-                count = len(alerts["model"])
-                summary = alerts["model_summary"].replace('"', "'")
-                model_alert.props(f'label="{prefix}Model coverage · {summary}" '
-                                  f'caption="{count} model note{"s" if count != 1 else ""}"')
+            count = len(alerts["model"])
+            model_line.text = (f"{prefix}{alerts['model_summary']}" if count else "")
+            model_line.set_visibility(bool(count))
+            model_toggle.set_visibility(bool(count))
+            model_toggle.text = f"Model notes · {count}" if count else "Model notes"
+            if count:
                 model_details.text = "\n".join(alerts["model"]) + ("\nRecorded during this flight; these notes describe the "
-                                                                    "simulation model, not the aircraft." if alerts["recorded"] else
-                                                                    "\nThese notes describe the simulation model's data coverage, not an aircraft fault.")
+                                                                   "simulation model, not the aircraft." if alerts["recorded"] else
+                                                                   "\nThese notes describe the simulation model's data coverage, not an aircraft fault.")
+            else:
+                set_model_open(False)
+            quiet = flying and not (alerts["critical"] or alerts["operational"] or count)
+            notice_quiet.text = "No flight alerts · control inputs within measured model coverage" if quiet else ""
+            notice_quiet.set_visibility(quiet)
+            level = "critical" if alerts["critical"] else "warn" if alerts["operational"] or count else "quiet"
+            notice.classes(replace=f"fd-notice w-full fd-notice-{level}")
+            notice.set_visibility(bool(alerts["critical"] or alerts["operational"] or count or quiet))
+
+        def set_model_open(value):
+            model_open[0] = value
+            model_panel.set_visibility(value)
+            model_toggle.props(f'aria-expanded="{str(value).lower()}" icon-right="{"expand_more" if value else "chevron_right"}"')
+        model_toggle.on_click(lambda: set_model_open(not model_open[0]))
 
         show_plan = [False]
 
         def set_plan_open(value):
-            """While a flight is shown the plan is folded into the flight bar's Plan button."""
+            """While a flight is shown the plan is folded into the flight line's Plan button."""
             show_plan[0] = value
             workspace.classes(add="fd-show-plan" if value else "", remove="" if value else "fd-show-plan")
             plan_toggle.props(f'aria-expanded="{str(value).lower()}"')
@@ -1145,14 +1202,50 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         plan_toggle.on_click(lambda: set_plan_open(not show_plan[0]))
         plan_again.on_click(lambda: set_plan_open(True))
 
+        # Flight Deck views: the flight (default), engineering values and plots. The header
+        # buttons switch them in place; ?view= in the address keeps the choice on reload.
+        view_mode = ["flight"]
+        requested_view = ui.context.client.request.query_params.get("view", "flight")
+
+        def set_view(name, push=True):
+            name = name if name in ("flight", "engineering", "plots") else "flight"
+            view_mode[0] = name
+            workspace.classes(remove="fd-view-flight fd-view-engineering fd-view-plots", add=f"fd-view-{name}")
+            for key, button in (shell or {}).get("views", {}).items():
+                if key == name:
+                    button.props('aria-current="page"')
+                    button.classes(add="fd-nav-active")
+                else:
+                    button.props(remove="aria-current")
+                    button.classes(remove="fd-nav-active")
+            if push and not embedded:
+                ui.run_javascript("history.replaceState(null, '', " + ("'/'" if name == "flight" else f"'/?view={name}'") + ")")
+            if name == "plots" and not plots:
+                from .visible_plotly import VisiblePlotly
+                with plots_panel:
+                    # Empty plots; refresh() fills them while the view is open.
+                    plots.update({key: VisiblePlotly(figure).classes("w-full fd-plot")
+                                  for key, figure in sitl_figures({"history": []}, fast=True).items()})
+                    plots["Doublet input"].set_visibility(False)
+                last_plot[0] = None
+            fly_stamp[0] = (None,)  # rebuild the panels for the new view at once
+            refresh()
+        for key, button in (shell or {}).get("views", {}).items():
+            button.on_click(lambda _, key=key: set_view(key))
+
         def update_fly(view, displayed_aircraft, historical):
-            """Fly stage: numeric viewer and horizon samples, propulsion strip, hardware note."""
-            if view.get("run_id") != fly_run[0]:
+            """Fly views: viewer, instruments and tables from numbers; engineering text when shown."""
+            new_run = view.get("run_id") != fly_run[0]
+            if new_run:
                 fly_run[0] = view.get("run_id")
                 fly_run[1] += 1
             aircraft_data = (view.get("manifest") or {}).get("aircraft") or displayed_aircraft
             viewer.show(fly_sample(view, fly_run[1]), viewer_config(aircraft_data))
-            fdm_display.show(horizon_attitude(view))
+            seed = None
+            if seeded[0] != fly_run[1]:
+                seeded[0] = fly_run[1]
+                seed = instrument_seed(view, fly_run[1])
+            instruments.show(instrument_sample(view, fly_run[1]), seed)
             plan_toggle.set_visibility(not historical)
             history_mini.set_visibility(historical)
             flying = bool(view.get("run_id")) or bool(view.get("active")) or launch_pending[0]
@@ -1163,54 +1256,47 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if fly_hardware[0] != hardware:
                 fly_hardware[0] = hardware
                 hardware_note.text = " · ".join(hardware["lines"]) + ". " + hardware["visual"] + (" " + hardware["note"] if hardware["note"] else "")
-                model_scope.text = "PT1.5 · visual model" + {"match": " · matches simulated hardware",
-                                                             "differs": " · simulated hardware differs",
-                                                             "conflict": " · hardware metadata conflicts",
-                                                             "insufficient": " · simulated hardware not fully recorded"}[hardware["status"]]
+                model_scope.text = "PT1.5 visual model" + {"match": " · matches simulated hardware",
+                                                           "differs": " · simulated hardware differs",
+                                                           "conflict": " · hardware metadata conflicts",
+                                                           "insufficient": " · simulated hardware not fully recorded"}[hardware["status"]]
                 flagged = hardware["status"] != "match"
                 model_scope.classes(add="fd-scope-differs" if flagged else "", remove="" if flagged else "fd-scope-differs")
             row = view.get("truth")
             estimate = view.get("estimate")
-            truth_readout.text = ("Firmware estimate: " + (f"roll {estimate['roll_deg']:+.1f}° · pitch {estimate['pitch_deg']:+.1f}° · "
-                                                           f"heading {estimate['heading_deg'] % 360:.0f}°" if estimate else "—")
-                                  + (" · recorded" if historical and estimate else ""))
-            stamp = (view.get("run_id"), None if row is None else row.get("time_s"), view.get("manifest") is None)
-            # Strip text is read, not watched: at most 4 updates a second during a live flight.
-            # The 3D view and horizon above keep the full sample rate.
+            stamp = (view.get("run_id"), None if row is None else row.get("time_s"), view.get("manifest") is None, view_mode[0])
+            # Table and engineering text are read, not watched: at most 4 updates a second during
+            # a live flight. The 3D view and instruments above keep the full sample rate.
             now = time.monotonic()
-            if fly_stamp[0] == stamp or (view.get("active") and stamp[:1] == fly_stamp[0][:1] and now - fly_stamp[1] < .25
-                                         and (row or {}).get("failure_active") == fly_stamp[2]):
+            if fly_stamp[0] == stamp or (view.get("active") and stamp[:1] == fly_stamp[0][:1] and stamp[3:] == fly_stamp[0][3:]
+                                         and now - fly_stamp[1] < .25 and (row or {}).get("failure_active") == fly_stamp[2]):
                 return
             fly_stamp[:] = [stamp, now, (row or {}).get("failure_active")]
-            readout = propulsion_readout(view)
-            lift_absent.set_visibility(row is not None and all(item["state"] == "absent" for item in readout["lift"]))
-            lift_grid.set_visibility(not lift_absent.visible)
-            for (cell, title, command_text, detail_text, estimate_text), item in zip(lift_cells, readout["lift"]):
-                title.text = item["short"]
-                failed = item["state"] == "failed"
-                command_text.text = item["command"] + (" · cut" if failed else "")
-                detail_text.text = item["pwm"] if item["pwm"] in ("—", "No PWM signal") else "PWM " + item["pwm"]
-                estimate_text.text = "" if item["thrust"] == "—" else f"{item['thrust']} · {item['rpm']} rpm est."
-                cell.classes(add="fd-motor-failed" if failed else "", remove="" if failed else "fd-motor-failed")
-            pusher = readout["pusher"]
-            failed = pusher["state"] == "failed"
-            pusher_command.text = pusher["command"] + (" · cut" if failed else "")
-            pusher_detail.text = pusher["pwm"] if pusher["pwm"] in ("—", "No PWM signal") else "PWM " + pusher["pwm"]
-            pusher_estimate.text = (" · ".join(v for v in (pusher["thrust"], pusher["current"]) if v != "—") + " est."
-                                    if pusher["thrust"] != "—" or pusher["current"] != "—" else "")
-            pusher_cell.classes(add="fd-motor-failed" if failed else "", remove="" if failed else "fd-motor-failed")
-            for key, label in surface_readouts.items():
-                label.text = readout["surfaces"][key]
+            tables.show(panel_data(view))
+            if view_mode[0] == "engineering":
+                values = engineering_values(view)
+                for key, label in engineering_readouts.items():
+                    label.text = values[key]
+                    # Units follow numbers only ("not recorded", "within measured data" have none).
+                    engineering_units[key].set_visibility(values[key][:1] in "-0123456789")
+                truth_readout.text = ("Firmware estimate: " + (f"roll {estimate['roll_deg']:+.1f}° · pitch {estimate['pitch_deg']:+.1f}° · "
+                                                               f"heading {estimate['heading_deg'] % 360:.0f}°" if estimate else "—")
+                                      + (" · recorded" if historical and estimate else ""))
 
         def show_details(tab):
             detail_tabs.set_value(tab)
             ui.run_javascript("document.querySelector('.fd-detail-tabs')?.scrollIntoView({behavior: 'smooth', block: 'start'})")
-        plots_link.on_click(lambda: show_details(plots_tab))
-        report_link.on_click(lambda: show_details(overview_tab))
         pace = SimulationPace()
 
         def refresh():
-            view = manager.snapshot(include_history=False)
+            try:
+                refresh_view()
+            finally:
+                for item in deferred:
+                    item.flush()
+
+        def refresh_view():
+            view = settle_view(manager.snapshot(include_history=False))
             active = view["active"]
             spectating = bool(view.get("spectating"))
             queued = bool(view.get("queue_position"))
@@ -1275,7 +1361,11 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 plan_summary.text = "Check the flight settings below."
             setup_error.set_visibility(bool(setup_error.text))
             start.set_enabled(not locked and not setup_error.text)
-            stop.text = "Leave queue" if queued and not own_active else "Stop flight"
+            start_short.set_enabled(not locked and not setup_error.text)
+            start_short.set_visibility(not active and not queued and not spectating)
+            start_short.text = "Starting…" if activity else "Start"
+            stop.text = "Leave queue" if queued and not own_active else "Stop"
+            stop.props(f'aria-label="{"Leave the queue" if queued and not own_active else "Stop flight"}"')
             stop.set_enabled(own_active or queued)
             stop.set_visibility(own_active or queued)
             for field in (aircraft, initial_point, maneuver, duration, altitude, cg_case, transition_parameters,
@@ -1336,7 +1426,6 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             options = manager.completed_runs()
             if options != recording.options:
                 recording.set_options(options)
-            status.text = view["status"]
             manifest = view.get("manifest") or {}
             displayed_aircraft = manifest.get("aircraft") or current_models[aircraft.value]
             firmware_text, model_text = recording_versions(manifest)
@@ -1401,7 +1490,11 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             historical = not active and view.get("run_id") is not None
             plan_again.set_visibility(historical)
             mode_name = view.get("mode_name")
-            current_mode.text = (f"{MODE_LABELS.get(view.get('mode'), 'Flight mode')} · {mode_name}" if mode_name else "Flight mode: awaiting firmware")
+            current_mode.text = mode_name if mode_name else "Mode —"
+            mode_title = f"{MODE_LABELS.get(view.get('mode'), 'Flight mode')} · {mode_name}" if mode_name else "Flight mode: awaiting firmware"
+            if mode_title_shown[0] != mode_title:
+                mode_title_shown[0] = mode_title
+                current_mode.props(f'title="{mode_title}"')
             arm_state.text, arm_tone = arming_badge(view)
             arm_state.classes(replace=f"fd-arm-badge fd-arm-{arm_tone}")
             command = view.get("command") or {}
@@ -1424,7 +1517,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                  "Calibrating and arming — mode controls unlock when ready." if active else
                                  "Motors cannot arm until a flight is started.")
             stale = view.get("stale_mavlink") or view.get("stale_truth")
-            link_status.text = "Connection: recorded" if historical else "Connection: waiting" if active and view.get("truth") is None else "Connection: stale" if active and stale else "Connection: live" if active else "Connection: offline"
+            link_status.text = "Recorded" if historical else "Link closing" if view.get("finishing") else "Link waiting" if active and (view.get("truth") is None or view.get("awaiting_firmware")) else "Link stale" if active and stale else "Link live" if active else "Offline"
             health = view.get("health") or {}
             fix, satellites = health.get("gps_fix"), health.get("satellites")
             gps_status.text = "GPS: " + ("unknown" if fix is None else f"{'3D fix' if fix >= 3 else 'no 3D fix'} · {satellites if satellites is not None else '—'} satellites")
@@ -1434,7 +1527,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             faults = health.get("sensor_faults", [])
             system_status.text = "Checks: " + (", ".join(faults) if faults else "healthy" if health.get("system_known") else "pending")
             system_status.classes(replace="text-amber-200" if faults else "text-slate-300")
-            link_status.classes(replace="text-red-300" if active and stale else "text-slate-300")
+            # A saved recording already says so beside the flight time; no link state to show.
+            link_status.classes(replace="fd-line-link " + ("fd-link-recorded" if historical else "fd-link-stale" if active and stale else
+                                                           "fd-link-live" if active and view.get("truth") is not None else "fd-link-idle"))
             voltage, remaining = health.get("battery_v"), health.get("battery_pct")
             battery_status.text = "Battery (sim): " + ("unknown" if voltage is None else f"{voltage:.1f} V") + ("" if remaining is None else f" · {remaining}%")
             battery_status.set_visibility(voltage is not None)
@@ -1445,9 +1540,11 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 title = "Watching another visitor's flight · " + title.replace("your flight", "the flight")
                 step_index = 0
             flight_title.text, flight_detail.text = title, detail
-            readiness_panel.set_visibility(bool(view.get("run_id")) or active)
+            # Readiness during startup and in the Engineering view (failed checks also reach Messages).
+            readiness_panel.set_visibility(bool(view.get("run_id") or active) and (bool(activity) or view_mode[0] == "engineering"))
             flight_panel.classes(remove="fd-result-neutral fd-result-success fd-result-error fd-result-warning", add=f"fd-result-{tone}")
-            flight_panel.set_visibility(bool(view.get("run_id")) or active or launch_pending[0])
+            flight_name.text = maneuver.options.get(maneuver.value, "") if isinstance(maneuver.options, dict) else ""
+            aircraft_tag.text = displayed_aircraft.get("label", "PT1.5").split(" ")[0] if displayed_aircraft.get("id") == "pt15" else "Reference"
             # Own live flights are labelled in the 3D view; the bar names only other scopes.
             display_scope.text = ("WATCHING · READ-ONLY" if spectating else "SAVED RECORDING" if historical
                                   else "" if active else "FLIGHT STATUS")
@@ -1458,7 +1555,16 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     step.props('aria-current="step"')
                 else:
                     step.props(remove="aria-current")
-            status.text = ("SAVED RECORDING" if historical else "NEEDS ATTENTION" if view.get("error") else "STARTING" if activity else "FLYING" if active else "READY")
+            if active and view.get("run_id"):
+                seen_active.add(view["run_id"])
+            state_label, state_tone = session_state(view, launching=launch_pending[0], queued=queued, spectating=spectating,
+                                                    seen_active=view.get("run_id") in seen_active)
+            if status_shown[0] != (state_label, state_tone):
+                status_shown[0] = (state_label, state_tone)
+                status.text = state_label
+                status.classes(replace=f"fd-session-status fd-state-{state_tone}")
+            source_label.text = ("SITL · watching another visitor's flight, read-only" if spectating else
+                                 "SITL · recording" if historical else "SITL · live" if active else "SITL")
             recorded_setup = view.get("flight_setup") or {}
             target_time = recorded_setup.get("duration_s") or manifest.get("scenario_options", {}).get("duration_s")
             flight_time = view.get("free_time_s")
@@ -1466,7 +1572,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             flight_progress.set_visibility(timed)
             flight_duration.set_visibility(timed)
             if timed:
-                flight_progress.value = min(1, max(0, flight_time/target_time))
+                # Half-percent steps: the bar looks the same and is sent a few times a second, not ten.
+                flight_progress.value = round(min(1, max(0, flight_time/target_time))*200)/200
                 flight_duration.text = f"{flight_time:.1f} / {target_time:g} s"
             overview_context.text = detail
             transition_run = manifest.get("test_kind") == "quad_transition"
@@ -1508,7 +1615,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             else:
                 travel_readout.text = (f"Assumed surface travel ±{30 if prototype_setup else 20}° · linear extrapolation · uncalibrated. "
                                        + control_coverage_text(displayed_aircraft))
-            show_alerts(flight_alerts(view))
+            show_alerts(flight_alerts(view), bool(view.get("run_id")) or active)
             if row is None:
                 progress.text = activity["title"] if activity else "Select a flight test to begin."
                 connection.text = "Waiting for firmware" if active else "Firmware not running"
@@ -1554,7 +1661,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             else:
                 report.text = ""
             # Display updates only; no physics or MAVLink calls from a browser timer.
-            if detail_tabs.value in (plots_tab, "Flight plots"):
+            if view_mode[0] == "plots" and plots:
                 fresh = refreshed_figures(manager, figure_cache, view, last_plot[0])
                 if fresh is not None:
                     last_plot[0], figures = fresh
@@ -1577,7 +1684,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         transition_parameters.on_value_change(lambda: refresh())
         for field in (wind_speed, wind_from, gust, failure, failure_time):
             field.on_value_change(lambda: refresh())
-        refresh()
+        set_view(requested_view, push=False)
         # The passive observer publishes at 10 Hz. Hidden plots are not rebuilt,
         # and an unchanged attitude sample is not sent to the browser again.
         detail_tabs.on_value_change(lambda: refresh())

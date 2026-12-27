@@ -136,3 +136,44 @@ def test_speeds_without_state_are_unavailable():
     from spearhead.gui.flight_values import speed_values
     assert speed_values(None) == {"true_airspeed": None, "groundspeed": None, "inertial_speed": None}
     assert speed_values({"state": [0]*6 + [float("nan")]*6, "true_airspeed_m_s": 0.})["true_airspeed"] == 0.
+
+
+def test_planned_end_of_flight_is_not_reported_as_a_lost_connection():
+    from spearhead.gui.flight_values import flight_alerts, flight_finishing, settle_view
+    from spearhead.gui.fly_view import motion_state
+    from spearhead.gui.sitl_page import session_state
+    row = {"hold": False, "state": [0.]*12, "control": {}}
+    running = {"active": True, "status": "FREE FLIGHT", "run_id": "r", "truth": row, "mode": 5,
+               "flight_setup": {"duration_s": 60}, "stale_truth": True, "stale_mavlink": True}
+    # Mid-flight silence is a fault: critical alerts and STALE.
+    mid = settle_view({**running, "free_time_s": 30.})
+    assert not flight_finishing(mid) and mid["stale_truth"] and mid["stale_mavlink"]
+    assert flight_alerts(mid)["critical"] == ["FDM connection stale", "MAVLink connection stale"]
+    assert session_state(mid) == ("STALE", "critical")
+    # At the planned duration the runner stops the simulator and saves the recording.
+    end = {**running, "free_time_s": 60.}
+    settled = settle_view(end)
+    assert settled is not end and end["stale_truth"]                 # the snapshot itself is untouched
+    assert settled["finishing"] and flight_alerts(settled)["critical"] == []
+    assert session_state(settled) == ("FINISHING", "warn") and motion_state(settled) == "recorded"
+    assert flight_values_status(settled) == ("FLIGHT COMPLETE · SAVING", False)
+    # The duration can also come from the manifest; no duration means no planned end.
+    assert flight_finishing({**running, "flight_setup": None, "free_time_s": 45.,
+                             "manifest": {"scenario_options": {"duration_s": 45}}})
+    assert not flight_finishing({**running, "flight_setup": None, "free_time_s": 999.})
+    assert not flight_finishing({**end, "active": False})
+
+
+def test_startup_before_the_first_heartbeat_is_starting_not_stale():
+    from spearhead.gui.flight_values import flight_alerts, settle_view
+    from spearhead.gui.sitl_page import session_state
+    held = {"active": True, "status": "BOOTSTRAP HOLD", "run_id": "r", "truth": {"hold": True, "state": [0.]*12},
+            "mode": None, "stale_truth": False, "stale_mavlink": True, "free_time_s": None}
+    settled = settle_view(held)
+    assert settled["awaiting_firmware"] and flight_alerts(settled)["critical"] == []
+    assert session_state(settled) == ("HELD", "warn")
+    # Once the firmware has spoken, its silence is reported again.
+    spoken = settle_view({**held, "mode": 17})
+    assert flight_alerts(spoken)["critical"] == ["MAVLink connection stale"] and session_state(spoken) == ("STALE", "critical")
+    # The FDM stream is never excused during startup.
+    assert flight_alerts(settle_view({**held, "stale_truth": True}))["critical"] == ["FDM connection stale"]
