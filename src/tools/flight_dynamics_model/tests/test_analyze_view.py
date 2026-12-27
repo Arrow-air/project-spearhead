@@ -123,18 +123,104 @@ console.log(JSON.stringify({range: v.rangeOf([{t: [0, null, 2, 9], y: [1, null, 
 
 def test_overlay_rules_and_presets_never_substitute(tmp_path):
     result = run_js(tmp_path, """
-const catalog = {"FDM.Roll": {unit: "°", source: "FDM"}, "ATT.Roll": {unit: "°", source: "DataFlash"},
-                 "RCOU.C3": {unit: "µs", source: "DataFlash"}, "ATT.DesRoll": {unit: "°", source: "DataFlash"},
-                 "ATT.Pitch": {unit: "°", source: "DataFlash"}, "ATT.DesPitch": {unit: "°", source: "DataFlash"},
-                 "FDM.Pitch": {unit: "°", source: "FDM"}, "FDM.Roll rate": {unit: "°/s", source: "FDM"}};
-const a = [[]]; let sel = 0;
-for (const s of ["FDM.Roll", "ATT.Roll", "RCOU.C3"]) sel = v.placeSignal(a, sel, s, catalog, true);
-const b = [[]]; sel = 0;
-for (const s of ["FDM.Roll", "ATT.Roll"]) sel = v.placeSignal(b, sel, s, catalog, false);
-console.log(JSON.stringify({aligned: a, unaligned: b, presets: v.availablePresets(catalog),
+const F = (unit, base = "fdm", overlay = "confirmed") => ({unit, time_base: base, overlay});
+const verified = {"FDM.Roll": F("°"), "ATT.Roll": F("°"), "RCOU.C3": F("µs"), "ATT.DesRoll": F("°"), "ATT.Pitch": F("°"),
+                  "ATT.DesPitch": F("°"), "FDM.Pitch": F("°"), "FDM.Roll rate": F("°/s")};
+const unverified = Object.fromEntries(Object.entries(verified).map(([k, f]) => [k, k.startsWith("FDM") ? f : F(f.unit, "log:00000001.BIN")]));
+const place = (cat, names) => { const p = [[]]; let sel = 0; for (const n of names) sel = v.placeSignal(p, sel, n, cat); return p; };
+console.log(JSON.stringify({aligned: place(verified, ["FDM.Roll", "ATT.Roll", "RCOU.C3"]),
+  unaligned: place(unverified, ["FDM.Roll", "ATT.Roll", "ATT.DesRoll"]),
+  presets: v.availablePresets(verified),
+  presetVerified: v.presetPanes(v.PRESETS["Attitude tracking"], verified),
+  presetUnverified: v.presetPanes(v.PRESETS["Attitude tracking"], unverified),
+  linked: [v.linkedToFdm(["FDM.Roll", "ATT.Roll"], verified), v.linkedToFdm(["FDM.Roll", "ATT.Roll"], unverified)],
   range: v.rangeOf([{t: [0, null, 2, 9], y: [1, null, -3, 50]}], 0, 5)}));
 """)
     assert result["aligned"] == [["FDM.Roll", "ATT.Roll"], ["RCOU.C3"]]        # different unit: new plot
-    assert result["unaligned"] == [["FDM.Roll"], ["ATT.Roll"]]                  # unverified clock: not overlaid
+    assert result["unaligned"] == [["FDM.Roll"], ["ATT.Roll", "ATT.DesRoll"]]   # unverified clock: own plot
     assert result["presets"] == ["Attitude tracking"]                           # no RATE: no Rate tracking
+    assert result["presetVerified"] == [["ATT.DesRoll", "ATT.Roll", "FDM.Roll"], ["ATT.DesPitch", "ATT.Pitch", "FDM.Pitch"]]
+    assert result["presetUnverified"] == [["ATT.DesRoll", "ATT.Roll"], ["FDM.Roll"], ["ATT.DesPitch", "ATT.Pitch"], ["FDM.Pitch"]]
+    assert result["linked"] == [True, False]                                    # View A in Fly only on the FDM clock
     assert result["range"] == [-3, 1]
+
+
+def test_time_bases_and_unit_classes_never_mix(tmp_path):
+    result = run_js(tmp_path, """
+const F = (unit, base, overlay = "confirmed") => ({unit, time_base: base, overlay});
+const cat = {"a:ATT.Roll": F("°", "log:a.BIN"), "b:ATT.Roll": F("°", "log:b.BIN"), "b:ATT.Pitch": F("°", "log:b.BIN"),
+             "RATE.R": F("°/s", "fdm", "unspecified"), "RATE.RDes": F("°/s", "fdm", "unspecified"),
+             "FDM.Roll rate": F("°/s", "fdm"), "NOFM.V": F("", "fdm", null), "NOFM.W": F("", "fdm", null)};
+const place = (names) => { const p = [[]]; let sel = 0; for (const n of names) sel = v.placeSignal(p, sel, n, cat); return p; };
+console.log(JSON.stringify({logs: place(["a:ATT.Roll", "b:ATT.Roll", "b:ATT.Pitch"]),
+  rate: place(["RATE.RDes", "RATE.R", "FDM.Roll rate"]), unknown: place(["NOFM.V", "NOFM.W"])}));
+""")
+    assert result["logs"] == [["a:ATT.Roll"], ["b:ATT.Roll", "b:ATT.Pitch"]]    # two unverified logs: two clocks
+    assert result["rate"] == [["RATE.RDes", "RATE.R"], ["FDM.Roll rate"]]       # '?' multiplier only with '?'
+    assert result["unknown"] == [["NOFM.V"], ["NOFM.W"]]                        # no unit metadata: never overlaid
+
+
+# ------------------------------------------------------------------------------- signal limit
+
+def test_signal_requests_are_never_truncated():
+    from spearhead.gui import analyze_view
+    names = [f"FDM.{n}" for n in ra.FDM_NAMES]                   # 31 distinct FDM signals
+    limit = analyze_view.MAX_SIGNALS
+    assert analyze_view._signals(names[:limit - 1]) == names[:limit - 1]          # 23
+    assert analyze_view._signals(names[:limit]) == names[:limit]                  # 24
+    with pytest.raises(analyze_view.RequestError, match=f"{limit + 1} signals requested; at most {limit}"):
+        analyze_view._signals(names[:limit + 1])                                  # 25: refused, not cut to 24
+    assert analyze_view._signals(names[:limit] + names[:5]) == names[:limit]      # duplicates count once
+    for bad in ("FDM.TAS", [1], ["x" * 121], [""]):
+        with pytest.raises(analyze_view.RequestError):
+            analyze_view._signals(bad)
+    assert analyze_view._signals(None) is None
+
+
+def test_oversized_and_unknown_requests_are_refused_explicitly(tmp_path):
+    from spearhead.gui import analyze_view
+    directory, _ = write_recording(tmp_path / "run")
+    ra.build_stage(directory, "dataflash")
+
+    class Element:
+        def on(self, *args):
+            pass
+    controller = analyze_view.AnalyzeController(Element(), FakeManager(tmp_path), on_view_in_fly=None)
+    names = [f"FDM.{n}" for n in ra.FDM_NAMES][:analyze_view.MAX_SIGNALS + 1]
+    assert "FDM.Pusher current" in names
+    for kind in ("plot", "stats", "csv"):
+        with pytest.raises(analyze_view.RequestError):
+            controller.query(kind, directory, {"signals": names, "a": 0, "b": 1, "left": 0, "right": 1})
+    ok = controller.query("stats", directory, {"signals": names[:-1], "a": 0, "b": 1})
+    assert len(ok["stats"]) == analyze_view.MAX_SIGNALS
+    with pytest.raises(analyze_view.RequestError, match="not in this recording"):
+        controller.query("csv", directory, {"signals": ["FDM.TAS", "NOPE.X"], "a": 0, "b": 1})
+    catalog = controller.query("catalog", directory, {})
+    assert catalog["max_signals"] == analyze_view.MAX_SIGNALS and catalog["max_per_plot"] == analyze_view.MAX_PER_PLOT
+
+
+def test_errors_shown_to_visitors_carry_no_paths(tmp_path, capsys):
+    import asyncio
+    from spearhead.gui import analyze_view
+    directory, _ = write_recording(tmp_path / "run")
+    (directory / "truth.jsonl").unlink()                       # the FDM stage cannot be built
+    replies = []
+
+    class Element:
+        def on(self, *args):
+            pass
+
+        def run_method(self, name, rid, kind, payload):
+            replies.append(payload)
+    controller = analyze_view.AnalyzeController(Element(), FakeManager(tmp_path), on_view_in_fly=None)
+
+    class Event:
+        args = {"id": 1, "kind": "overview", "run": "run"}
+    asyncio.run(controller.handle(Event()))
+    error = replies[-1]["error"]
+    assert "no FDM truth" in error and str(tmp_path) not in error and "Traceback" not in error
+    (directory / "truth.jsonl").mkdir()                        # an OS error inside the worker
+    asyncio.run(controller.handle(Event()))
+    error = replies[-1]["error"]
+    assert error == "Analysis unavailable: Indexing this recording failed." and str(tmp_path) not in error
+    assert "IsADirectoryError" in capsys.readouterr().err         # the details reach the server log

@@ -35,6 +35,9 @@
 .fa-on { background: #163235 !important; color: var(--fd-accent) !important; border-color: #2b585b !important; }
 .fa-primary.fa-primary { background: var(--fd-accent); color: #082026; font-weight: 650; border-color: var(--fd-accent); }
 .fa-note { line-height: 1.55; margin-top: 10px; }
+.fa-warn { margin: 8px 0 0; padding: 6px 10px; border-radius: 6px; border: 1px solid #806235; background: #2a2114; color: #f4cc87; font-size: 12px; }
+.fa-clock { font-size: 11px; color: #f4cc87; border: 1px dashed #806235; border-radius: 10px; padding: 1px 8px; }
+.fa-at-limit { color: #f4cc87; }
 .fa-note summary { cursor: pointer; font-size: 12px; color: #a9bccd; }
 .fa-note[open] summary { margin-bottom: 4px; }
 

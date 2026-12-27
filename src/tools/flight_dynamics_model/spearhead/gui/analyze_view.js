@@ -20,7 +20,9 @@ const PRESETS = {
   "Pusher": [["FDM.Pusher current"], ["FDM.Pusher thrust"], ["RCOU.C3"]],
   "Aerodynamics": [["FDM.Angle of attack", "FDM.Sideslip"], ["FDM.TAS"]],
 };
+// Defaults only; the server publishes its own limits with the catalog (max_signals, max_per_plot).
 const MAX_PER_PLOT = 6;
+const MAX_SIGNALS = 24;
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -64,17 +66,36 @@ function rangeOf(series, left, right) {
   }
   return lo === Infinity ? null : [lo, hi];
 }
-function placeSignal(panes, sel, signal, catalog, alignedOk) {
-  // Same unit and source rules as the prototype: a different unit, a full plot, or mixing FDM
-  // and DataFlash without a verified clock alignment opens a new plot instead of overlaying.
+function canOverlay(a, b) {
+  // One plot holds one unit on one time base: the FDM clock (FDM and verified logs) or a single
+  // log's own unverified clock. Fields whose unit metadata is incomplete overlay with nothing, and
+  // ArduPilot's unconfirmed ('?') multipliers only with each other.
+  return !!a && !!b && a.unit === b.unit && a.time_base === b.time_base && !!a.overlay && a.overlay === b.overlay;
+}
+function placeSignal(panes, sel, signal, catalog, maxPerPlot = MAX_PER_PLOT) {
   const info = catalog[signal];
   const pane = panes[sel] || [];
-  const first = pane.length ? catalog[pane[0]] : null;
-  const mixes = first && (first.source !== info.source) && !alignedOk;
   if (!pane.length) { panes[sel] = [signal]; return sel; }
-  if (pane.length >= MAX_PER_PLOT || first.unit !== info.unit || mixes) { panes.push([signal]); return panes.length - 1; }
+  if (pane.length >= maxPerPlot || !canOverlay(catalog[pane[0]], info)) { panes.push([signal]); return panes.length - 1; }
   pane.push(signal);
   return sel;
+}
+function presetPanes(preset, catalog, maxPerPlot = MAX_PER_PLOT) {
+  // A preset plot whose signals cannot share a unit and time base is split, never overlaid.
+  const panes = [];
+  for (const p of preset) {
+    let current = [];
+    for (const sig of p) {
+      if (current.length && (current.length >= maxPerPlot || !canOverlay(catalog[current[0]], catalog[sig]))) { panes.push(current); current = []; }
+      current.push(sig);
+    }
+    panes.push(current);
+  }
+  return panes;
+}
+function linkedToFdm(signals, catalog) {
+  // View A in Fly maps A to FDM time; every plotted signal must be on the FDM clock for that.
+  return signals.every((n) => (catalog[n] || {}).time_base === "fdm");
 }
 function availablePresets(catalog) {
   return Object.entries(PRESETS).filter(([, panes]) => panes.flat().every((s) => catalog[s])).map(([name]) => name);
@@ -131,6 +152,7 @@ export default {
       this.status(text);
     },
     status(text) { this.live.textContent = text; },
+    warn(text) { if (!this.ex) return; this.ex.warning.hidden = !text; this.ex.warning.textContent = text; if (text) this.status(text); },
     download(payload) {
       if (!payload.url) return;
       const a = el("a");
@@ -235,9 +257,10 @@ export default {
       const full = button("Full range", "fa-button", "Reset the time range"); full.onclick = () => this.zoom(this.window()[0], this.window()[1]);
       const left = button("◀", "fa-button", "Pan earlier"); left.onclick = () => this.pan(-.25);
       const right = button("▶", "fa-button", "Pan later"); right.onclick = () => this.pan(.25);
-      ex.fly = button("View A in Fly →", "fa-button fa-fly fa-push"); ex.fly.onclick = () => this.viewInFly(this.s.A);
+      ex.fly = button("View A in Fly →", "fa-button fa-fly fa-push"); ex.fly.onclick = () => this.viewInFly(this.s.A, true);
       tools.append(ex.preset, add, fit, full, left, right, ex.fly);
       work.appendChild(tools);
+      ex.warning = el("p", "fa-warn"); ex.warning.setAttribute("role", "status"); ex.warning.hidden = true; work.appendChild(ex.warning);
       ex.align = el("p", "fa-note fa-align"); work.appendChild(ex.align);
       ex.plots = el("div", "fa-plots"); work.appendChild(ex.plots);
       const cursor = el("div", "fa-row fa-cursor");
@@ -304,6 +327,10 @@ export default {
     updateFly() {
       const fly = (this.config || {}).fly || {};
       for (const b of [this.ov.fly, this.ex.fly]) { b.disabled = !fly.ok; b.title = fly.ok ? "Open this recording in Fly, frozen at this sample" : fly.reason || ""; }
+      if (fly.ok && this.s.catalog && !linkedToFdm(this.signals(), this.s.flat)) {
+        this.ex.fly.disabled = true;
+        this.ex.fly.title = "A plotted log's clock is not verified against FDM time, so A cannot be linked to Fly; remove its signals";
+      }
       this.ov.flyNote.textContent = fly.ok ? "" : fly.reason || "";
     },
     window() {
@@ -521,10 +548,12 @@ export default {
       this.ex.message.hidden = true;
       this.s.catalog = cat;
       const flat = {};
-      for (const g of cat.groups) for (const f of g.fields) flat[`${g.group}.${f.name}`] = { ...f, group: g.group, source: g.source, count: g.count };
+      for (const g of cat.groups) {
+        for (const f of g.fields) flat[`${g.group}.${f.name}`] = { ...f, group: g.group, source: g.source, count: g.count, time_base: g.time_base, log: g.log };
+      }
       this.s.flat = flat;
-      const log = (cat.logs || [])[0];
-      this.alignedOk = !!log && log.alignment && log.alignment.status === "verified";
+      this.maxSignals = cat.max_signals || MAX_SIGNALS;
+      this.maxPerPlot = cat.max_per_plot || MAX_PER_PLOT;
       const nLog = Object.values(flat).filter((f) => f.source === "DataFlash").length;
       const out = this.s.overview?.outcome || {};
       this.source.textContent = (nLog ? `DataFlash + FDM  ·  ${nLog} log fields` : "FDM only") + `  ·  ${out.label || ""}`;
@@ -532,9 +561,10 @@ export default {
       if (!cat.logs.length) notes.push("No DataFlash log in this recording: FDM signals only.");
       for (const l of cat.logs) {
         const a = l.alignment || {};
-        if (l.status === "unreadable") notes.push(`${l.file}: unreadable (${l.error}).`);
+        if (l.status === "unreadable" || l.status === "unsupported") notes.push(`${l.file}: ${l.status} (${l.error}).`);
         else notes.push(`${l.file}: ${l.records} records${l.truncated ? ", last record truncated" : ""}${l.skipped_bytes ? `, ${l.skipped_bytes} corrupt bytes skipped` : ""}; clock `
-          + (a.status === "verified" ? `aligned with FDM truth (SIM attitude, lag ${fmt(1000 * a.lag_s, 1)} ms, ${fmt(a.rms_deg, 3)}° RMS)` : `NOT aligned: ${a.reason || "unverified"} — DataFlash time is TimeUS − t0; FDM and DataFlash are not overlaid and View in Fly uses FDM time only`) + ".");
+          + (a.status === "verified" ? `verified against FDM truth (lag ${fmt(1000 * a.applied_lag_s, 1)} ms applied, identified by SIM ${Object.entries(a.channels || {}).filter(([, c]) => c.informative).map(([k]) => k).join(", ")}; attitude ${fmt(a.attitude_rms_deg, 4)}° RMS)`
+            : `NOT verified: ${a.reason || "unverified"}. Its signals stay on the log's own clock (TimeUS − t0, no lag applied), are not overlaid with FDM or other logs, and View A in Fly is off while they are plotted`) + ".");
       }
       if (cat.logs.length > 1) notes.push("Several logs: each is shown separately; none is merged or substituted.");
       this.ex.align.textContent = notes.join(" ");
@@ -545,6 +575,7 @@ export default {
         + "NaN excluded; circular signals (headings) use a circular mean and no RMS; state signals count changes. Plots keep each pixel's minimum and maximum and break at gaps; nothing is interpolated. "
         + "CSV exports native samples with full float precision (Python repr).";
       if (presets.length) this.applyPreset(presets[0]); else { this.s.panes = [["FDM.Roll"], ["FDM.Pitch"]]; this.renderPlots(); }
+      this.warn("");
       this.renderTree();
     },
     renderTree() {
@@ -567,36 +598,39 @@ export default {
           const f = flat[n], label = el("label"), box = el("input");
           box.type = "checkbox"; box.value = n; box.checked = selected.has(n);
           label.append(box, document.createTextNode(n.slice(g.group.length + 1)), el("small", "", f.unit + (f.kind === "state" ? " state" : f.kind === "circular" ? " circular" : "")));
-          label.title = `${n} · ${f.origin}${f.description ? " · " + f.description : ""}${f.unit_raw && f.unit_raw !== f.unit ? ` · log unit ${f.unit_raw}` : ""}${f.mult ? ` · FMTU multiplier ${f.mult} (not applied, as pymavlink)` : ""}`;
+          const units = f.scale ? ` · logged in ${f.pymavlink_unit}, shown ×${f.scale} in ${f.unit || f.unit_raw}` : f.unit_raw ? ` · log unit ${f.unit_raw}` : "";
+          const status = f.unit_status && !["ok", "dimensionless"].includes(f.unit_status) ? ` · unit ${f.unit_status}: kept as logged, not overlaid with other units` : "";
+          const clock = f.time_base && f.time_base !== "fdm" ? " · own log clock (not verified against FDM)" : "";
+          label.title = `${n} · ${f.origin}${f.description ? " · " + f.description : ""}${units}${status}${clock}`;
           d.appendChild(label);
         }
         nodes.push(d);
       }
       tree.replaceChildren(...(size ? nodes : [el("p", "", "No matching signals")]));
-      this.ex.count.textContent = `${size} ${size === 1 ? "field" : "fields"}`;
+      const chosen = this.signals().length, max = this.maxSignals || MAX_SIGNALS;
+      this.ex.count.textContent = `${size} ${size === 1 ? "field" : "fields"} · ${chosen}/${max} selected`;
+      this.ex.count.classList.toggle("fa-at-limit", chosen >= max);
     },
     toggleSignal(name, on) {
       if (!this.s.flat[name]) return;
       this.s.preset = ""; this.ex.preset.value = "";
       const pane = this.s.panes[this.s.sel] || (this.s.panes[this.s.sel] = []);
       if (!on) { this.s.panes.forEach((p) => { const i = p.indexOf(name); if (i >= 0) p.splice(i, 1); }); }
-      else if (!this.s.panes.flat().includes(name)) this.s.sel = placeSignal(this.s.panes, this.s.sel, name, this.s.flat, this.alignedOk);
+      else if (!this.s.panes.flat().includes(name)) {
+        const max = this.maxSignals || MAX_SIGNALS;
+        if (this.signals().length >= max) { this.warn(`At most ${max} signals at a time; remove one to add ${name}.`); this.renderTree(); return; }
+        this.s.sel = placeSignal(this.s.panes, this.s.sel, name, this.s.flat, this.maxPerPlot || MAX_PER_PLOT);
+      }
+      this.warn("");
       this.renderPlots();
     },
     applyPreset(name) {
       if (!PRESETS[name]) return;
+      const max = this.maxSignals || MAX_SIGNALS;
+      if (new Set(PRESETS[name].flat()).size > max) { this.warn(`${name} needs more than ${max} signals.`); this.ex.preset.value = this.s.preset; return; }
       this.s.preset = name; this.ex.preset.value = name;
-      const panes = [];
-      for (const p of PRESETS[name]) {
-        // A preset that would mix unaligned sources is split rather than overlaid.
-        let current = [];
-        for (const sig of p) {
-          if (current.length && !this.alignedOk && this.s.flat[current[0]].source !== this.s.flat[sig].source) { panes.push(current); current = []; }
-          current.push(sig);
-        }
-        panes.push(current);
-      }
-      this.s.panes = panes; this.s.sel = 0;
+      this.s.panes = presetPanes(PRESETS[name], this.s.flat, this.maxPerPlot || MAX_PER_PLOT); this.s.sel = 0;
+      this.warn("");
       this.renderPlots();
     },
     renderPlots() {
@@ -607,6 +641,12 @@ export default {
         const row = el("div", "fa-row");
         const pick = button(`Plot ${k + 1}`, "fa-chip", `Select plot ${k + 1} for new signals`); pick.onclick = () => { this.s.sel = k; this.renderPlots(); this.renderTree(); };
         row.appendChild(pick);
+        const base = (this.s.flat[pane[0]] || {}).time_base;
+        if (base && base !== "fdm") {
+          const clock = el("span", "fa-clock", `own clock: ${base.slice(4)} TimeUS − t0, not verified against FDM`);
+          clock.title = "This log's clock could not be verified against FDM time: no lag applied, not overlaid with FDM or other logs, not linked to Fly";
+          row.appendChild(clock);
+        }
         pane.forEach((n, i) => {
           const b = button(`━ ${n} ×`, "fa-chip", `Remove ${n}`); b.style.color = COLORS[i];
           b.onclick = () => { pane.splice(i, 1); this.s.preset = ""; this.renderPlots(); this.renderTree(); };
@@ -623,6 +663,7 @@ export default {
       }));
       this.renderTree();
       this.renderCursor();
+      this.updateFly();
       this.requestPlots();
       this.requestStats();
     },
@@ -691,7 +732,8 @@ export default {
       this.s.panes.forEach((pane, k) => pane.forEach((n, i) => {
         const s = st[n], tr = el("tr");
         const name = el("td", "", `${k + 1} · ${n} `); name.style.color = COLORS[i];
-        name.appendChild(el("small", "", (this.s.flat[n] || {}).unit || ""));
+        const info = this.s.flat[n] || {};
+        name.appendChild(el("small", "", (info.unit || "") + (info.time_base && info.time_base !== "fdm" ? " · own log clock" : "")));
         tr.appendChild(name);
         const cell = (v, title) => { const td = el("td", "", typeof v === "string" ? v : fmt(v)); if (title) td.title = title; return td; };
         const at = (p) => p ? cell(p.value, `${n} at ${fmt(p.time_s, 4)} s (source time ${p.source_time} ${p.source_unit})`) : cell("—", "no sample within tolerance");
@@ -727,14 +769,16 @@ export default {
         txt((this.s.flat[pane[0]] || {}).unit || "raw", 56, 11, "#99b3ce", "right");
         g.save(); g.beginPath(); g.rect(63, 0, W - 81, H - 21); g.clip();
         g.fillStyle = "#76d7f00c"; g.fillRect(x(Math.min(this.s.A, this.s.B)), 17, Math.abs(x(this.s.B) - x(this.s.A)), H - 42);
-        modes.forEach((m, i) => {
+        // Mode edges and failure onset are FDM-clock events: drawn only on FDM-clock plots.
+        const fdmClock = (this.s.flat[pane[0]] || {}).time_base === "fdm";
+        (fdmClock ? modes : []).forEach((m, i) => {
           if (!i || m.time_s < L || m.time_s > R) return;
           g.setLineDash([3, 5]); line(x(m.time_s), 17, x(m.time_s), H - 25, "#52667b"); g.setLineDash([]);
           const w = g.measureText(m.name).width, px = x(m.time_s);
           const spot = [px + 4, px - w - 4].find((z) => z > 63 && z + w < W - 18 && [x(this.s.A), x(this.s.B)].every((u) => z > u + 9 || z + w < u - 9));
           if (spot !== undefined) txt(m.name, spot, 12, "#819ab0", "left");
         });
-        if (fail && fail.first_s >= L && fail.first_s <= R) { line(x(fail.first_s), 17, x(fail.first_s), H - 25, "#ff8a7e"); txt("failure", x(fail.first_s) + 4, 26, "#ff8a7e", "left"); }
+        if (fdmClock && fail && fail.first_s >= L && fail.first_s <= R) { line(x(fail.first_s), 17, x(fail.first_s), H - 25, "#ff8a7e"); txt("failure", x(fail.first_s) + 4, 26, "#ff8a7e", "left"); }
         series.forEach((s, i) => {
           if (!s || !s.t) return;
           g.strokeStyle = COLORS[i]; g.fillStyle = COLORS[i]; g.lineWidth = 1.5; g.beginPath();
@@ -776,8 +820,9 @@ export default {
         this.ask("csv", { signals: null, a: w0, b: w1 });
       }
     },
-    viewInFly(t) {
+    viewInFly(t, fromExplorer = false) {
       if (!(this.config || {}).fly?.ok) { this.status((this.config || {}).fly?.reason || "View in Fly is not available"); return; }
+      if (fromExplorer && !linkedToFdm(this.signals(), this.s.flat)) { this.warn(this.ex.fly.title); return; }
       this.ask("fly", { at: t });
     },
     redraw() {
@@ -788,4 +833,4 @@ export default {
   },
 };
 
-export { rangeOf, placeSignal, availablePresets, niceTicks, fmt, PRESETS };
+export { rangeOf, placeSignal, presetPanes, canOverlay, linkedToFdm, availablePresets, niceTicks, fmt, PRESETS, MAX_SIGNALS };
