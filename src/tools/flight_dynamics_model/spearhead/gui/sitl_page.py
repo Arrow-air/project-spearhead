@@ -1166,6 +1166,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 ui.notify(str(exc), type="info", timeout=8000)
             except AlreadyQueuedError as exc:
                 ui.notify(str(exc), type="warning", timeout=8000)
+            except OSError as exc:
+                # A file or process error names server paths: hosted visitors get a plain message.
+                print(f"Flight Deck: flight start failed: {exc!r}", flush=True)
+                ui.notify("The simulator could not start. Please try again later." if public else str(exc), type="negative")
             except Exception as exc:
                 ui.notify(str(exc), type="negative")
             finally:
