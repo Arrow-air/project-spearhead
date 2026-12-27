@@ -1137,6 +1137,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 hardware_note.text = " · ".join(hardware["lines"]) + ". " + hardware["visual"] + (" " + hardware["note"] if hardware["note"] else "")
                 model_scope.text = "PT1.5 · visual model" + {"match": " · matches simulated hardware",
                                                              "differs": " · simulated hardware differs",
+                                                             "conflict": " · hardware metadata conflicts",
                                                              "insufficient": " · simulated hardware not fully recorded"}[hardware["status"]]
                 flagged = hardware["status"] != "match"
                 model_scope.classes(add="fd-scope-differs" if flagged else "", remove="" if flagged else "fd-scope-differs")

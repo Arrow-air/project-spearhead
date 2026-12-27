@@ -276,13 +276,20 @@ def propulsion_readout(view):
             "curve": curve is not None, "voltage": voltage}
 
 
-# The PT1.5 hardware the 3D model depicts (visual reference), as comparable numbers.
+# The PT1.5 hardware the 3D model depicts (visual reference), as comparable numbers. A motor
+# family is a manufacturer token and a model token; both must appear as whole words, so a
+# neighbouring model ("KDE5230", "V80130") is never read as the reference family.
 VISUAL_HARDWARE = (
-    ("Lift motor", ("lift_motor",), {"family": "V8013", "kv": 150., "label": "MAD V8013 PRO 150KV"}),
+    ("Lift motor", ("lift_motor",),
+     {"maker": "MAD", "family": r"V8013", "kv": 150., "label": "MAD V8013 PRO 150KV"}),
     ("Lift propeller", ("lift_propeller",), {"diameter_in": 26., "pitch_in": 7.8, "label": "FLUXER PRO 26×7.8"}),
-    ("Pusher motor", ("pusher_estimate", "motor"), {"family": "5230", "kv": 380., "label": "Hobbywing Platinum FW 5230 380KV"}),
+    # The Platinum FW 5230 is sold as 5230 and 5230SL; both are the PT1.5 pusher motor.
+    ("Pusher motor", ("pusher_estimate", "motor"),
+     {"maker": "HOBBYWING", "family": r"(?:FW)?5230(?:SL)?", "kv": 380., "label": "Hobbywing Platinum FW 5230 380KV"}),
     ("Pusher propeller", ("pusher_estimate", "propeller"), {"diameter_in": 20., "pitch_in": 12., "label": "APC 20×12"}),
 )
+SIZE_TOLERANCE_IN = .05
+KV_TOLERANCE = .5
 
 
 def _component(aircraft, path):
@@ -292,39 +299,82 @@ def _component(aircraft, path):
     return part if isinstance(part, dict) else None
 
 
-def _compare(part, reference):
-    """'match', 'differs' or 'unknown' for one component, from structured fields first."""
+def _model_words(model):
+    """Upper-case words of a model name; '-', '_', '/' and ',' separate words."""
     import re
+    return re.sub(r"[-_/,]+", " ", model.upper()).split()
+
+
+def _parsed_kv(model):
+    import re
+    found = [float(m.group(1)) for m in re.finditer(r"(?<![\d.])(\d+(?:\.\d+)?)\s*KV\b", model, re.IGNORECASE)]
+    return found[0] if len(set(found)) == 1 else None
+
+
+def _parsed_size(model):
+    """Diameter and pitch (in) written as '26x7.8' or '26×7.8' in a model name, or None."""
+    import re
+    found = {(float(m.group(1)), float(m.group(2)))
+             for m in re.finditer(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[x×X]\s*(\d+(?:\.\d+)?)(?![\d.])", model)}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _field(structured, parsed, reference, tolerance):
+    """One compared quantity: structured value first, model text only to fill a gap.
+
+    'conflict' when the structured value and the model text disagree; 'unknown' when neither
+    is known. A parsed value never replaces a valid structured one.
+    """
+    structured = float(structured) if _finite(structured) else None
+    if structured is not None and parsed is not None and abs(structured - parsed) > tolerance:
+        return "conflict"
+    value = structured if structured is not None else parsed
+    if value is None:
+        return "unknown"
+    return "match" if abs(value - reference) <= tolerance else "differs"
+
+
+def _family(model, reference):
+    """Whether the model name names the reference maker and family as whole words."""
+    import re
+    if not model.strip():
+        return "unknown"
+    words = _model_words(model)
+    family = re.compile(rf"^{reference['family']}$")
+    return "match" if reference["maker"] in words and any(family.match(word) for word in words) else "differs"
+
+
+def _compare(part, reference):
+    """'match', 'differs', 'conflict' or 'unknown' for one component.
+
+    Motors compare maker, family and KV; propellers compare diameter and pitch. Each quantity is
+    judged on its own (see ``_field``), so a known mismatch stays a mismatch whatever else is
+    missing, and metadata that contradicts itself is never a match.
+    """
     if part is None:
         return "unknown"
     model = part.get("model") if isinstance(part.get("model"), str) else ""
-    checks = []
     if "family" in reference:
-        kv = part.get("kv_rpm_per_v")
-        if not _finite(kv):
-            found = re.search(r"(\d+(?:\.\d+)?)\s*KV\b", model, re.IGNORECASE)
-            kv = float(found.group(1)) if found else None
-        checks.append(None if kv is None else abs(kv - reference["kv"]) < .5)
-        checks.append(None if not model else reference["family"] in model.upper().replace(" ", ""))
+        checks = [_family(model, reference), _field(part.get("kv_rpm_per_v"), _parsed_kv(model), reference["kv"], KV_TOLERANCE)]
     else:
-        size = [part.get("diameter_in"), part.get("pitch_in")]
-        if not all(_finite(v) for v in size):
-            found = re.search(r"(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)", model)
-            size = [float(found.group(1)), float(found.group(2))] if found else [None, None]
-        checks.append(None if size[0] is None else abs(size[0] - reference["diameter_in"]) < .05)
-        checks.append(None if size[1] is None else abs(size[1] - reference["pitch_in"]) < .05)
-    if False in checks:
-        return "differs"
-    return "match" if all(c is True for c in checks) else "unknown"
+        size = _parsed_size(model) or (None, None)
+        checks = [_field(part.get("diameter_in"), size[0], reference["diameter_in"], SIZE_TOLERANCE_IN),
+                  _field(part.get("pitch_in"), size[1], reference["pitch_in"], SIZE_TOLERANCE_IN)]
+    for status in ("differs", "conflict"):
+        if status in checks:
+            return status
+    return "match" if all(c == "match" for c in checks) else "unknown"
 
 
 def hardware_summary(aircraft):
     """Compare the propulsion hardware a run simulates with the 3D model's visual reference.
 
-    Status is 'match' only when every component is known and agrees (model family and KV for
-    motors, diameter and pitch for propellers), 'differs' when any known value disagrees or the
-    profile states that a component is not installed, and 'insufficient' otherwise. Missing
-    metadata never counts as a match or as an absent component.
+    Status is 'match' only when every component is known and agrees (maker, family and KV for
+    motors, diameter and pitch for propellers); 'differs' when any known value disagrees or the
+    profile states that a component is not installed; 'conflict' when a component's own metadata
+    contradicts itself (for example a structured diameter and a different size in its model
+    name); and 'insufficient' otherwise. Missing metadata never counts as a match or as an
+    absent component.
     """
     aircraft = aircraft or {}
     components = []
@@ -337,12 +387,15 @@ def hardware_summary(aircraft):
             simulated = part.get("model") if part and isinstance(part.get("model"), str) else "not recorded"
         components.append({"name": name, "simulated": simulated, "visual": reference["label"], "status": status})
     statuses = {c["status"] for c in components}
-    status = "differs" if "differs" in statuses else "match" if statuses == {"match"} else "insufficient"
-    marks = {"match": "matches", "differs": "differs", "unknown": "not recorded"}
+    status = ("differs" if "differs" in statuses else "conflict" if "conflict" in statuses
+              else "match" if statuses == {"match"} else "insufficient")
+    marks = {"match": "matches", "differs": "differs", "conflict": "metadata contradicts itself", "unknown": "not recorded"}
     lines = [f"{c['name']}: simulated {c['simulated']} · 3D model {c['visual']} ({marks[c['status']]})" for c in components]
     note = {"match": "",
             "differs": "The 3D model shows the PT1.5 visual reference hardware; this simulation uses the hardware listed "
                        "here. Motion shows simulated commands only.",
+            "conflict": "This recording's propulsion metadata contradicts itself (a structured value and its model name "
+                        "disagree), so it cannot be compared with the 3D model.",
             "insufficient": "This recording does not name all of its propulsion hardware, so it cannot be compared fully "
                             "with the 3D model."}[status]
     return {"status": status, "matches": status == "match", "components": components, "lines": lines,

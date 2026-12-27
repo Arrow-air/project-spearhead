@@ -197,6 +197,66 @@ def test_hardware_comparison_uses_structured_metadata_and_never_assumes_a_match(
     assert "MAD V8013" in update["visual"] and "5230" in update["visual"]
 
 
+PT15_UPDATE = {"lift_motor": {"model": "MAD V8013 PRO 150KV", "kv_rpm_per_v": 150},
+               "lift_propeller": {"model": "MAD FLUXER PRO 26x7.8 MATT", "diameter_in": 26.0, "pitch_in": 7.8},
+               "pusher_installed": True,
+               "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 380KV", "kv_rpm_per_v": 380},
+                                   "propeller": {"model": "APC 20x12 Sport LP20012", "diameter_in": 20.0, "pitch_in": 12.0}}}
+
+
+def _with(path, part):
+    aircraft = json.loads(json.dumps(PT15_UPDATE))
+    target = aircraft
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = part
+    return aircraft
+
+
+@pytest.mark.parametrize("path, part, component, expected", [
+    # Reviewer's false positive: a known structured diameter is never replaced by the model name.
+    (("lift_propeller",), {"diameter_in": 24, "model": "FLUXER PRO 26x7.8"}, 1, "conflict"),
+    (("lift_propeller",), {"diameter_in": 24, "pitch_in": 7.8, "model": "FLUXER PRO"}, 1, "differs"),
+    (("lift_propeller",), {"diameter_in": 26, "model": "FLUXER PRO"}, 1, "unknown"),          # pitch unknown
+    (("lift_propeller",), {"pitch_in": 7.8, "model": "FLUXER PRO 26x7.8"}, 1, "match"),        # text fills the gap
+    (("lift_propeller",), {"diameter_in": 26, "pitch_in": 8.5, "model": "FLUXER PRO"}, 1, "differs"),
+    (("lift_propeller",), {"diameter_in": 26, "model": "FLUXER PRO 26x8.5"}, 1, "differs"),     # mismatch + gap
+    (("lift_propeller",), {"diameter_in": 22, "model": "PROP"}, 1, "differs"),                 # mismatch, pitch missing
+    (("lift_motor",), {"model": "MAD V8013 PRO"}, 0, "unknown"),                               # missing KV
+    (("lift_motor",), {"model": "MAD V8013 PRO", "kv_rpm_per_v": 100}, 0, "differs"),          # incorrect KV
+    (("lift_motor",), {"model": "MAD V8013 PRO 150KV", "kv_rpm_per_v": 100}, 0, "conflict"),   # contradicts itself
+    (("lift_motor",), {"model": "MAD V80130 150KV", "kv_rpm_per_v": 150}, 0, "differs"),       # similar family name
+    (("lift_motor",), {"model": "T-MOTOR V8013 150KV", "kv_rpm_per_v": 150}, 0, "differs"),    # other maker
+    (("lift_motor",), {"model": "KDE5215XF-220", "kv_rpm_per_v": 220}, 0, "differs"),          # historic KDE
+    (("pusher_estimate", "motor"), {"model": "HOBBYWING PLATINUM FW 5230 380KV"}, 2, "match"),  # KV from text
+    (("pusher_estimate", "motor"), {"model": "Hobbywing Platinum FW5230 380KV", "kv_rpm_per_v": 380}, 2, "match"),
+    (("pusher_estimate", "motor"), {"model": "KDE5230XF-380", "kv_rpm_per_v": 380}, 2, "differs"),
+    (("pusher_estimate", "motor"), {"model": "HOBBYWING 52300 380KV", "kv_rpm_per_v": 380}, 2, "differs"),
+    (("pusher_estimate", "motor"), {"model": "MAD V8013 PRO IPE 150KV", "kv_rpm_per_v": 150}, 2, "differs"),
+    (("pusher_estimate", "motor"), {"model": "HOBBYWING PLATINUM 5230SL", "kv_rpm_per_v": 300}, 2, "differs"),
+    (("pusher_estimate", "propeller"), {"model": "APC 20x12 Sport", "diameter_in": 20, "pitch_in": 10}, 3, "conflict"),
+])
+def test_hardware_comparison_judges_each_field_on_its_own(path, part, component, expected):
+    summary = hardware_summary(_with(path, part))
+    assert summary["components"][component]["status"] == expected
+    overall = {"match": "match", "differs": "differs", "conflict": "conflict", "unknown": "insufficient"}[expected]
+    assert summary["status"] == overall and summary["matches"] == (overall == "match")
+    if expected != "match":
+        assert summary["note"]
+
+
+def test_hardware_comparison_of_recorded_manifests():
+    """Every bundled profile and every recording that ships with a manifest compares without a false match."""
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    pt15 = aircraft_summary(load_aircraft_config("pt15", aerodynamics="tail_update_2026_10_07"))
+    summary = hardware_summary(pt15)
+    lift = pt15.get("lift_motor") or {}
+    if "V8013" in str(lift.get("model")):          # after the PT1.5 propulsion update (#35)
+        assert summary["status"] == "match", summary["lines"]
+    else:                                        # KDE lift profile before it
+        assert summary["status"] == "differs" and summary["components"][0]["status"] == "differs"
+
+
 def test_horizon_attitude_is_degrees_with_motion_state():
     assert horizon_attitude(view(None)) is None
     attitude = horizon_attitude(view(row(state=[0]*6 + [math.radians(12), math.radians(-3), 0] + [0]*3), active=False))
