@@ -134,10 +134,11 @@ def flight_story(view):
                 return "Flight complete", "Your session has ended. Review the aircraft motion, flight plots and messages below.", "neutral", 2
             if result.get("passed"):
                 if result.get("test_kind") == "quad_transition":
-                    detail = (f"{result.get('free_duration_s', 0):.0f} s completed · "
-                              f"{result.get('longest_forward_without_lift_s', 0):.1f} s met the forward-flight checks without lift support.")
+                    detail = (f"{_reported(result.get('free_duration_s'), ' s', digits=0)} completed · "
+                              f"{_reported(result.get('longest_forward_without_lift_s'), ' s')} met the forward-flight checks without lift support.")
                 elif result.get("test_kind") == "back_transition":
-                    detail = f"{result.get('free_duration_s', 0):.0f} s completed · {result.get('longest_hover_s', 0):.1f} s met the hover checks."
+                    detail = (f"{_reported(result.get('free_duration_s'), ' s', digits=0)} completed · "
+                              f"{_reported(result.get('longest_hover_s'), ' s')} met the hover checks.")
                 else:
                     detail = "The recorded run met its simulation checks. Review the plots and detailed results below."
                 return "Simulation checks passed", detail, "success", 2
@@ -288,27 +289,56 @@ def control_coverage_text(aircraft):
             if parts else "Measured coverage unavailable; consult the recorded manifest.")
 
 
-def transition_result_text(result, air_recorded=True):
+def _reported(value, unit="", *, digits=1, scale=1.):
+    """A report number as text; missing, None or non-finite values are "unavailable", never 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "unavailable"
+    return f"{scale*value:.{digits}f}{unit}"
+
+
+def _signed(value, unit=""):
+    text = _reported(value, unit, digits=2)
+    return text if text == "unavailable" else f"{value:+.2f}{unit}"
+
+
+def final_speed_label(result, row):
+    """Name the quantity behind a transition report's ``final_true_airspeed_m_s``.
+
+    - Forward to hover (``analyse_back_transition``): always inertial speed, the 3-D velocity
+      magnitude, despite the historical key name.
+    - Hover to forward (``analyse_transition``): the final released row's recorded
+      ``true_airspeed_m_s`` when it is not None, otherwise its inertial speed. ``row`` must be
+      that final row: the run's last truth row, which a finished or loaded run shows. A row
+      that is missing or still held cannot establish the source, so the label stays generic.
+    """
+    if result.get("test_kind") == "back_transition":
+        return "Final inertial speed"
+    if not isinstance(row, dict) or row.get("hold") is not False:
+        return "Final speed"
+    if row.get("true_airspeed_m_s") is not None:
+        return "Final true airspeed"
+    return "Final inertial speed (true airspeed not recorded)"
+
+
+def transition_result_text(result, row=None):
     """One-line transition verdict. Speeds are named for what the analysis measured.
 
     The forward-to-hover check uses inertial speed (the 3-D velocity magnitude): holding
     position in a steady wind is a hover even though the true airspeed equals the wind. Its
-    report keeps the historical key ``final_true_airspeed_m_s`` for that value. The forward
-    transition uses the recorded true airspeed when the recording has it (``air_recorded``)
-    and inertial speed in older recordings.
+    report keeps the historical key ``final_true_airspeed_m_s`` for that value. See
+    ``final_speed_label`` for the forward transition. Values the report lacks are shown as
+    "unavailable"; a measured zero stays zero.
     """
-    if result.get("test_kind") == "back_transition":
-        outcome = "PASSED" if result.get("passed") else "FAILED"
-        return (f"{outcome} · Accepted hover: {result.get('longest_hover_s', 0):.1f} s (requires 10 s) · "
-                f"Final inertial speed {result.get('final_true_airspeed_m_s', 0):.2f} m/s · "
-                f"Pusher {100*result.get('final_pusher_fraction', 0):.1f}%")
-    done = "yes" if result.get("firmware_transition_done") else "no"
+    label, final = final_speed_label(result, row), _reported(result.get("final_true_airspeed_m_s"), " m/s", digits=2)
     outcome = "PASSED" if result.get("passed") else "FAILED"
-    speed = "Final true airspeed" if air_recorded else "Final inertial speed (true airspeed not recorded)"
+    reason = f" · {result['reason']}" if isinstance(result.get("reason"), str) and result["reason"] else ""
+    if result.get("test_kind") == "back_transition":
+        return (f"{outcome} · Accepted hover: {_reported(result.get('longest_hover_s'), ' s')} (requires 10 s) · "
+                f"{label} {final} · Pusher {_reported(result.get('final_pusher_fraction'), '%', scale=100)}{reason}")
+    done = "yes" if result.get("firmware_transition_done") else "no"
     return (f"{outcome} · Firmware handover: {done} · "
-            f"Forward acceptance without lift: {result.get('longest_forward_without_lift_s', 0):.1f} s (requires 10 s) · "
-            f"Free flight: {result.get('free_duration_s', 0):.1f} s · "
-            f"{speed}: {result.get('final_true_airspeed_m_s', 0):.2f} m/s")
+            f"Forward acceptance without lift: {_reported(result.get('longest_forward_without_lift_s'), ' s')} (requires 10 s) · "
+            f"Free flight: {_reported(result.get('free_duration_s'), ' s')} · {label}: {final}{reason}")
 
 
 BACK_TRANSITION_ACCEPTANCE = (
@@ -345,7 +375,7 @@ def doublet_result_text(result):
     peaks = " · ".join(f"{axis} {value:.1f}°/s" for axis, value in zip("pqr", rates))
     if plan.get("regime") == "hover":
         return (f"Measured pilot inputs: {inputs} · Peak rates {peaks} · Attitude settled: {'yes' if result.get('returned_near_trim') else 'no'} · "
-                f"Final altitude offset {result.get('final_altitude_offset_m', 0):+.2f} m · Horizontal drift {result.get('horizontal_displacement_m', 0):.1f} m. QHOVER does not hold position. Input delivery is assessed separately.")
+                f"Final altitude offset {_signed(result.get('final_altitude_offset_m'), ' m')} · Horizontal drift {_reported(result.get('horizontal_displacement_m'), ' m')}. QHOVER does not hold position. Input delivery is assessed separately.")
     return f"Measured input increments: {inputs} · Peak rates {peaks} · Returned near trim: {'yes' if result.get('returned_near_trim') else 'no'} · Input delivery and recovery are assessed separately."
 
 
@@ -1645,7 +1675,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if result is not None:
                 rms = result.get("attitude_rms_error_deg")
                 if result.get("test_kind") in ("quad_transition", "back_transition"):
-                    report.text = transition_result_text(result, air_recorded="true_airspeed_m_s" in row)
+                    report.text = transition_result_text(result, row)
                 elif result.get("test_kind") == "control_doublet":
                     report.text = doublet_result_text(result)
                 elif result.get("test_kind") == "quad_hover" and rms:

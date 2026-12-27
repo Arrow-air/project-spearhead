@@ -206,14 +206,58 @@ def test_transition_plot_uses_forward_trim_instead_of_hover_neutral():
     assert figures["Elevator"].layout.shapes[0].y0 == pytest.approx(-8.2)
 
 
+FREE_ROW = {"hold": False, "state": [0.]*3 + [21., 0., 0.] + [0.]*6, "true_airspeed_m_s": 19.}
+
+
 def test_transition_summary_does_not_equate_firmware_handover_with_pass():
     text = transition_result_text({"passed": False, "firmware_transition_done": True,
                                   "longest_forward_without_lift_s": .135, "free_duration_s": 29.045,
-                                  "final_true_airspeed_m_s": 19})
+                                  "final_true_airspeed_m_s": 19}, FREE_ROW)
     assert "FAILED" in text and "handover: yes" in text and "requires 10 s" in text
     assert "29.0 s" in text and "Final true airspeed: 19.00 m/s" in text
-    old = transition_result_text({"passed": True, "final_true_airspeed_m_s": 21}, air_recorded=False)
+    old = transition_result_text({"passed": True, "final_true_airspeed_m_s": 21}, {**FREE_ROW, "true_airspeed_m_s": None})
     assert "Final inertial speed (true airspeed not recorded): 21.00 m/s" in old and "true airspeed:" not in old
+
+
+@pytest.mark.parametrize("row, label", [
+    (FREE_ROW, "Final true airspeed"),
+    ({**FREE_ROW, "true_airspeed_m_s": 0.}, "Final true airspeed"),          # a recorded zero is a value
+    ({**FREE_ROW, "true_airspeed_m_s": None}, "Final inertial speed (true airspeed not recorded)"),   # key present, no value
+    ({k: v for k, v in FREE_ROW.items() if k != "true_airspeed_m_s"}, "Final inertial speed (true airspeed not recorded)"),
+    ({**FREE_ROW, "hold": True}, "Final speed"),          # a held row was not analysed
+    ({k: v for k, v in FREE_ROW.items() if k != "hold"}, "Final speed"),
+    (None, "Final speed"),                                # incomplete recording: no final row
+    ("not a row", "Final speed"),
+])
+def test_forward_transition_speed_is_named_by_the_quantity_the_analysis_used(row, label):
+    from spearhead.gui.sitl_page import final_speed_label
+    assert final_speed_label({"test_kind": "quad_transition"}, row) == label
+    # The forward-to-hover analysis always uses inertial speed.
+    assert final_speed_label({"test_kind": "back_transition"}, row) == "Final inertial speed"
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), "21", True])
+def test_missing_report_values_are_unavailable_not_zero(value):
+    forward = {"test_kind": "quad_transition", "passed": False, "final_true_airspeed_m_s": value,
+               "free_duration_s": value, "longest_forward_without_lift_s": value}
+    text = transition_result_text(forward, FREE_ROW)
+    assert "Final true airspeed: unavailable" in text and "Free flight: unavailable" in text
+    assert "without lift: unavailable (requires 10 s)" in text and "0.00" not in text and "0.0 s" not in text
+    back = transition_result_text({"test_kind": "back_transition", "passed": False, "final_true_airspeed_m_s": value,
+                                   "longest_hover_s": value, "final_pusher_fraction": value}, FREE_ROW)
+    assert "Final inertial speed unavailable" in back and "Accepted hover: unavailable" in back and "Pusher unavailable" in back
+    # Missing keys altogether, as in the analysis's "no released frames" report.
+    empty = transition_result_text({"test_kind": "quad_transition", "passed": False, "reason": "No released physics frames"}, None)
+    assert "Final speed: unavailable" in empty and empty.endswith("No released physics frames") and "0.0" not in empty
+
+
+def test_measured_zero_report_values_stay_zero():
+    text = transition_result_text({"test_kind": "back_transition", "passed": True, "longest_hover_s": 0,
+                                   "final_true_airspeed_m_s": 0., "final_pusher_fraction": 0.}, FREE_ROW)
+    assert "Accepted hover: 0.0 s" in text and "Final inertial speed 0.00 m/s" in text and "Pusher 0.0%" in text
+    forward = transition_result_text({"passed": False, "final_true_airspeed_m_s": 0., "free_duration_s": 0.,
+                                      "longest_forward_without_lift_s": 0.}, {**FREE_ROW, "true_airspeed_m_s": 0.})
+    assert "Final true airspeed: 0.00 m/s" in forward and "Free flight: 0.0 s" in forward
 
 
 def test_forward_to_hover_reports_inertial_speed_not_true_airspeed():
@@ -571,3 +615,17 @@ def test_spectator_view_changes_never_reach_the_pilot(tmp_path):
     watched["notifications"].append({"text": "spectator only"})
     own = pilot.snapshot()
     assert own["status"] == "FLYING" and not own["spectating"] and own["notifications"] == []
+
+
+def test_passed_transition_story_and_hover_doublet_never_invent_zero():
+    from spearhead.gui.sitl_page import doublet_result_text, flight_story
+    finished = {"active": False, "status": "PASSED", "run_id": "r"}
+    title, detail, *_ = flight_story({**finished, "report": {"test_kind": "quad_transition", "passed": True}})
+    assert title == "Simulation checks passed" and detail.startswith("unavailable completed") and "0 s" not in detail
+    _, detail, *_ = flight_story({**finished, "report": {"test_kind": "back_transition", "passed": True,
+                                                          "free_duration_s": 60.01, "longest_hover_s": 0.}})
+    assert detail == "60 s completed · 0.0 s met the hover checks."
+    hover = doublet_result_text({"doublet_plan": {"regime": "hover"}, "pulses": [], "peak_rate_deg_s": []})
+    assert "Final altitude offset unavailable" in hover and "Horizontal drift unavailable" in hover
+    assert "Final altitude offset -0.25 m" in doublet_result_text({"doublet_plan": {"regime": "hover"},
+                                                                     "final_altitude_offset_m": -.25})
