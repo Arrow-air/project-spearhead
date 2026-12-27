@@ -138,7 +138,8 @@ def test_propulsion_strip_is_spatial_and_uses_the_run_channel_table():
     assert [item["pwm"] for item in readout["lift"]] == ["1603 µs", "1601 µs", "1602 µs", "1604 µs"]
     assert [item["command"] for item in readout["lift"]] == ["63 %", "60 %", "62 %", "61 %"]
     assert readout["pusher"]["pwm"] == "1700 µs" and readout["pusher"]["command"] == "40 %"
-    assert readout["surfaces"] == {"da": "5.7°", "de": "-2.9°", "dr": "0.6°"}
+    assert readout["surfaces"] == {"da": "5.7°", "de": "-2.9°", "dr": "0.6°", "rv_left": "-2.3°", "rv_right": "-3.4°"}
+    assert [item["short"] for item in readout["lift"]] == ["FL · M3", "FR · M1", "RL · M2", "RR · M4"]
 
 
 def test_propulsion_strip_distinguishes_no_signal_failure_absence_and_missing_data():
@@ -167,17 +168,33 @@ def test_lift_estimates_come_from_the_runs_static_curve_only_when_present(tmp_pa
     assert not readout["curve"] and {item["thrust"] for item in readout["lift"]} == {"—"}
 
 
-def test_hardware_note_separates_simulated_and_visual_reference_hardware():
-    kde = hardware_summary({"lift_motor": {"model": "KDE5215XF-220"}, "lift_propeller": {"model": "KDE-CF215-DP"},
-                            "pusher_installed": True, "pusher_estimate": {"motor": {"model": "MAD V8013 PRO IPE 150KV"}}})
-    assert not kde["matches"] and "KDE5215XF-220" in kde["lines"][0] and kde["note"]
-    # Profile names from the PT1.5 propulsion update (#35).
-    pt15_update = hardware_summary({"lift_motor": {"model": "MAD V8013 PRO 150KV"},
-                                    "lift_propeller": {"model": "MAD FLUXER PRO 26x7.8 MATT"},
-                                    "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 380KV"}}})
-    assert pt15_update["matches"] and not pt15_update["note"]
-    assert "MAD V8013" in pt15_update["visual"] and "5230" in pt15_update["visual"]
-    assert hardware_summary({})["lines"][0] == "Simulated lift: none in this model"
+def test_hardware_comparison_uses_structured_metadata_and_never_assumes_a_match():
+    # PR #37 profile: KDE lift, MAD pusher.
+    kde = hardware_summary({"lift_motor": {"model": "KDE5215XF-220", "kv_rpm_per_v": 220},
+                            "lift_propeller": {"model": "KDE-CF215-DP", "diameter_in": 21.5, "pitch_in": 7.3},
+                            "pusher_installed": True,
+                            "pusher_estimate": {"motor": {"model": "MAD V8013 PRO IPE 150KV", "kv_rpm_per_v": 150},
+                                                "propeller": {"model": "APC 20x12 Sport LP20012", "diameter_in": 20.0, "pitch_in": 12.0}}})
+    assert kde["status"] == "differs" and not kde["matches"] and kde["note"]
+    assert [c["status"] for c in kde["components"]] == ["differs", "differs", "differs", "match"]
+    # Profile names and numbers from the PT1.5 propulsion update (#35).
+    update = hardware_summary({"lift_motor": {"model": "MAD V8013 PRO 150KV", "kv_rpm_per_v": 150},
+                               "lift_propeller": {"model": "MAD FLUXER PRO 26x7.8 MATT", "diameter_in": 26.0, "pitch_in": 7.8},
+                               "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 380KV", "kv_rpm_per_v": 380},
+                                                   "propeller": {"model": "APC 20x12 Sport LP20012", "diameter_in": 20.0, "pitch_in": 12.0}}})
+    assert update["status"] == "match" and update["matches"] and not update["note"]
+    # Same family name but another KV or propeller pitch is a difference, not a match.
+    other_kv = hardware_summary({**{"lift_motor": {"model": "MAD V8013 PRO 100KV"}}})
+    assert other_kv["components"][0]["status"] == "differs" and other_kv["status"] == "differs"
+    # Names without numbers, or nothing at all, are insufficient: never a match, never "absent".
+    names_only = hardware_summary({"lift_motor": {"model": "MAD V8013 PRO"}, "lift_propeller": {"model": "FLUXER PRO"}})
+    assert names_only["status"] == "insufficient" and not names_only["matches"]
+    empty = hardware_summary({})
+    assert empty["status"] == "insufficient" and all(c["simulated"] == "not recorded" for c in empty["components"])
+    # An explicitly uninstalled pusher is a known difference.
+    no_pusher = hardware_summary({"pusher_installed": False})
+    assert no_pusher["status"] == "differs" and no_pusher["components"][2]["simulated"] == "not installed in this model"
+    assert "MAD V8013" in update["visual"] and "5230" in update["visual"]
 
 
 def test_horizon_attitude_is_degrees_with_motion_state():
@@ -259,3 +276,91 @@ console.log(JSON.stringify({{
     for q, flat, heading, case in zip(quaternions, result["matrices"], result["headings"], cases):
         assert np.array(flat).reshape(3, 3).T == pytest.approx(matrix(q), abs=1e-6)  # column-major
         assert math.degrees(heading) % 360 == pytest.approx(case[2] % 360, abs=1e-6)
+
+
+def rodrigues(axis, angle, vector):
+    axis, vector = np.asarray(axis, float), np.asarray(vector, float)
+    return (vector*math.cos(angle) + np.cross(axis, vector)*math.sin(angle)
+            + axis*np.dot(axis, vector)*(1 - math.cos(angle)))
+
+
+def viewer_to_body(vector):
+    x, y, z = vector
+    return np.array([-z, x, -y])  # inverse of body_to_viewer
+
+
+RUDDERVATOR_CASES = [(0, 0), (10, 0), (-10, 0), (0, 5), (0, -5), (-15, 5), (-18.8, 0)]
+
+
+@pytest.mark.parametrize("de,dr", RUDDERVATOR_CASES)
+def test_ruddervator_trailing_edges_move_in_the_aerodynamic_sense(de, dr):
+    """Left = de + dr, right = de - dr, trailing edge down positive, on the GLB hinge axes.
+
+    Positive elevator moves both trailing edges down (nose-down moment); positive rudder moves
+    both trailing edges to the right, so the tail force points left and the nose yaws right.
+    """
+    from spearhead.gui.fly_view import ruddervator_deflections
+    nodes = {node["name"]: node for node in glb_json()["nodes"]}
+    left, right = ruddervator_deflections(math.radians(de), math.radians(dr))
+    assert math.degrees(left) == pytest.approx(de + dr) and math.degrees(right) == pytest.approx(de - dr)
+    moves = {}
+    for name, angle in (("RuddervatorL", left), ("RuddervatorR", right)):
+        node = nodes[name]
+        axis = np.array(node["extras"]["axis"])
+        # Trailing-edge point at mid-span: half way along the hinge, 82 mm aft (mesh extent).
+        side = -1 if name.endswith("L") else 1
+        edge = np.array([side*.181, -.132, .082])
+        moves[name] = viewer_to_body(rodrigues(axis, angle, edge) - edge)
+    l, r = moves["RuddervatorL"], moves["RuddervatorR"]
+    if de == 0 and dr == 0:
+        assert np.allclose(l, 0) and np.allclose(r, 0)
+        return
+    # Down (body +z) for a positive deflection of each surface, up for a negative one.
+    for move, angle in ((l, left), (r, right)):
+        if abs(angle) > 1e-9:
+            assert np.sign(move[2]) == np.sign(angle)
+    if dr == 0:
+        # Symmetric elevator: equal vertical motion, mirrored sideways motion.
+        assert l[2] == pytest.approx(r[2]) and l[1] == pytest.approx(-r[1])
+    if de == 0:
+        # Antisymmetric rudder: both trailing edges move the same way sideways, toward +y for +dr.
+        assert np.sign(l[1]) == np.sign(r[1]) == np.sign(dr)
+        assert l[2] == pytest.approx(-r[2], rel=.01)  # opposite vertical motion (equal to first order)
+
+
+def test_aileron_trailing_edges_follow_the_aileron_command():
+    nodes = {node["name"]: node for node in glb_json()["nodes"]}
+    da = math.radians(10)
+    for name, angle, side in (("AileronL", da, -1), ("AileronR", -da, 1)):
+        edge = np.array([side*.5, 0, .111])
+        move = viewer_to_body(rodrigues(nodes[name]["extras"]["axis"], angle, edge) - edge)
+        # Positive aileron: left trailing edge down, right trailing edge up (positive rolling moment).
+        assert np.sign(move[2]) == (1 if name == "AileronL" else -1)
+
+
+def test_reconstructed_ruddervators_beyond_the_proposed_travel_are_marked():
+    readout = propulsion_readout(view(row(control={**row()["control"], "de": math.radians(-25), "dr": math.radians(10)})))
+    assert readout["surfaces"]["rv_left"] == "-15.0°"
+    assert readout["surfaces"]["rv_right"] == "-35.0° · drawn at -30°"
+    missing = propulsion_readout(view(row(control={"da": 0.})))
+    assert missing["surfaces"]["rv_left"] == missing["surfaces"]["rv_right"] == "—"
+    assert fly_sample(view(row(control={"da": 0.})), 1)["de"] is None
+
+
+def test_viewer_motion_clock_and_scheduling_with_node(tmp_path):
+    """Runs tests/js/fly_viewer_motion.test.mjs: cadences, outages, recovery, reduced motion, scheduling."""
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not installed")
+    gui = fly_view.Path(fly_view.__file__).parent
+    module = tmp_path / "fly_viewer.mjs"
+    module.write_text((gui / "fly_viewer.js").read_text())
+    script = gui.parents[1] / "tests" / "js" / "fly_viewer_motion.test.mjs"
+    result = subprocess.run([node, str(script), str(module)], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr[-2000:]
+    summary = json.loads(result.stdout.strip().splitlines()[-1])
+    assert summary["reviewerCase"] == {"phase": "waiting", "clock": 0.5}
+    for cadence in ("hz10", "hz2", "hz1", "irregular", "slowPace"):
+        assert summary[cadence]["finalPhase"] == "waiting" and summary[cadence]["neverAhead"]

@@ -18,7 +18,15 @@ numbers, a boolean or ``None``; no user-controlled strings reach the browser.
            when the run has no lift motors or the row has no per-motor command
 ``push``   effective pusher command 0..1, or ``None``
 ``da``     virtual aileron command, rad (positive: positive rolling moment)
+``de``     virtual elevator command, rad (positive: trailing edge down, nose down)
+``dr``     virtual rudder command, rad (positive: nose-right yawing moment)
 =========  ==================================================================
+
+``da``, ``de`` and ``dr`` are the effective FDM control inputs. The browser draws the ailerons
+as +da (left) and -da (right) and reconstructs the ruddervators with the Aero team's surface
+mapping (Flight Dynamics information note 0002, AQ-09): left = de + dr, right = de - dr,
+trailing edge down positive. These are reconstructed aerodynamic surface deflections, not
+measured servo positions or ArduPilot mixer outputs.
 
 Viewer frame: metres, +X right, +Y up, +Z aft (the GLB frame). FRD body
 ``(x, y, z)`` maps to ``(y, -z, -x)`` and NED to ``(east, -down, -north)``. The
@@ -132,14 +140,30 @@ def fly_sample(view, key):
     control = row.get("control") or {}
     t = row.get("time_s")
     push = control.get("throttle")
-    da = control.get("da")
+    da, de, dr = control.get("da"), control.get("de"), control.get("dr")
     return {"v": SAMPLE_VERSION, "k": int(key),
             "t": round(float(t), 4) if _finite(t) else None,
             "m": MOTION[motion_state(view)],
             "q": None if q is None else [round(c, 6) for c in q],
             "lift": _fraction_list(control.get("lift_motor_throttles")),
             "push": round(min(1., max(0., float(push))), 4) if _finite(push) else None,
-            "da": round(float(da), 5) if _finite(da) else None}
+            "da": round(float(da), 5) if _finite(da) else None,
+            "de": round(float(de), 5) if _finite(de) else None,
+            "dr": round(float(dr), 5) if _finite(dr) else None}
+
+
+# Proposed geometric travel of every control surface (information note 0002, 11 October). The
+# 3D view draws a reconstructed deflection no further; the strip shows the full value.
+SURFACE_TRAVEL_DEG = 30.
+RUDDERVATOR_NOTE = ("Ruddervator positions are reconstructed from the simulated elevator and rudder inputs "
+                    "using the aerodynamic surface mapping. Actual servo positions are not measured.")
+
+
+def ruddervator_deflections(de, dr):
+    """Reconstructed left/right ruddervator deflections (same unit as the inputs), or None."""
+    if not (_finite(de) and _finite(dr)):
+        return None
+    return de + dr, de - dr
 
 
 def viewer_config(aircraft):
@@ -206,7 +230,7 @@ def propulsion_readout(view):
     lift = []
     for index in LIFT_DISPLAY_ORDER:
         location, motor, _ = LIFT_MOTORS[index]
-        item = {"location": location, "label": f"{LIFT_LOCATIONS[location]} · M{motor}",
+        item = {"location": location, "label": f"{LIFT_LOCATIONS[location]} · M{motor}", "short": f"{location} · M{motor}",
                 "pwm": "—", "command": "—", "thrust": "—", "rpm": "—", "state": "unavailable"}
         if channels is None:
             item["state"] = "absent"
@@ -240,33 +264,89 @@ def propulsion_readout(view):
     pusher["pwm"] = "No PWM signal" if raw == 0 else f"{raw:.0f} µs" if _finite(raw) else "—"
     surfaces = {key: _text(math.degrees(control[key]) if _finite(control.get(key)) else None, 1, "°")
                 for key in ("da", "de", "dr")}
+    ruddervators = ruddervator_deflections(control.get("de"), control.get("dr"))
+    for key, value in zip(("left", "right"), ruddervators or (None, None)):
+        degrees = None if value is None else math.degrees(value)
+        text = _text(degrees, 1, "°")
+        if degrees is not None and abs(degrees) > SURFACE_TRAVEL_DEG + 1e-9:
+            text += f" · drawn at {math.copysign(SURFACE_TRAVEL_DEG, degrees):+.0f}°"
+        surfaces["rv_" + key] = text
     return {"lift": lift, "pusher": pusher, "surfaces": surfaces,
             "failure": failure if row.get("failure_active") else "",
             "curve": curve is not None, "voltage": voltage}
 
 
-def hardware_summary(aircraft):
-    """Simulated propulsion hardware named by the run (or model) and the 3D reference."""
-    aircraft = aircraft or {}
+# The PT1.5 hardware the 3D model depicts (visual reference), as comparable numbers.
+VISUAL_HARDWARE = (
+    ("Lift motor", ("lift_motor",), {"family": "V8013", "kv": 150., "label": "MAD V8013 PRO 150KV"}),
+    ("Lift propeller", ("lift_propeller",), {"diameter_in": 26., "pitch_in": 7.8, "label": "FLUXER PRO 26×7.8"}),
+    ("Pusher motor", ("pusher_estimate", "motor"), {"family": "5230", "kv": 380., "label": "Hobbywing Platinum FW 5230 380KV"}),
+    ("Pusher propeller", ("pusher_estimate", "propeller"), {"diameter_in": 20., "pitch_in": 12., "label": "APC 20×12"}),
+)
 
-    def model(part):
-        return part.get("model") if isinstance(part, dict) and isinstance(part.get("model"), str) else None
 
-    lift = [model(aircraft.get(key)) for key in ("lift_motor", "lift_propeller", "lift_esc")]
-    estimate = aircraft.get("pusher_estimate") or {}
-    pusher = [model(estimate.get(key)) for key in ("motor", "propeller", "esc")]
-    lines = []
-    lines.append("Simulated lift: " + (" · ".join(p for p in lift if p) if any(lift) else "none in this model"))
-    if aircraft.get("pusher_installed") is False:
-        lines.append("Simulated pusher: none in this model")
+def _component(aircraft, path):
+    part = aircraft
+    for key in path:
+        part = part.get(key) if isinstance(part, dict) else None
+    return part if isinstance(part, dict) else None
+
+
+def _compare(part, reference):
+    """'match', 'differs' or 'unknown' for one component, from structured fields first."""
+    import re
+    if part is None:
+        return "unknown"
+    model = part.get("model") if isinstance(part.get("model"), str) else ""
+    checks = []
+    if "family" in reference:
+        kv = part.get("kv_rpm_per_v")
+        if not _finite(kv):
+            found = re.search(r"(\d+(?:\.\d+)?)\s*KV\b", model, re.IGNORECASE)
+            kv = float(found.group(1)) if found else None
+        checks.append(None if kv is None else abs(kv - reference["kv"]) < .5)
+        checks.append(None if not model else reference["family"] in model.upper().replace(" ", ""))
     else:
-        lines.append("Simulated pusher: " + (" · ".join(p for p in pusher if p) if any(pusher) else "not specified"))
-    lift_matches = bool(lift[0]) and "V8013" in lift[0]
-    pusher_matches = bool(pusher[0]) and "5230" in pusher[0]
-    return {"lines": lines, "visual": VISUAL_REFERENCE, "matches": lift_matches and pusher_matches,
-            "note": ("" if lift_matches and pusher_matches else
-                     "The 3D model shows the PT1.5 visual reference hardware; this simulation uses the "
-                     "hardware listed above. Motion shows simulated commands only.")}
+        size = [part.get("diameter_in"), part.get("pitch_in")]
+        if not all(_finite(v) for v in size):
+            found = re.search(r"(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)", model)
+            size = [float(found.group(1)), float(found.group(2))] if found else [None, None]
+        checks.append(None if size[0] is None else abs(size[0] - reference["diameter_in"]) < .05)
+        checks.append(None if size[1] is None else abs(size[1] - reference["pitch_in"]) < .05)
+    if False in checks:
+        return "differs"
+    return "match" if all(c is True for c in checks) else "unknown"
+
+
+def hardware_summary(aircraft):
+    """Compare the propulsion hardware a run simulates with the 3D model's visual reference.
+
+    Status is 'match' only when every component is known and agrees (model family and KV for
+    motors, diameter and pitch for propellers), 'differs' when any known value disagrees or the
+    profile states that a component is not installed, and 'insufficient' otherwise. Missing
+    metadata never counts as a match or as an absent component.
+    """
+    aircraft = aircraft or {}
+    components = []
+    for name, path, reference in VISUAL_HARDWARE:
+        part = _component(aircraft, path)
+        status = _compare(part, reference)
+        if name.startswith("Pusher") and aircraft.get("pusher_installed") is False:
+            status, simulated = "differs", "not installed in this model"
+        else:
+            simulated = part.get("model") if part and isinstance(part.get("model"), str) else "not recorded"
+        components.append({"name": name, "simulated": simulated, "visual": reference["label"], "status": status})
+    statuses = {c["status"] for c in components}
+    status = "differs" if "differs" in statuses else "match" if statuses == {"match"} else "insufficient"
+    marks = {"match": "matches", "differs": "differs", "unknown": "not recorded"}
+    lines = [f"{c['name']}: simulated {c['simulated']} · 3D model {c['visual']} ({marks[c['status']]})" for c in components]
+    note = {"match": "",
+            "differs": "The 3D model shows the PT1.5 visual reference hardware; this simulation uses the hardware listed "
+                       "here. Motion shows simulated commands only.",
+            "insufficient": "This recording does not name all of its propulsion hardware, so it cannot be compared fully "
+                            "with the 3D model."}[status]
+    return {"status": status, "matches": status == "match", "components": components, "lines": lines,
+            "visual": VISUAL_REFERENCE, "note": note}
 
 
 _ELEMENTS = None
