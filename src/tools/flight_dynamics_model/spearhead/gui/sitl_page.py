@@ -23,7 +23,8 @@ from .flight_setup import HOVER_DOUBLET_LABELS
 from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts, settle_view,
                             speed_values)
 from .fly_view import (ENGINEERING_ITEMS, RUDDERVATOR_NOTE, SURFACE_TRAVEL_DEG, engineering_values, fly_sample,
-                       hardware_summary, instrument_sample, instrument_seed, panel_data, viewer_config, viewer_elements)
+                       hardware_summary, instrument_sample, instrument_seed, panel_data, panel_stamp, panels_due, viewer_config,
+                       viewer_elements)
 
 # Values shown in the Engineering view besides ENGINEERING_ITEMS (from numeric_flight_values).
 MORE_VALUES = ("battery_used", "elevator")
@@ -1194,7 +1195,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         last_plot = [None]
         last_messages = [None]
         fly_run = [None, 0]  # displayed run id, page-local viewer run key
-        fly_stamp = [(None,), 0., None]  # strip: (run, row time, manifest missing), wall time, failure flag
+        fly_stamp = [(None,), 0., None]  # tables: panel_stamp, wall time, failure flag
         fly_hardware = [None]
         flying_layout = [None]
         seen_active = set()
@@ -1319,12 +1320,11 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 model_scope.classes(add="fd-scope-differs" if flagged else "", remove="" if flagged else "fd-scope-differs")
             row = view.get("truth")
             estimate = view.get("estimate")
-            stamp = (view.get("run_id"), None if row is None else row.get("time_s"), view.get("manifest") is None, view_mode[0])
+            stamp = panel_stamp(view, view_mode[0])
             # Table and engineering text are read, not watched: at most 4 updates a second during
             # a live flight. The 3D view and instruments above keep the full sample rate.
             now = time.monotonic()
-            if fly_stamp[0] == stamp or (view.get("active") and stamp[:1] == fly_stamp[0][:1] and stamp[3:] == fly_stamp[0][3:]
-                                         and now - fly_stamp[1] < .25 and (row or {}).get("failure_active") == fly_stamp[2]):
+            if not panels_due(stamp, fly_stamp, now, active=bool(view.get("active")), failure=(row or {}).get("failure_active")):
                 return
             fly_stamp[:] = [stamp, now, (row or {}).get("failure_active")]
             tables.show(panel_data(view))

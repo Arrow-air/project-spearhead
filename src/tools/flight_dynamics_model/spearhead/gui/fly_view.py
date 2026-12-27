@@ -372,6 +372,36 @@ def surface_rows(view):
     return rows
 
 
+PANEL_INTERVAL_S = .25   # tables and engineering text: at most four numerical updates a second
+
+
+def panel_stamp(view, mode):
+    """What the tables and engineering text depend on, besides the clock.
+
+    The row time and the lifecycle (motion state, session status, active, error) are separate
+    parts: a stream that goes stale, recovers, finishes, stops or fails changes the lifecycle
+    while the last row, and so its time, stays the same.
+    """
+    row = view.get("truth")
+    return (view.get("run_id"), None if row is None else row.get("time_s"), view.get("manifest") is None, mode,
+            motion_state(view), view.get("status"), bool(view.get("active")), bool(view.get("error")))
+
+
+def panels_due(stamp, last, now, *, active, failure):
+    """Whether to rebuild the tables and engineering text.
+
+    ``last`` is ``[stamp, wall time, failure flag]`` of the previous rebuild. Nothing changed:
+    no. During an active flight a new row alone waits ``PANEL_INTERVAL_S`` (the numerical update
+    limit); a new run, a view switch, a lifecycle change or an injected failure is shown at once.
+    """
+    previous = last[0]
+    if previous == stamp:
+        return False
+    only_numbers = (len(previous) == len(stamp) and stamp[0] == previous[0] and stamp[2:] == previous[2:]
+                    and failure == last[2])
+    return not (active and only_numbers and now - last[1] < PANEL_INTERVAL_S)
+
+
 def panel_data(view):
     """Numbers and fixed labels for the propulsion and control-surface tables (FlyTables)."""
     readout = propulsion_readout(view)

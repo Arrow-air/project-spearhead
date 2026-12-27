@@ -580,3 +580,42 @@ def test_tables_carry_the_verbatim_ruddervator_note():
     source = (fly_view.Path(fly_view.__file__).parent / "fly_tables.js").read_text()
     joined = "".join(part for part in __import__("re").findall(r'"((?:[^"\\]|\\.)*)"', source.split("const RUDDERVATOR_NOTE =")[1].split(";")[0]))
     assert joined == RUDDERVATOR_NOTE
+
+
+def test_tables_follow_lifecycle_changes_without_a_new_row():
+    from spearhead.gui.fly_view import PANEL_INTERVAL_S, panel_data, panel_stamp, panels_due, table_payload
+    row = {"hold": False, "time_s": 70.1, "state": [0.]*12, "pwm": [1500]*16,
+           "control": {"de": 0., "da": 0., "dr": 0., "throttle": .3, "lift_motor_throttles": [.5]*4}}
+    live = {"run_id": "r", "active": True, "status": "FREE FLIGHT", "truth": row, "manifest": {},
+            "stale_truth": False, "stale_mavlink": False}
+    steps = [("live", live),
+             ("stale, same row", {**live, "stale_truth": True, "stale_mavlink": True}),
+             ("recovered, same row", live),
+             ("finishing, same row", {**live, "finishing": True}),
+             ("recorded", {**live, "active": False, "status": "PASSED"}),
+             ("stopping", {**live, "status": "STOPPED"}),
+             ("failed", {**live, "status": "ERROR", "error": "runner exited"})]
+    last, now = [(None,), 0., None], 100.
+    for name, view in steps:
+        now += .05          # well inside the 4 Hz limit: only a lifecycle change may pass
+        stamp = panel_stamp(view, "flight")
+        assert panels_due(stamp, last, now, active=view["active"], failure=None), name
+        last = [stamp, now, None]
+        # Nothing changed: nothing is rebuilt or sent.
+        assert not panels_due(panel_stamp(view, "flight"), last, now+1, active=view["active"], failure=None), name
+    # The motion state the table styles itself with differs between those steps.
+    motions = [table_payload(panel_data(view))["m"] for _, view in steps[:5]]
+    assert motions[0] == motions[2] and len({motions[0], motions[1], motions[3]}) == 3
+
+
+def test_new_rows_alone_keep_the_four_hertz_table_limit():
+    from spearhead.gui.fly_view import PANEL_INTERVAL_S, panel_stamp, panels_due
+    view = {"run_id": "r", "active": True, "status": "FREE FLIGHT", "manifest": {}, "stale_truth": False, "stale_mavlink": False}
+    stamp = lambda t: panel_stamp({**view, "truth": {"hold": False, "time_s": t, "state": [0.]*12}}, "flight")
+    last = [stamp(10.), 50., None]
+    assert not panels_due(stamp(10.1), last, 50.1, active=True, failure=None)          # 0.1 s later: wait
+    assert panels_due(stamp(10.3), last, 50. + PANEL_INTERVAL_S, active=True, failure=None)
+    assert panels_due(stamp(10.1), last, 50.1, active=True, failure=True)              # failure: at once
+    assert panels_due(panel_stamp({**view, "truth": {"hold": False, "time_s": 10.1}}, "engineering"),
+                      last, 50.1, active=True, failure=None)                              # view switch: at once
+    assert panels_due(stamp(10.1), last, 50.1, active=False, failure=None)             # recordings are not limited
