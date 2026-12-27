@@ -158,6 +158,7 @@ proposal); servo trims are derived from the computed physical trim. The ground s
 | `telemetry.jsonl` | MAVLink messages from the firmware |
 | `logs/*.BIN` | Firmware DataFlash log |
 | `events.json`, `report.json` | Run events and the pass/fail analysis |
+| `simulation-ended.json` | Written when the flight loop reaches its planned end (not by failed or stopped runs); the Flight Deck shows "finishing" from it |
 
 A 45 s run is about 50 MB. Recordings stay under `.sitl/`, which Git ignores; curated figures
 and metrics for published results go into the information note that uses them.

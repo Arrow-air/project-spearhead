@@ -98,16 +98,19 @@ aircraft beside the instruments, then the propulsion and control-surface tables,
 screen of a 1280 × 800 window.
 
 - **Header.** *Flight Deck*, *Engineering* and *Plots* are views of this page (`?view=` keeps the
-  choice on reload); *Analyze* and *Scenarios* are separate pages. The right side shows the
-  session state: ready, queued, starting, held, live, stale, finishing (the flight clock has
-  reached its duration and the recording is being saved), stopping, finished, failed or recorded.
+  choice on reload); *Analyze* and *Scenarios* are separate pages (on phones under the
+  **More pages** menu). The right side shows the session state: ready, queued, starting, held,
+  live, stale, finishing (the runner has reached its planned end and is saving the recording;
+  shown as stale with an alert if that takes more than 30 s), stopping, finished, failed or
+  recorded.
   A saved recording is never labelled live, and the Flight Deck has no replay controls:
   recordings open read-only at their last sample.
 - **Flight line:** aircraft, the selected flight, phase (details behind its information button),
   firmware mode, arming, flight time with progress, simulation speed, link state, **Plan**
   (reopens the plan) and **Stop**, or **Start** before a flight and **Leave queue** while queued.
 - **Alerts line:** lost or stale connections (red; the firmware link only after its first
-  heartbeat, and not while a finished flight is being saved), operational limits and injected failures
+  heartbeat, and not while the runner finishes a flight that reached its planned end),
+  operational limits and injected failures
   (amber), and one line of model-coverage notes whose **Model notes** button lists every original
   message. With nothing to report during a flight the line says so.
 
@@ -139,7 +142,8 @@ failure), PWM ("No signal" at zero output), and bench-curve thrust and RPM estim
 is not recorded. **Control surfaces** shows signed bars on a ±30° scale with the run's measured
 CFD deflection range shaded and held or extrapolated samples marked; the ruddervators are
 reconstructed. Missing values show a dash, zero shows 0; stale and recorded values are
-labelled. On phones the aircraft comes first, then the instruments and the tables.
+labelled. On phones the aircraft comes first, then the instruments and the tables. A recording
+shows only the hardware, CG and mass it recorded; what it lacks reads "not recorded".
 
 **Engineering view:** angle of attack and sideslip (hidden below 1 m/s true airspeed), true
 airspeed, groundspeed (horizontal) and inertial speed (3-D, the hover acceptance speed), FDM and
