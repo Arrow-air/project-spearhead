@@ -323,3 +323,13 @@ def test_duration_limits_shown_in_plan_are_the_validation_limits():
             with pytest.raises(ValueError):
                 setup(maneuver=maneuver, duration_s=minimum - 1)
             assert setup(maneuver=maneuver, duration_s=minimum).duration_s == minimum
+
+
+def test_fly_motor_rows_name_the_right_motor():
+    """Fly's propulsion rows (seen from above) follow the FDM order through LIFT_DISPLAY_ORDER."""
+    rows = [fly_view.LIFT_MOTORS[i] for i in fly_view.LIFT_DISPLAY_ORDER]
+    labels = [f"{corner} · M{number}" for corner, number, _ in rows]
+    assert labels == ["FL · M3", "FR · M1", "RL · M2", "RR · M4"]
+    source = (GUI / "fly_tables.js").read_text()
+    assert source.count('"FL · M3", "FR · M1", "RL · M2", "RR · M4", "Pusher"') == 2
+    assert fly_view.LIFT_LOCATIONS["RL"] == "Rear left" and dict((c, n) for c, n, _ in fly_view.LIFT_MOTORS)["RL"] == 2

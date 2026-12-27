@@ -182,7 +182,9 @@ def test_hardware_comparison_uses_structured_metadata_and_never_assumes_a_match(
                                "lift_propeller": {"model": "MAD FLUXER PRO 26x7.8 MATT", "diameter_in": 26.0, "pitch_in": 7.8},
                                "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 380KV", "kv_rpm_per_v": 380},
                                                    "propeller": {"model": "APC 20x12 Sport LP20012", "diameter_in": 20.0, "pitch_in": 12.0}}})
-    assert update["status"] == "match" and update["matches"] and not update["note"]
+    assert update["status"] == "match" and update["matches"]
+    # A match with the visual reference says nothing about the hardware installed on the field aircraft.
+    assert "field aircraft" in update["note"] and "verified separately" in update["note"]
     # Same family name but another KV or propeller pitch is a difference, not a match.
     other_kv = hardware_summary({**{"lift_motor": {"model": "MAD V8013 PRO 100KV"}}})
     assert other_kv["components"][0]["status"] == "differs" and other_kv["status"] == "differs"

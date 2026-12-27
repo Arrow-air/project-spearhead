@@ -708,10 +708,13 @@ def hardware_summary(aircraft):
     status = ("differs" if "differs" in statuses else "conflict" if "conflict" in statuses
               else "match" if statuses == {"match"} else "insufficient")
     marks = {"match": "matches", "differs": "differs", "conflict": "metadata contradicts itself", "unknown": "not recorded"}
-    lines = [f"{c['name']}: simulated {c['simulated']} · 3D model {c['visual']} ({marks[c['status']]})" for c in components]
-    note = {"match": "",
+    lines = [f"{c['name']}: simulated {c['simulated']} · 3D model reference {c['visual']} ({marks[c['status']]})" for c in components]
+    # The 3D model's hardware is a visual reference; the simulated hardware comes from the run's
+    # aircraft profile. Neither states what is installed on the field aircraft.
+    field = " Neither describes the hardware installed on the field aircraft, which is verified separately."
+    note = {"match": "The simulated hardware matches the 3D model's visual reference hardware." + field,
             "differs": "The 3D model shows the PT1.5 visual reference hardware; this simulation uses the hardware listed "
-                       "here. Motion shows simulated commands only.",
+                       "here. Motion shows simulated commands only." + field,
             "conflict": "This recording's propulsion metadata contradicts itself (a structured value and its model name "
                         "disagree), so it cannot be compared with the 3D model.",
             "insufficient": "This recording does not name all of its propulsion hardware, so it cannot be compared fully "
