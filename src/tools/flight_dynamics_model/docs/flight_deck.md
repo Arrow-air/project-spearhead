@@ -13,7 +13,7 @@ flight clearance.
 
 | Area | Content |
 |---|---|
-| **Plan** | Aircraft, starting point, test, duration; collapsible starting conditions (CG, wind, failure) |
+| **Plan** | The aircraft as simulated, the stationary 3D model with motor and CG markers, the flight sequence, the flight setup, wind and failure injection, then Start |
 | **Fly** | 3D aircraft, flight instruments, propulsion and control outputs, live alerts, progress and simulation speed |
 | **Review** | Overview, Messages, Technical details, Compare with aircraft; Recorded flights. The flight plots are the Plots view |
 | **Analyze** | Model Lab (model only, no firmware) and the CG window |
@@ -22,6 +22,53 @@ The page is at `/` (`/sitl` and `/embed` show the same page). A local server run
 time; closing the tab does not stop it. **Stop flight** ends the firmware and FDM processes.
 A hosted server (`--public`) gives every visitor their own session and a flight queue; see
 [Hosting](hosting.md).
+
+## Plan
+
+**Plan** is the first view of the page when no flight is shown (`/?view=plan`). It follows the
+approved Plan design (`Spearhead-Plan-Fly.html`) and edits the same `FlightSetup` the Start
+button submits; the backend validates it again when the flight starts.
+
+- **Left: the aircraft as simulated.** Mass, nominal pack voltage, lift and pusher hardware and
+  the pusher output limit come from the selected aircraft profile. The model applies one nominal
+  pack voltage to both the lift curve and the pusher estimate; the PT1.5 build has a separate
+  pusher battery, which the model does not represent separately. **Mass properties** lists the
+  CG cases with their x position and approximate static margin; the scale places the cases from
+  aft to forward and is not a ranking. **Model details** gives the full CG, ESCs, limits,
+  inertia, AeroDB version, the CG summary computed for the selected CG and pusher, and how the
+  3D model's hardware compares with the simulated hardware.
+- **Centre: the aircraft.** The Fly 3D view in a stationary planning state: no spinning rotors,
+  no flight data, the same camera controls. Motor labels (M1 front right, M2 rear left, M3 front
+  left, M4 rear right) follow the projected hubs; clicking a label shows the motor, location and
+  propeller, and never schedules a failure. **Layers** toggles motor labels, the CG marker, the
+  body axes (x forward, y right, z down, at the CG) and the wind arrow. The wind arrow is drawn in
+  the world frame through the CG and points where the air moves (wind from 0° moves air south);
+  a dashed line marks world north. Clicking **Lift ×4** or the pusher highlights those motors.
+- **Flight sequence.** The phases of the selected test as the runner commands them. Times count
+  from release (ground starts: from lift spin-up) and are shown only where the runner fixes them;
+  requested modes are requests, and ground takeoff and landing are event-driven. Gust and failure
+  markers sit on the same clock.
+- **Right: the flight.** Start position, test, duration (−/+ in 5 s steps within the test's
+  minimum and 600 s), starting conditions and forward parameters, wind, gust (fixed at 20 s for
+  3 s, added to the steady wind; a gust after the end of the flight is reported, not moved) and
+  failure injection. Failures that the setup does not allow are listed with the reason; changing
+  the setup so that a chosen failure no longer applies removes it and says so.
+- **Status bar.** Ready, checking, requires attention, invalid, warming up, queued, starting,
+  running (read-only) or unavailable, with the reason when Start is disabled. **Notes** lists
+  blocking errors, warnings, provisional assumptions and information separately. **Save plan**
+  downloads the plan as JSON (below). **Reset defaults** returns every plan field to the backend
+  defaults and leaves recordings and running flights alone.
+
+**Start** submits exactly the plan shown, once, and opens Fly; if the server queues it, Plan stays
+read-only with **Leave queue** and opens Fly when that flight starts. While a flight runs or is
+queued, Plan shows its configuration read-only. After a flight, Plan shows that flight's setup as
+an editable draft; **Fly again** in the flight line repeats it.
+
+**Saved plans** (`spearhead-flight-plan`, `format_version` 1) hold `setup` (exactly the
+`FlightSetup` fields; `FlightSetup(**setup)` rebuilds it), `described` (scenario, CG body xyz,
+forward parameters, duration limits, time and wind conventions, gust timing) and `model`
+(aircraft id and label, AeroDB and geometry versions, pusher option, firmware). They contain no
+server paths, visitor identifiers or runtime state. The Flight Deck does not import plans.
 
 ## Starting points and tests
 
@@ -92,13 +139,13 @@ Startup (calibration, EKF, arming, motor start) takes about 1–2 minutes before
 clock starts. The page shows the stage, the simulator clock and the measured simulation speed;
 below 1× the computer is slower than real time, which does not change the physics.
 
-While a flight is shown the introduction and plan fold away. The page then follows the
+While a flight is shown the page follows the
 approved Fly design (`Spearhead-Fly.html`): one **flight line**, one **alerts line**, the
 aircraft beside the instruments, then the propulsion and control-surface tables, all on the first
 screen of a 1280 × 800 window.
 
-- **Header.** *Flight Deck*, *Engineering* and *Plots* are views of this page (`?view=` keeps the
-  choice on reload); *Analyze* and *Scenarios* are separate pages (on phones under the
+- **Header.** *Plan*, *Flight Deck*, *Engineering* and *Plots* are views of this page (`?view=`
+  keeps the choice on reload; the 3D view is shared, not reloaded); *Analyze* and *Scenarios* are separate pages (on phones under the
   **More pages** menu). The right side shows the session state: ready, queued, starting, held,
   live, stale, finishing (the runner has reached its planned end and is saving the recording;
   shown as stale with an alert if that takes more than 30 s), stopping, finished, failed or
@@ -107,7 +154,8 @@ screen of a 1280 × 800 window.
   recordings open read-only at their last sample.
 - **Flight line:** aircraft, the selected flight, phase (details behind its information button),
   firmware mode, arming, flight time with progress, simulation speed, link state, **Plan**
-  (reopens the plan) and **Stop**, or **Start** before a flight and **Leave queue** while queued.
+  (opens Plan) and **Stop**, or **Start** / **Fly again** without a running flight and
+  **Leave queue** while queued.
 - **Alerts line:** lost or stale connections (red; the firmware link only after its first
   heartbeat, and not while the runner finishes a flight that reached its planned end),
   operational limits and injected failures
