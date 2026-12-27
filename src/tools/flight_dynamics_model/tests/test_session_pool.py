@@ -4,7 +4,7 @@ import os
 import pytest
 
 from spearhead.gui.flight_setup import FlightSetup
-from spearhead.gui.session_pool import FlightPool, QueuedError, PORT_STRIDE
+from spearhead.gui.session_pool import AlreadyQueuedError, FlightPool, QueuedError, PORT_STRIDE
 
 
 class FakeProcess:
@@ -120,6 +120,32 @@ def test_extra_visitor_queues_watches_and_starts_when_a_slot_frees(tmp_path):
     assert b.manager.started and b.active()
     view = b.snapshot()
     assert view["queue_position"] is None and not view["spectating"]
+
+
+def test_a_second_tab_cannot_replace_the_queued_plan(tmp_path):
+    """Two tabs share one visitor identity: the queued plan stays the one that was queued."""
+    from dataclasses import replace
+    hosted = pool(tmp_path, max_flights=1)
+    other, owner = hosted.session("other"), hosted.session("owner")
+    other.start_configured(SETUP)                       # the last slot is taken
+    plan_a, plan_b = SETUP, replace(SETUP, duration_s=SETUP.duration_s + 30)
+    with pytest.raises(QueuedError):
+        owner.start_configured(plan_a)                  # tab 1 queues plan A
+    with pytest.raises(AlreadyQueuedError):
+        owner.start_configured(plan_b)                  # tab 2's stale, different plan B
+    assert owner.queued_setup == plan_a and hosted.queue_position(owner) == 1
+    with pytest.raises(QueuedError):
+        owner.start_configured(plan_a)                  # retrying the same plan is not a replacement
+    assert hosted.queue == ["owner"] and owner.queued_setup == plan_a
+    # Every tab sees the same authoritative entry (never the watched flight's setup).
+    assert owner.snapshot()["queue_position"] == 1 and owner.queued_setup == plan_a
+    owner.stop()                                        # leave the queue ...
+    assert owner.queued_setup is None and hosted.queue_position(owner) is None
+    with pytest.raises(QueuedError):
+        owner.start_configured(plan_b)                  # ... then plan B can be queued
+    other.manager.finish()
+    hosted.tick()                                       # promotion starts exactly plan B
+    assert owner.active() and owner.manager.started[-1][0] == plan_b.scenario and owner.queued_setup is None
 
 
 def test_spectator_cannot_stop_the_watched_flight(tmp_path):

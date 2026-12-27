@@ -43,6 +43,14 @@ class QueuedError(RuntimeError):
     """The visitor joined the queue instead of starting immediately."""
 
 
+class AlreadyQueuedError(RuntimeError):
+    """A different plan was submitted while this visitor's queued plan is waiting.
+
+    The queued plan is authoritative: a second submission (for example from a stale second tab)
+    never replaces it. Leave the queue first to queue another plan.
+    """
+
+
 class OwnerSession:
     """The Flight Deck page's view of one visitor; mirrors the SITLManager API."""
 
@@ -201,7 +209,9 @@ class FlightPool:
             if session.active():
                 raise RuntimeError("A SITL run is already active")
             if session.owner in self.queue:
-                session.queued_setup = setup
+                if session.queued_setup is not None and session.queued_setup != setup:
+                    raise AlreadyQueuedError("Your queued plan is still waiting. Leave the queue to queue a different plan.")
+                session.queued_setup = setup   # the same plan again: a retry, not a replacement
                 raise QueuedError(self.queue_text(session))
             free = [i for i, owner in enumerate(self.slots) if owner is None]
             if free and not self.queue and self.preparing_text is None:

@@ -714,7 +714,7 @@ def visitor_id(pool):
 
 def register_sitl_page(ui, pool, render_shell, *, public=False):
     """Register the Flight Deck. ``pool`` is a FlightPool or, for tests, a single SITLManager."""
-    from .session_pool import QueuedError
+    from .session_pool import AlreadyQueuedError, QueuedError
     sessions = pool.session if hasattr(pool, "session") else (lambda owner: pool)
     # One cache per server: pages of the same flight (its pilot and spectators) share builds.
     figure_cache = getattr(pool, "figure_cache", None) or FigureCache()
@@ -1126,28 +1126,46 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         interval = [.1]
         launch_started = [None]
 
-        async def start_clicked():
+        def launch_blocker(view=None):
+            """Why a new flight cannot be submitted now, or None. Start and Fly again share it."""
+            view = manager.snapshot(include_history=False) if view is None else view
             if launch_pending[0]:
-                return  # one submission per click; the button is disabled while it runs
+                return "Starting…"
+            if getattr(pool, "refusal_text", None):
+                return pool.refusal_text
+            if view.get("queue_position"):
+                return "Your plan is queued. Leave the queue to change it."
+            if view.get("active"):
+                return "Another flight is shown." if view.get("spectating") else "A flight is running."
             try:
-                setup = selected_setup()   # the exact snapshot that is submitted
+                selected_setup()
             except ValueError as exc:
-                ui.notify(str(exc), type="negative")
+                return str(exc)
+            return None
+
+        async def start_clicked():
+            # One handler for Plan's Start and the flight line's Start / Fly again. The state is read
+            # again here: a click from a page that has not refreshed yet must not submit.
+            reason = launch_blocker()
+            if reason is not None:
+                if not launch_pending[0]:
+                    ui.notify(reason, type="warning")
                 return
+            setup = selected_setup()   # the exact snapshot that is submitted
             launch_pending[0] = True
             launch_started[0] = time.monotonic()
             refresh()
             refresh_timer.interval = .1
             try:
                 await asyncio.to_thread(manager.start_configured, setup)
-                submitted[0] = setup
                 set_view("flight")
                 # Bring the flight line, Stop and the aircraft into view.
                 ui.run_javascript("requestAnimationFrame(() => window.scrollTo({top: 0}))")
             except QueuedError as exc:
-                submitted[0] = setup
                 awaiting_queue[0] = True
                 ui.notify(str(exc), type="info", timeout=8000)
+            except AlreadyQueuedError as exc:
+                ui.notify(str(exc), type="warning", timeout=8000)
             except Exception as exc:
                 ui.notify(str(exc), type="negative")
             finally:
@@ -1168,7 +1186,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                failure.value if failure_on.value else "none",
                                number(failure_time, "the failure time") if failure_on.value else (failure_time.value or 0), pusher.value).validate()
 
-        submitted = [None]        # the setup this page last submitted (started or queued)
+        draft_before_queue = [None]  # this tab's own draft while the session's queued plan is shown
         awaiting_queue = [False]  # queued from this page: open Fly when that flight starts
         cleared_failure = [None]  # a failure removed because the new setup does not allow it
         adjusted = [None]         # a duration raised to the new test's minimum
@@ -1834,6 +1852,25 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     set_view("flight")   # the queued flight this page submitted has started
             if not queued and not own_active:
                 awaiting_queue[0] = False
+            # The session's queued plan is authoritative in every tab of this visitor (never a
+            # spectated flight's setup). A tab's own different draft is kept and shown again if
+            # the visitor leaves the queue.
+            queued_plan = getattr(manager, "queued_setup", None) if queued and not own_active else None
+            if isinstance(queued_plan, FlightSetup):
+                try:
+                    shown = selected_setup()
+                except ValueError:
+                    shown = None
+                if shown != queued_plan:
+                    if draft_before_queue[0] is None:
+                        draft_before_queue[0] = shown if shown is not None else "invalid"
+                    apply_setup(queued_plan)
+            elif draft_before_queue[0] is not None and not own_active and not launch_pending[0]:
+                previous, draft_before_queue[0] = draft_before_queue[0], None
+                if isinstance(previous, FlightSetup):
+                    apply_setup(previous)   # left the queue: this tab's own draft returns
+            elif own_active:
+                draft_before_queue[0] = None
             prototype_setup = aircraft.value == "pt15"
             hover_setup = not forward_start(initial_point.value)
             prototype_forward = prototype_setup and not hover_setup
@@ -1847,8 +1884,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 blocking = str(exc)
                 plan_summary.text = "Check the flight settings."
             refresh_plan(view, draft, locked=locked, queued=queued, spectating=spectating, own_active=own_active)
-            start.set_enabled(not locked and not blocking and not getattr(pool, "refusal_text", None))
-            start_short.set_enabled(not locked and not blocking)
+            blocker = launch_blocker(view)
+            start.set_enabled(blocker is None)
+            start_short.set_enabled(blocker is None)
             start_short.set_visibility(not active and not queued and not spectating)
             start_short.text = "Starting…" if activity else "Fly again" if view.get("run_id") else "Start"
             start_short.props('aria-label="Start a new flight with the plan shown in Plan"')
