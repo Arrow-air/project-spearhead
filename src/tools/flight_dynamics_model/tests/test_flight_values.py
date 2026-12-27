@@ -7,7 +7,7 @@ from spearhead.gui.flight_values import VALUE_LABELS, numeric_flight_values, fli
 
 def test_numeric_values_transform_body_velocity_and_preserve_motor_order():
     view = {'truth': {'state': [0, 0, -80, 10, 0, 0, 0, math.pi/6, -math.pi/2, .1, -.2, .3],
-                      'control': {'throttle': .42}, 'pwm': [1500]*4+[1601, 1602, 1603, 1604]}}
+                      'true_airspeed_m_s': 10., 'control': {'throttle': .42}, 'pwm': [1500]*4+[1601, 1602, 1603, 1604]}}
     values = numeric_flight_values(view)
     assert values['airspeed'] == '10.00' and values['altitude'] == '80.00'
     assert values['climb'] == '5.00'  # positive upward; body w=0 is not earth-vertical speed
@@ -23,12 +23,20 @@ def test_numeric_values_transform_body_velocity_and_preserve_motor_order():
 def test_missing_and_zero_signal_values_are_not_invented_measurements():
     assert set(numeric_flight_values({}).values()) == {'—'}
     assert list(numeric_flight_values({})) == list(VALUE_LABELS)
-    row = {'state': [0]*12, 'control': {'throttle': 0}, 'pwm': [0]*8}
+    row = {'state': [0]*12, 'control': {'throttle': 0}, 'pwm': [0]*8, 'true_airspeed_m_s': 0.}
     values = numeric_flight_values({'truth': row})
     assert values['pusher'] == '0.0' and values['airspeed'] == '0.00'
     assert values['lift_fr'] == '—'
-    row['state'][3] = float('nan')
+    row['true_airspeed_m_s'] = float('nan')
     assert numeric_flight_values({'truth': row})['airspeed'] == '—'
+
+
+def test_true_airspeed_is_never_replaced_by_groundspeed():
+    # Older rows without the air-relative speed show a dash, not inertial speed.
+    row = {'state': [0, 0, -50, 22, 1, 0, 0, 0, 0, 0, 0, 0], 'control': {}, 'pwm': []}
+    assert numeric_flight_values({'truth': row})['airspeed'] == '—'
+    row['true_airspeed_m_s'] = 18.25  # headwind: air-relative speed differs from groundspeed
+    assert numeric_flight_values({'truth': row})['airspeed'] == '18.25'
 
 
 def test_live_bootstrap_saved_and_stale_readings_have_distinct_status():

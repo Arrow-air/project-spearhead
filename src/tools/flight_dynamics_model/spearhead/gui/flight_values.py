@@ -38,11 +38,9 @@ def numeric_flight_values(view):
         phi, theta = x[6:8]
         # State velocities are body-frame components; climb is earth vertical.
         down = -math.sin(theta)*x[3] + math.sin(phi)*math.cos(theta)*x[4] + math.cos(phi)*math.cos(theta)*x[5]
-        # Air-relative speed when the run records it (wind runs); otherwise inertial speed.
-        tas = row.get("true_airspeed_m_s")
-        if not isinstance(tas, (int, float)):
-            tas = math.sqrt(sum(v*v for v in x[3:6]))
-        values.update(airspeed=display(tas), altitude=display(-x[2]),
+        # True airspeed is the recorded air-relative speed only. Groundspeed (inertial
+        # speed) is never shown in its place; rows without it show a dash.
+        values.update(airspeed=display(row.get("true_airspeed_m_s")), altitude=display(-x[2]),
                       climb=display(-down), heading=display(round(math.degrees(x[8]) % 360, 1) % 360, 1))
         for key, value in zip(("roll_rate", "pitch_rate", "yaw_rate"), x[9:12]):
             values[key] = display(math.degrees(value), 1)
