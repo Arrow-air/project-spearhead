@@ -6,7 +6,7 @@ import math
 import numpy as np
 import pytest
 
-from spearhead.gui.flight_values import air_value, numeric_flight_values
+from spearhead.gui.flight_values import air_value, flight_alerts, numeric_flight_values
 from spearhead.gui.sitl_page import sitl_figures
 from spearhead.gui.sitl_session import RunObserver
 from spearhead.rotations import euler_body_to_ned
@@ -117,3 +117,25 @@ def test_display_history_keeps_recorded_air_values(tmp_path):
     observer.poll()
     history = observer.snapshot()["history"]
     assert [r["air"][0] for r in history] == pytest.approx([22., 22.])
+
+
+def test_alerts_merge_overlapping_model_notes_but_keep_every_message():
+    row = recorded_row(1., (15., 0., 0.), None)
+    row.update(control={"de": math.radians(-18), "throttle": .9}, control_coverage_exceeded=True,
+               control_coverage={"extrapolated_surfaces": ["elevator"]},
+               pusher={"above_sustainable_current": True, "sustainable_current_a": 24}, failure_active=True)
+    alerts = flight_alerts({"truth": row, "active": True, "stale_truth": True, "run_id": "r"})
+    assert alerts["critical"] == ["FDM connection stale"]
+    assert alerts["operational"] == ["Failure injected", "Pusher above 24 A sustainable current"]
+    assert alerts["model"] == ["Elevator beyond measured ±15° CFD data",
+                               "Below 20 m/s: wing-body aero from 25 m/s data; 10–15 m/s CFD shows less lift",
+                               "Model uses estimates outside measured aerodynamic data",
+                               "Control deflection extrapolated: elevator"]
+    assert alerts["model_summary"] == ("Elevator beyond measured ±15° CFD data · extrapolated · "
+                                       "Below 20 m/s: aerodynamics from 25 m/s data")
+    recorded = flight_alerts({"truth": row, "active": False, "run_id": "r"})
+    assert recorded["critical"] == [] and recorded["recorded"]
+    quiet = flight_alerts({"truth": recorded_row(1., (22., 0., 0.), None), "active": True, "run_id": "r"})
+    assert quiet == {"critical": [], "operational": [], "model": [], "model_summary": "", "recorded": False}
+    starting = flight_alerts({"truth": None, "active": True, "stale_truth": True, "stale_mavlink": True, "run_id": "r"})
+    assert starting["critical"] == []

@@ -113,3 +113,51 @@ def live_alerts(row, cells=12):
     if isinstance(voltage, (int, float)) and voltage < LOW_CELL_V*cells:
         alerts.append(f"Lift pack below {LOW_CELL_V:g} V/cell")
     return alerts
+
+
+# Live alerts that describe model coverage rather than the flight itself.
+MODEL_ALERT_PREFIXES = ("Elevator beyond measured", "Outside measured aerodynamic data", "Below 20 m/s")
+
+
+def flight_alerts(view):
+    """Alerts for one snapshot, grouped by kind, with nothing dropped.
+
+    ``critical``: lost or stale simulator/firmware connections. ``operational``: injected
+    failures and current or voltage limits. ``model``: aerodynamic coverage, extrapolation and
+    low-speed data notes; ``model_summary`` merges the overlapping ones into one line and
+    ``model`` keeps every original message for the details view.
+    """
+    row = view.get("truth")
+    active = bool(view.get("active"))
+    critical, model = [], []
+    # Before the first truth row the run is still starting, which the status line reports.
+    if active and row is not None and view.get("stale_truth"):
+        critical.append("FDM connection stale")
+    if active and row is not None and view.get("stale_mavlink"):
+        critical.append("MAVLink connection stale")
+    alerts = live_alerts(row)
+    operational = [a for a in alerts if not a.startswith(MODEL_ALERT_PREFIXES)]
+    model = [a for a in alerts if a.startswith(MODEL_ALERT_PREFIXES)]
+    extrapolated = []
+    if row is not None:
+        if row.get("control_coverage_exceeded"):
+            model.append("Model uses estimates outside measured aerodynamic data")
+        extrapolated = list((row.get("control_coverage") or {}).get("extrapolated_surfaces", []))
+        if extrapolated:
+            model.append("Control deflection extrapolated: " + ", ".join(extrapolated))
+    parts = []
+    for alert in alerts:
+        if alert.startswith("Elevator beyond measured"):
+            parts.append(alert + (" · extrapolated" if "elevator" in extrapolated else ""))
+        elif alert.startswith("Outside measured aerodynamic data"):
+            parts.append(alert)
+        elif alert.startswith("Below 20 m/s"):
+            parts.append("Below 20 m/s: aerodynamics from 25 m/s data")
+    others = [s for s in extrapolated if not (s == "elevator" and any(p.startswith("Elevator beyond") for p in parts))]
+    if others:
+        parts.append("Control deflection extrapolated: " + ", ".join(others))
+    if row is not None and row.get("control_coverage_exceeded") and not parts:
+        parts.append("Model uses estimates outside measured aerodynamic data")
+    historical = not active and view.get("run_id") is not None
+    return {"critical": critical, "operational": operational, "model": model,
+            "model_summary": " · ".join(parts), "recorded": historical}

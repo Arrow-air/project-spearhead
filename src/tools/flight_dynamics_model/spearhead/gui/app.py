@@ -681,7 +681,9 @@ def _render_page_shell(ui) -> None:
                 ("Scenarios", "/scenario-library", path == "/scenario-library")]
     with ui.header().classes("items-center justify-between fd-arrow-header text-white"):
         with ui.row().classes("items-center gap-2"):
-            ui.html('<img src="https://www.arrowair.com/images/arrow-flint_logo-lockup-white2x.png" alt="Arrow" style="width:118px;height:36px;object-fit:contain">')
+            # Local copy of Arrow's official lockup (assets/brand/SOURCES.md); the alt text is the fallback.
+            ui.html('<img src="/flight-deck-assets/brand/arrow-flint_logo-lockup-white2x.png" alt="Arrow" '
+                    'class="fd-brand-logo" width="118" height="36">')
             ui.label("SPEARHEAD").classes("fd-brand-caption")
         with ui.row().classes("items-center fd-nav"):
             for label, target, active in nav:
