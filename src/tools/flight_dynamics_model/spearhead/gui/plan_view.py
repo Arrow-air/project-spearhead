@@ -362,14 +362,16 @@ def plan_from_export(data):
 
 # ------------------------------------------------------------------ viewer overlay
 
-def plan_overlay(setup_or_error, summary, *, focus=None, editable=True, label=None):
+def plan_overlay(setup_or_error, summary, *, focus=None, editable=True, label=None, cg_key=None):
     """The numbers and short labels the viewer needs to annotate the stationary aircraft.
 
     ``focus`` is ``"lift"``, ``"pusher"`` or a marker id the user inspects. A scheduled failure
     is shown as scheduled, never as having happened.
     """
     setup = None if isinstance(setup_or_error, Exception) else setup_or_error
-    case = cg_case(setup.cg_case) if setup else None
+    # The CG marker follows the selected case even while another field is invalid.
+    key = setup.cg_case if setup else cg_key
+    case = cg_case(key) if key in TRANSITION_CGS else None
     failure = None
     if setup and setup.failure != "none":
         target = failure_target(setup.failure)

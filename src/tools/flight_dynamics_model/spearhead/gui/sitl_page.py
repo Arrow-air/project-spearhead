@@ -13,15 +13,16 @@ from .fast_figure import FigureCache
 from .plotting import _flight_deck_base_figure
 from .flight_setup import (AIRCRAFT, POINTS, MANEUVERS, MIN_DURATION, FlightSetup,
                            TRANSITION_CGS, TRANSITION_CG_X, TRANSITION_CG_Z, TRANSITION_PARAMETERS,
-                           FAILURES, GUST_START_S, PUSHERS,
+                           FAILURES, GUST_DURATION_S, GUST_START_S, PUSHERS,
                            forward_start, maneuver_options)
-from ..aircraft import aircraft_summary, load_aircraft_config
+from ..aircraft import aircraft_summary, load_aircraft_config, pusher_options
 from ..sitl.ground_control import QUADPLANE_MODES, PLANE_MODES, MODE_HELP, MODE_NAMES, session_modes
 from ..sitl.doublets import DOUBLETS, doublet_delta
 from ..sitl.hover_doublets import HOVER_DOUBLETS
 from .flight_setup import HOVER_DOUBLET_LABELS
 from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts, settle_view,
                             speed_values)
+from . import plan_view
 from .fly_view import (ENGINEERING_ITEMS, RUDDERVATOR_NOTE, SURFACE_TRAVEL_DEG, engineering_values, fly_sample,
                        hardware_summary, instrument_sample, instrument_seed, panel_data, panel_stamp, panels_due, viewer_config,
                        viewer_elements)
@@ -719,6 +720,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
     figure_cache = getattr(pool, "figure_cache", None) or FigureCache()
     current_models = {name: aircraft_summary(load_aircraft_config(name, aerodynamics="tail_update_2026_10_07"))
                       for name in AIRCRAFT}
+    # Plan shows the hardware of the selected pusher option; the profile and AeroDB are shared.
+    plan_models = {(name, option): aircraft_summary(load_aircraft_config(name, aerodynamics="tail_update_2026_10_07", pusher=option))
+                   for name in AIRCRAFT for option in pusher_options(name)}
     @ui.page("/embed")
     @ui.page("/")
     @ui.page("/sitl")
@@ -731,7 +735,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             note = DeferredText(_info_note(ui, label, text))
             deferred.append(note)
             return note
-        preset = FlightSetup(**(manager.snapshot(include_history=False).get("flight_setup") or {}))
+        queued_setup = getattr(manager, "queued_setup", None)
+        preset = queued_setup if isinstance(queued_setup, FlightSetup) else \
+            FlightSetup(**(manager.snapshot(include_history=False).get("flight_setup") or {}))
         with ui.dialog() as history_dialog, ui.card().classes("fd-panel text-slate-200 w-full max-w-xl p-5 gap-4"):
             with ui.row().classes("w-full items-center justify-between"):
                 ui.label("Recorded flights").classes("text-lg font-semibold")
@@ -763,28 +769,21 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             })();
             </script>''')
         with ui.column().classes("fd-console fd-workspace fd-fly-page w-full gap-0" + (" fd-embed" if embedded else "")) as workspace:
-            with ui.row().classes("w-full items-center justify-between fd-intro"):
-                with ui.column().classes("gap-1 fd-intro-main"):
-                    ui.label("PROJECT SPEARHEAD / SIMULATION").classes("fd-eyebrow fd-intro-eyebrow")
-                    ui.label("Flight Deck").classes("fd-title")
-                    ui.label("Choose a flight. Follow the aircraft. Understand the result.").classes("fd-muted text-sm fd-intro-subtitle")
-                    with ui.row().classes("items-center gap-1 fd-firmware-note"):
-                        ui.icon("memory", size="16px")
-                        ui.label(f"ArduPilot {FIRMWARE_VERSION}")
-                        info_note(ui, "ArduPilot firmware information", f"Runs the official ArduPlane {FIRMWARE_VERSION} executable on " + ("the simulation server" if public else "this computer") + " using Software-in-the-Loop (SITL). ArduPilot runs its state estimator, flight modes and controllers, and supplies the motor and servo outputs. The Spearhead model supplies simulated sensors and aircraft physics. Binary identity and firmware version are checked before flight; the exact commit and binary hash are recorded. The aircraft model remains provisional.")
-                    cg_summary = ui.label("").classes("fd-muted text-xs fd-intro-cg")
-                with ui.column().classes("items-end gap-1 fd-intro-side"):
-                    progress = ui.label("").classes("fd-muted text-xs")
-                    history_button = ui.button("Recorded flights", icon="history", on_click=history_dialog.open, color=None).props("flat dense no-caps").classes("text-xs fd-quiet-button")
-            with ui.element("div").classes("fd-workflow w-full").props('aria-label="Flight workflow"'):
-                workflow_steps = []
-                for number, title, detail in [(1, "Plan", "Choose your flight"), (2, "Fly", "Follow live progress"), (3, "Review", "Understand the result")]:
-                    with ui.row().classes("fd-workflow-step items-center gap-3") as step:
-                        ui.label(str(number)).classes("fd-step-number")
-                        with ui.column().classes("gap-0"):
-                            ui.label(title).classes("font-medium text-sm")
-                            ui.label(detail).classes("fd-muted text-xs fd-step-detail")
-                    workflow_steps.append(step)
+            # Plan header: what is being planned, the firmware, recordings and reset.
+            with ui.element("div").classes("fd-plan-top w-full") as plan_top:
+                ui.label("Flight plan").classes("fd-plan-top-title")
+                plan_crumb = ui.label("").classes("fd-plan-crumb")
+                plan_scope = ui.label("").classes("fd-plan-scope").props('role="status"')
+                ui.element("span").classes("fd-plan-top-space")
+                with ui.row().classes("items-center gap-1 no-wrap fd-firmware-note"):
+                    ui.icon("memory", size="16px")
+                    ui.label(f"ArduPilot {FIRMWARE_VERSION}")
+                    info_note(ui, "ArduPilot firmware information", f"Runs the official ArduPlane {FIRMWARE_VERSION} executable on " + ("the simulation server" if public else "this computer") + " using Software-in-the-Loop (SITL). ArduPilot runs its state estimator, flight modes and controllers, and supplies the motor and servo outputs. The Spearhead model supplies simulated sensors and aircraft physics. Binary identity and firmware version are checked before flight; the exact commit and binary hash are recorded. The aircraft model remains provisional.")
+                progress = ui.label("").classes("fd-plan-progress")
+                history_button = ui.button("Recorded flights", icon="history", on_click=history_dialog.open, color=None).props('flat dense no-caps aria-label="Recorded flights"').classes("fd-quiet-button fd-plan-history")
+                back_to_flight = ui.button("Back to flight", icon="flight", color=None).props("flat dense no-caps").classes("fd-quiet-button")
+                reset_button = ui.button("Reset defaults", icon="restart_alt", color=None).props('flat dense no-caps aria-label="Reset defaults"').classes("fd-quiet-button fd-plan-reset")
+            workflow_steps = []
             queue_banner = ui.label("").classes("w-full fd-notice fd-notice-queue").props('role="status" aria-live="polite"')
             queue_banner.set_visibility(False)
             # Flight line: aircraft, flight, phase, mode, arming, time, pace, link and actions.
@@ -844,49 +843,166 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 mode_help = info_note(ui, "Flight mode information", MODE_HELP[18])
                 apply_mode = ui.button("Change mode", icon="swap_horiz", color=None).props("flat dense no-caps").classes("fd-quiet-button")
                 command_status = ui.label("").classes("text-sm")
-            with ui.expansion("Plan your flight", value=True, icon="flight_takeoff").classes("w-full fd-plan").props('header-class="fd-plan-header"') as plan_panel:
-                with ui.column().classes("w-full gap-3"):
-                    with ui.element("div").classes("fd-setup-grid"):
-                        aircraft = ui.select(AIRCRAFT, value=preset.aircraft, label="Aircraft").props("dark outlined dense").classes("w-full")
-                        initial_point = ui.select(POINTS[preset.aircraft], value=preset.initial_point, label="Start position").props("dark outlined dense").classes("w-full")
-                        maneuver = ui.select(maneuver_options(preset.aircraft, preset.initial_point),
-                                             value=preset.maneuver, label="Flight test").props("dark outlined dense").classes("w-full")
-                        duration = ui.number("Flight duration (s)", value=preset.duration_s, min=15, max=600, step=5).props("dark outlined dense").classes("w-full")
-                    with ui.row().classes("items-center gap-1"):
-                        plan_summary = ui.label("").classes("text-sm fd-plan-summary")
-                        setup_hint = info_note(ui, "Flight setup information")
-                    with ui.expansion("Starting conditions & model settings", icon="tune").classes("w-full fd-advanced") as advanced_settings:
-                        ui.label("Adjust the starting point or compare saved model assumptions. Controller parameters stay frozen.").classes("fd-muted text-xs mb-3")
-                        with ui.element("div").classes("fd-condition-grid w-full"):
-                            altitude = ui.number("Initial altitude (m)", value=preset.altitude_m, min=6, max=110, step=1).props("dark outlined dense").classes("w-full")
-                            speed = ui.number("Initial airspeed (m/s)", value=preset.speed_m_s, min=0, max=30, step=1).props("dark outlined dense").classes("w-full")
-                        with ui.row().classes("w-full gap-3 mt-3") as transition_choices:
-                            cg_case = ui.select(TRANSITION_CGS, value=preset.cg_case, label="Transition CG").props("dark outlined dense").classes("grow min-w-0")
-                            transition_parameters = ui.select(TRANSITION_PARAMETERS, value=preset.transition_parameters, label="Transition parameters").props("dark outlined dense").classes("grow min-w-0")
-                            pusher = ui.select(PUSHERS, value=preset.pusher, label="Pusher motor (20×12 propeller)").props("dark outlined dense").classes("grow min-w-0")
-                        with ui.row().classes("w-full items-center gap-1 mt-2") as cg_card_row:
-                            cg_card_label = ui.label("").classes("text-xs")
-                            info_note(ui, "CG summary information", "For the selected CG and pusher motor with the October AeroDB: stick-fixed static margin at 22 m/s trim, elevator trim at 20/22/24 m/s with ±30° travel, pusher command and current at 22 m/s, and the busiest lift rotor's thrust as a fraction of its thrust at 95 % spin in static hover. Elevator beyond ±15° relies on extrapolated control data. These are model estimates, not a measured CG envelope.")
-                        ui.label("Wind and failures · times count from release (ground starts: from motor spin-up)").classes("fd-muted text-xs mt-3")
-                        with ui.element("div").classes("fd-condition-grid w-full") as condition_choices:
-                            wind_speed = ui.number("Wind (m/s)", value=preset.wind_speed_m_s, min=0, max=15, step=1).props("dark outlined dense").classes("w-full")
-                            wind_from = ui.number("Wind from (°)", value=preset.wind_from_deg, min=0, max=359, step=15).props("dark outlined dense").classes("w-full")
-                            gust = ui.number(f"Gust at {GUST_START_S:g} s (m/s)", value=preset.gust_m_s, min=0, max=10, step=1).props("dark outlined dense").classes("w-full")
-                        with ui.row().classes("w-full gap-3 mt-3"):
-                            failure = ui.select(FAILURES, value=preset.failure, label="Failure").props("dark outlined dense").classes("grow min-w-0")
-                            failure_time = ui.number("Failure at (s)", value=preset.failure_time_s, min=0, max=600, step=1).props("dark outlined dense").classes("w-40")
-                    with ui.row().classes("w-full items-center gap-3 fd-flight-actions"):
-                        start = ui.button("Start flight", icon="play_arrow", color=None).props("unelevated no-caps").classes("fd-primary-button")
-                        ui.space()
-                        ui.label("Startup runs before the flight clock begins.").classes("fd-muted text-xs")
-                        info_note(ui, "Flight timing information", "Startup usually takes 1–2 minutes before the flight clock starts. Flight duration is simulated time; real time depends on computer speed. " + ("Your flight stops shortly after you close this page. Stop flight ends it at once." if public else "Closing this tab keeps the simulator running. Stop flight ends the run."))
-                    setup_error = ui.label("").classes("fd-warn-text text-sm").props('role="status"')
             error = ui.label("").classes("w-full fd-notice fd-notice-error whitespace-pre-wrap").props('role="alert"')
             FlyViewer, FlyInstruments, FlyTables = viewer_elements()
-            # Aircraft beside the instrument column; engineering values or plots on demand; then the tables.
+
+            def rail_title(icon, text):
+                with ui.row().classes("items-center no-wrap fd-plan-h2"):
+                    ui.icon(icon, size="20px").props('aria-hidden="true"')
+                    ui.label(text)
+
+            def rail_label(text):
+                return ui.label(text).classes("fd-plan-label")
+
+            def rail_value(name, info=None, notes=None):
+                with ui.row().classes("fd-plan-value no-wrap"):
+                    with ui.row().classes("items-center gap-1 no-wrap min-w-0"):
+                        ui.label(name)
+                        if info is not None:
+                            note = info_note(ui, f"{name} information", info)
+                            if notes is not None:
+                                notes.append(note)
+                    return ui.label("—").classes("fd-plan-value-text")
+
+            field = "dark outlined dense options-dense hide-bottom-space"
+
+            class PlanNumber(ui.number):
+                """A number field that keeps what was typed; FlightSetup.validate explains a value out
+                of range instead of the field changing it. min/max stay as input hints."""
+
+                def sanitize(self):
+                    pass
+            # One grid for both pages: the plan columns and sequence join the aircraft in Plan; the
+            # instrument column joins it in Fly. The same 3D view is moved, never created twice.
             with ui.element("div").classes("fd-main w-full"):
+                with ui.element("section").classes("fd-plan-rail fd-plan-specs").props('aria-label="Aircraft and model"'):
+                    with ui.element("div").classes("fd-plan-group"):
+                        rail_title("flight", "Aircraft")
+                        rail_label("Airframe")
+                        aircraft = ui.select(AIRCRAFT, value=preset.aircraft).props(field + ' aria-label="Aircraft"').classes("w-full fd-plan-field")
+                        spec_mass = rail_value("Mass", "Simulation build estimate of the configuration, not a weighed aircraft.")
+                        voltage_notes = []
+                        spec_voltage = rail_value("Nominal voltage", "", voltage_notes)
+                        spec_voltage_note = voltage_notes[0]
+                    with ui.element("div").classes("fd-plan-group"):
+                        rail_title("settings_input_component", "Propulsion")
+                        lift_heading = rail_label("Lift ×4")
+                        with ui.element("button").classes("fd-plan-part").props('type="button" aria-pressed="false"') as lift_part:
+                            lift_part_main = ui.label("—").classes("fd-plan-part-main")
+                            lift_part_sub = ui.label("").classes("fd-plan-part-sub")
+                        rail_label("Pusher")
+                        with ui.element("button").classes("fd-plan-part").props('type="button" aria-pressed="false"') as pusher_part:
+                            pusher_part_main = ui.label("—").classes("fd-plan-part-main")
+                            pusher_part_sub = ui.label("").classes("fd-plan-part-sub")
+                        pusher = ui.select(PUSHERS, value=preset.pusher).props(field + ' aria-label="Pusher motor option"').classes("w-full fd-plan-field fd-plan-pusher")
+                    with ui.element("div").classes("fd-plan-group"):
+                        rail_title("adjust", "Mass properties")
+                        rail_label("CG preset")
+                        cg_case = ui.select({case["id"]: case["label"].split(" (")[0] for case in plan_view.cg_cases()},
+                                            value=preset.cg_case).props(field + ' aria-label="CG preset"').classes("w-full fd-plan-field")
+                        spec_cg_x = rail_value("CG x")
+                        spec_margin = rail_value("Static margin", "Approximate stick-fixed static margin at 22 m/s from the backend case definition (October AeroDB estimate); not a measured value.")
+                        cg_warning = ui.label("").classes("fd-plan-warn-text")
+                        with ui.element("div").classes("fd-plan-cg-track").props('role="img"') as cg_track:
+                            cg_dot = ui.element("i")
+                        with ui.row().classes("fd-plan-ends no-wrap"):
+                            ui.label("Aft")
+                            ui.label("Forward")
+                        ui.label("Position among the defined cases; forward is not better.").classes("fd-plan-small")
+                    with ui.expansion("Model details").classes("w-full fd-plan-details").props("dense") as model_details_panel:
+                        cg_summary = ui.label("").classes("fd-plan-small fd-num")
+                        detail_rows = {key: rail_value(label) for key, label in (
+                            ("cg_z", "CG z"), ("lift_esc", "Lift ESC"), ("pusher_esc", "Pusher ESC"),
+                            ("limit", "Pusher output limit"), ("current", "Pusher current limit"),
+                            ("inertia", "Inertia Ixx / Iyy / Izz"), ("aero", "AeroDB"), ("visual", "3D model"))}
+                        with ui.row().classes("w-full items-center gap-1 no-wrap") as cg_card_row:
+                            cg_card_label = ui.label("").classes("fd-plan-small")
+                            info_note(ui, "CG summary information", "For the selected CG and pusher motor with the October AeroDB: stick-fixed static margin at 22 m/s trim, elevator trim at 20/22/24 m/s with ±30° travel, pusher command and current at 22 m/s, and the busiest lift rotor's thrust as a fraction of its thrust at 95 % spin in static hover. Elevator beyond ±15° relies on extrapolated control data. These are model estimates, not a measured CG envelope.")
+                        detail_note = ui.label("").classes("fd-plan-small")
                 viewer = FlyViewer().classes("fd-main-viewer")
                 instruments = FlyInstruments().classes("fd-aside")
+                with ui.element("section").classes("fd-plan-seq").props('aria-label="Flight sequence"'):
+                    with ui.row().classes("w-full items-baseline no-wrap fd-plan-seq-head"):
+                        ui.label("Flight sequence").classes("fd-plan-h2")
+                        seq_time = ui.label("").classes("fd-plan-seq-time")
+                    seq_steps = ui.html("", sanitize=False).classes("w-full")
+                    seq_note = ui.label("").classes("fd-plan-small fd-plan-seq-note")
+                with ui.element("section").classes("fd-plan-rail fd-plan-settings").props('aria-label="Flight setup"'):
+                    with ui.element("div").classes("fd-plan-group"):
+                        rail_title("tune", "Flight setup")
+                        rail_label("Start position")
+                        initial_point = ui.select(POINTS[preset.aircraft], value=preset.initial_point).props(field + ' aria-label="Start position"').classes("w-full fd-plan-field")
+                        with ui.row().classes("items-center gap-1 no-wrap"):
+                            rail_label("Maneuver")
+                            setup_hint = info_note(ui, "Flight setup information")
+                        maneuver = ui.select(maneuver_options(preset.aircraft, preset.initial_point),
+                                             value=preset.maneuver).props(field + ' aria-label="Maneuver"').classes("w-full fd-plan-field")
+                        duration_label = rail_label("Duration · s")
+                        with ui.row().classes("fd-plan-stepper no-wrap"):
+                            duration_down = ui.button("−", color=None).props('flat dense aria-label="Shorter by 5 s"').classes("fd-plan-step")
+                            duration = PlanNumber(value=preset.duration_s, min=15, max=600, step=5).props(
+                                'dark borderless dense hide-bottom-space input-class="text-center" aria-label="Flight duration in seconds"').classes("grow")
+                            duration_up = ui.button("+", color=None).props('flat dense aria-label="Longer by 5 s"').classes("fd-plan-step")
+                        duration_note = ui.label("").classes("fd-plan-small")
+                        plan_summary = ui.label("").classes("fd-plan-small fd-plan-summary")
+                        with ui.expansion("Start conditions & parameters").classes("w-full fd-plan-details").props("dense") as advanced_settings:
+                            with ui.element("div").classes("fd-plan-pair"):
+                                with ui.column().classes("gap-0 min-w-0"):
+                                    altitude_label = rail_label("Initial altitude · m")
+                                    altitude = PlanNumber(value=preset.altitude_m, min=6, max=110, step=1).props(field + ' aria-label="Initial altitude in metres"').classes("w-full fd-plan-field")
+                                with ui.column().classes("gap-0 min-w-0"):
+                                    speed_label = rail_label("Initial airspeed · m/s")
+                                    speed = PlanNumber(value=preset.speed_m_s, min=0, max=30, step=1).props(field + ' aria-label="Initial airspeed in metres per second"').classes("w-full fd-plan-field")
+                            with ui.column().classes("w-full gap-0") as transition_choices:
+                                transition_label = rail_label("Forward parameters")
+                                transition_parameters = ui.select(TRANSITION_PARAMETERS, value=preset.transition_parameters).props(field + ' aria-label="Forward parameters"').classes("w-full fd-plan-field")
+                            ui.label("Named start positions use their own altitude or speed; editing one selects the custom position. Controller parameters stay frozen.").classes("fd-plan-small")
+                    with ui.element("div").classes("fd-plan-group"):
+                        with ui.row().classes("items-center gap-1 no-wrap"):
+                            rail_title("air", "Environment")
+                            info_note(ui, "Wind information", f"Wind from is meteorological: the direction the wind blows from, clockwise from north. From 0° the air moves south. The gust is a 1-cosine gust added to the steady wind in the same direction; it starts {GUST_START_S:g} s after release (ground starts: after lift spin-up) and lasts {GUST_DURATION_S:g} s. Its timing is fixed.")
+                        with ui.element("div").classes("fd-plan-pair") as condition_choices:
+                            with ui.column().classes("gap-0 min-w-0"):
+                                rail_label("Wind · m/s")
+                                wind_speed = PlanNumber(value=preset.wind_speed_m_s, min=0, max=15, step=1).props(field + ' aria-label="Wind speed in metres per second"').classes("w-full fd-plan-field")
+                            with ui.column().classes("gap-0 min-w-0"):
+                                rail_label("Wind from · °")
+                                wind_from = PlanNumber(value=preset.wind_from_deg, min=0, max=359, step=15).props(field + ' aria-label="Wind from, degrees"').classes("w-full fd-plan-field")
+                            with ui.column().classes("gap-0 min-w-0"):
+                                rail_label("Gust · m/s")
+                                gust = PlanNumber(value=preset.gust_m_s, min=0, max=10, step=1).props(field + ' aria-label="Gust in metres per second"').classes("w-full fd-plan-field")
+                            ui.label(f"At {GUST_START_S:g} s · {GUST_DURATION_S:g} s · added to the wind").classes("fd-plan-small fd-plan-gust-note")
+                        wind_text = ui.label("").classes("fd-plan-small")
+                        gust_text = ui.label("").classes("fd-plan-warn-text")
+                    with ui.element("div").classes("fd-plan-group"):
+                        with ui.row().classes("w-full items-center no-wrap"):
+                            rail_title("bolt", "Failure injection")
+                            ui.space()
+                            failure_on = ui.switch(value=preset.failure != "none").props('dense color="red-4" aria-label="Failure injection"').classes("fd-plan-switch")
+                        failure_off = ui.label("No failure").classes("fd-plan-small")
+                        with ui.column().classes("w-full gap-0") as failure_fields:
+                            rail_label("Component")
+                            failure = ui.select({key: label for key, label in FAILURES.items() if key != "none"},
+                                                value=preset.failure if preset.failure != "none" else "lift_fr_out").props(field + ' aria-label="Failure component"').classes("w-full fd-plan-field")
+                            rail_label("Cut at · s")
+                            failure_time = PlanNumber(value=preset.failure_time_s, min=0, max=600, step=1).props(field + ' aria-label="Failure time in seconds"').classes("w-full fd-plan-field")
+                            failure_text = ui.label("").classes("fd-plan-fault-text")
+                        failure_cleared = ui.label("").classes("fd-plan-warn-text").props('role="status"')
+                        failure_unavailable = ui.label("").classes("fd-plan-small")
+            # Plan status bar: readiness, the reasons behind it, Save plan and Start.
+            with ui.element("div").classes("fd-plan-bar w-full").props('role="region" aria-label="Plan status"') as plan_bar:
+                plan_icon = ui.icon("check_circle").classes("fd-plan-state-icon").props('aria-hidden="true"')
+                with ui.column().classes("gap-0 min-w-0 fd-plan-state"):
+                    plan_state = ui.label("").classes("fd-plan-state-title").props('role="status" aria-live="polite"')
+                    plan_detail = ui.label("").classes("fd-plan-state-detail")
+                with ui.button(icon="notes", color=None).props('flat dense no-caps aria-haspopup="menu"').classes("fd-quiet-button fd-plan-notes") as plan_notes_button:
+                    plan_notes_text = ui.label("Notes").classes("fd-plan-notes-text")
+                    with ui.menu().props('anchor="top right" self="bottom right"').classes("fd-plan-notes-menu"):
+                        plan_notes = ui.html("", sanitize=False).classes("fd-plan-notes-list")
+                info_note(ui, "Flight timing information", "Startup usually takes 1–2 minutes before the flight clock starts. Flight duration is simulated time; real time depends on computer speed. " + ("Your flight stops shortly after you close this page. Stop flight ends it at once." if public else "Closing this tab keeps the simulator running. Stop flight ends the run."))
+                save_plan = ui.button("Save plan", icon="download", color=None).props('flat no-caps aria-label="Save plan as JSON"').classes("fd-quiet-button fd-plan-save")
+                leave_queue = ui.button("Leave queue", icon="close", color=None).props("outline no-caps").classes("fd-line-stop")
+                start = ui.button("Start flight", icon="play_arrow", color=None).props("unelevated no-caps").classes("fd-primary-button")
             with ui.element("div").classes("fd-extra fd-engineering w-full").props('aria-label="Engineering values"') as engineering_panel:
                 engineering_readouts, engineering_units = {}, {}
                 for key, label, unit, explanation in ENGINEERING_ITEMS:
@@ -1011,18 +1127,26 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         launch_started = [None]
 
         async def start_clicked():
+            if launch_pending[0]:
+                return  # one submission per click; the button is disabled while it runs
+            try:
+                setup = selected_setup()   # the exact snapshot that is submitted
+            except ValueError as exc:
+                ui.notify(str(exc), type="negative")
+                return
             launch_pending[0] = True
             launch_started[0] = time.monotonic()
             refresh()
-            # The introduction and plan fold away; bring the flight line, Stop and the aircraft into view
-            # (the Start button may have been far down the page, particularly on phones).
-            ui.run_javascript("requestAnimationFrame(() => window.scrollTo({top: 0}))")
             refresh_timer.interval = .1
             try:
-                await asyncio.to_thread(manager.start_configured, selected_setup())
-                plan_panel.value = False
-                set_plan_open(False)
+                await asyncio.to_thread(manager.start_configured, setup)
+                submitted[0] = setup
+                set_view("flight")
+                # Bring the flight line, Stop and the aircraft into view.
+                ui.run_javascript("requestAnimationFrame(() => window.scrollTo({top: 0}))")
             except QueuedError as exc:
+                submitted[0] = setup
+                awaiting_queue[0] = True
                 ui.notify(str(exc), type="info", timeout=8000)
             except Exception as exc:
                 ui.notify(str(exc), type="negative")
@@ -1030,12 +1154,67 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 launch_pending[0] = False
             refresh()
 
+        def number(field, name):
+            value = field.value
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"Enter a number for {name}")
+            return value
+
         def selected_setup():
             return FlightSetup(aircraft.value, initial_point.value, maneuver.value,
-                               duration.value, altitude.value, speed.value,
+                               number(duration, "the duration"), number(altitude, "the altitude"), number(speed, "the airspeed"),
                                cg_case.value, transition_parameters.value,
-                               wind_speed.value or 0, wind_from.value or 0, gust.value or 0,
-                               failure.value, failure_time.value or 0, pusher.value).validate()
+                               number(wind_speed, "the wind"), number(wind_from, "the wind direction"), number(gust, "the gust"),
+                               failure.value if failure_on.value else "none",
+                               number(failure_time, "the failure time") if failure_on.value else (failure_time.value or 0), pusher.value).validate()
+
+        submitted = [None]        # the setup this page last submitted (started or queued)
+        awaiting_queue = [False]  # queued from this page: open Fly when that flight starts
+        cleared_failure = [None]  # a failure removed because the new setup does not allow it
+        adjusted = [None]         # a duration raised to the new test's minimum
+        plan_focus = [None]       # "lift", "pusher" or None: highlighted propulsion
+
+        def apply_setup(recipe):
+            """Show ``recipe`` in the plan fields without triggering the change handlers' rules."""
+            syncing_setup[0] = True
+            try:
+                aircraft.value = recipe.aircraft
+                initial_point.set_options(POINTS[recipe.aircraft], value=recipe.initial_point)
+                maneuver.set_options(maneuver_options(recipe.aircraft, recipe.initial_point), value=recipe.maneuver)
+                altitude.max = 1000 if recipe.is_forward else 110
+                speed.min = 22 if recipe.is_forward else 0
+                duration.min = MIN_DURATION.get(recipe.maneuver, 15)
+                duration.value = recipe.duration_s
+                altitude.value = recipe.altitude_m
+                speed.value = recipe.speed_m_s
+                cg_case.value = recipe.cg_case
+                transition_parameters.value = recipe.transition_parameters
+                wind_speed.value, wind_from.value, gust.value = recipe.wind_speed_m_s, recipe.wind_from_deg, recipe.gust_m_s
+                failure_on.value = recipe.failure != "none"
+                if recipe.failure != "none":
+                    failure.value = recipe.failure
+                failure_time.value = recipe.failure_time_s
+                pusher.value = recipe.pusher
+            finally:
+                syncing_setup[0] = False
+
+        def keep_compatible_failure():
+            """Clear a scheduled failure the changed setup does not allow, and say so."""
+            if not failure_on.value:
+                return
+            try:
+                draft = selected_setup()
+            except ValueError:
+                draft = None
+            if draft is None:
+                draft = FlightSetup(aircraft.value, initial_point.value, maneuver.value, max(duration.value or 0, MIN_DURATION.get(maneuver.value, 15)),
+                                    altitude.value, speed.value, cg_case.value, transition_parameters.value,
+                                    wind_speed.value or 0, wind_from.value or 0, gust.value or 0,
+                                    failure.value, failure_time.value or 0, pusher.value)
+            _, removed = plan_view.compatible_failure(draft)
+            if removed:
+                failure_on.value = False
+                cleared_failure[0] = f"{removed['label']} was removed: {removed['reason'].rstrip('.')}."
 
         syncing_setup = [False]
         setup_run = [None]
@@ -1087,6 +1266,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             await compare_file(target)
         cg_card_key = [None]
 
+        cg_checking = [False]
+
         async def update_cg_card():
             from nicegui import run
             from ..cg_card import cg_card, cg_card_text
@@ -1096,14 +1277,22 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if key == cg_card_key[0]:
                 return
             cg_card_key[0] = key
+            cg_checking[0] = True
             cg_card_label.text = "Computing static margin, elevator trim and hover headroom for this CG…"
+            refresh()
+            # Debounce: quick successive choices compute only the last one.
+            await asyncio.sleep(.35)
+            if cg_card_key[0] != key:
+                return
             try:
                 card = await run.cpu_bound(cg_card, *key)
                 text = cg_card_text(card)
             except Exception as exc:
                 text = f"CG summary unavailable: {exc}"
-            if cg_card_key[0] == key:
+            if cg_card_key[0] == key:   # a newer choice may have started meanwhile: keep only the latest
                 cg_card_label.text = text
+                cg_checking[0] = False
+                refresh()
 
         def schedule_cg_card():
             from nicegui import background_tasks
@@ -1118,6 +1307,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 initial_point.set_options(POINTS[aircraft.value], value="hover20" if hover else "trim28")
                 maneuver.set_options(maneuver_options(aircraft.value, initial_point.value), value="interactive")
                 altitude.value, speed.value = (20, 0) if hover else (100, 28)
+                keep_compatible_failure()
             finally:
                 syncing_setup[0] = False
             refresh()
@@ -1144,6 +1334,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     altitude.value = int(point[5:])
                 elif point.startswith("trim"):
                     speed.value = int(point[4:])
+                keep_compatible_failure()
             finally:
                 syncing_setup[0] = False
             refresh()
@@ -1162,8 +1353,14 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if syncing_setup[0]:
                 return
             minimum = MIN_DURATION.get(maneuver.value, 15)
-            if duration.value is not None and duration.value < minimum:
-                duration.value = minimum
+            if isinstance(duration.value, (int, float)) and duration.value < minimum:
+                adjusted[0] = f"Duration raised from {duration.value:g} s to {minimum} s, the minimum for this test."
+                syncing_setup[0] = True
+                try:
+                    duration.value = minimum
+                finally:
+                    syncing_setup[0] = False
+            keep_compatible_failure()
             refresh()
 
         async def stop_clicked():
@@ -1172,6 +1369,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             refresh()
 
         start.on_click(start_clicked)
+        # The flight line's Start / Fly again submits the plan shown in Plan (it had no handler before).
+        start_short.on_click(start_clicked)
         stop.on_click(stop_clicked)
         async def mode_clicked():
             try:
@@ -1187,7 +1386,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             try:
                 await asyncio.to_thread(manager.load_completed, recording.value)
                 history_dialog.close()
-                plan_panel.value = False
+                set_view("flight")
             except Exception as exc:
                 ui.notify(str(exc), type="negative")
             refresh()
@@ -1245,28 +1444,23 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             model_toggle.props(f'aria-expanded="{str(value).lower()}" icon-right="{"expand_more" if value else "chevron_right"}"')
         model_toggle.on_click(lambda: set_model_open(not model_open[0]))
 
-        show_plan = [False]
-
-        def set_plan_open(value):
-            """While a flight is shown the plan is folded into the flight line's Plan button."""
-            show_plan[0] = value
-            workspace.classes(add="fd-show-plan" if value else "", remove="" if value else "fd-show-plan")
-            plan_toggle.props(f'aria-expanded="{str(value).lower()}"')
-            if value:
-                plan_panel.value = True
-                ui.run_javascript("document.querySelector('.fd-plan')?.scrollIntoView({behavior: 'smooth', block: 'start'})")
-        plan_toggle.on_click(lambda: set_plan_open(not show_plan[0]))
-        plan_again.on_click(lambda: set_plan_open(True))
-
-        # Flight Deck views: the flight (default), engineering values and plots. The header
-        # buttons switch them in place; ?view= in the address keeps the choice on reload.
+        # Pages: Plan, and the Fly views (flight, engineering values, plots). The header buttons
+        # switch them in place; ?view= in the address keeps the choice on reload. The 3D view,
+        # its WebGL context and the refresh timer are shared: switching moves, never rebuilds.
         view_mode = ["flight"]
-        requested_view = ui.context.client.request.query_params.get("view", "flight")
+        page_mode = ["plan"]
+        requested_view = ui.context.client.request.query_params.get("view")
+        if requested_view is None:
+            first = manager.snapshot(include_history=False)
+            requested_view = "flight" if first.get("run_id") or first.get("active") else "plan"
 
         def set_view(name, push=True):
-            name = name if name in ("flight", "engineering", "plots") else "flight"
-            view_mode[0] = name
-            workspace.classes(remove="fd-view-flight fd-view-engineering fd-view-plots", add=f"fd-view-{name}")
+            name = name if name in ("plan", "flight", "engineering", "plots") else "flight"
+            page_mode[0] = "plan" if name == "plan" else "fly"
+            if name != "plan":
+                view_mode[0] = name
+            workspace.classes(remove="fd-mode-plan fd-mode-fly", add=f"fd-mode-{page_mode[0]}")
+            workspace.classes(remove="fd-view-flight fd-view-engineering fd-view-plots", add=f"fd-view-{view_mode[0]}")
             for key, button in (shell or {}).get("views", {}).items():
                 if key == name:
                     button.props('aria-current="page"')
@@ -1275,7 +1469,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     button.props(remove="aria-current")
                     button.classes(remove="fd-nav-active")
             if push and not embedded:
-                ui.run_javascript("history.replaceState(null, '', " + ("'/'" if name == "flight" else f"'/?view={name}'") + ")")
+                ui.run_javascript(f"history.replaceState(null, '', '/?view={name}')")
+            plan_key[0] = None  # redraw the plan (or leave it) at once
             if name == "plots" and not plots:
                 from .visible_plotly import VisiblePlotly
                 with plots_panel:
@@ -1288,6 +1483,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             refresh()
         for key, button in (shell or {}).get("views", {}).items():
             button.on_click(lambda _, key=key: set_view(key))
+        plan_toggle.on_click(lambda: set_view("plan"))
+        plan_again.on_click(lambda: set_view("plan"))
+        back_to_flight.on_click(lambda: set_view("flight"))
 
         def update_fly(view, displayed_aircraft, historical):
             """Fly views: viewer, instruments and tables from numbers; engineering text when shown."""
@@ -1296,13 +1494,17 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 fly_run[0] = view.get("run_id")
                 fly_run[1] += 1
             aircraft_data = displayed_aircraft   # resolved by aircraft_for_view: never another run's hardware
+            if page_mode[0] == "plan":
+                viewer.show(None, viewer_config(plan_state_now[0]["viewer_aircraft"]), plan_state_now[0]["overlay"])
+                seeded[0] = None   # Fly's hidden instruments and tables are not fed; reseeded on return
+                return
             viewer.show(fly_sample(view, fly_run[1]), viewer_config(aircraft_data))
             seed = None
             if seeded[0] != fly_run[1]:
                 seeded[0] = fly_run[1]
                 seed = instrument_seed(view, fly_run[1])
             instruments.show(instrument_sample(view, fly_run[1]), seed)
-            plan_toggle.set_visibility(not historical)
+            plan_toggle.set_visibility(True)
             history_mini.set_visibility(historical)
             flying = bool(view.get("run_id")) or bool(view.get("active")) or launch_pending[0]
             if flying_layout[0] != flying:
@@ -1343,10 +1545,251 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             ui.run_javascript("document.querySelector('.fd-detail-tabs')?.scrollIntoView({behavior: 'smooth', block: 'start'})")
         pace = SimulationPace()
 
+        plan_key = [None]
+        plan_state_now = [{"viewer_aircraft": {}, "overlay": None}]
+        plan_shown = {}
+
+        def put(element, text):
+            """Send a label's text only when it changed (the plan refreshes with the page timer)."""
+            if plan_shown.get(id(element)) != text:
+                plan_shown[id(element)] = text
+                element.text = text
+
+        def put_visible(element, visible):
+            key = ("visible", id(element))
+            if plan_shown.get(key) != visible:
+                plan_shown[key] = visible
+                element.set_visibility(visible)
+
+        def put_html(element, content):
+            key = ("html", id(element))
+            if plan_shown.get(key) != content:
+                plan_shown[key] = content
+                element.set_content(content)
+
+        def plan_model():
+            return plan_models.get((aircraft.value, pusher.value)) or current_models.get(aircraft.value) or {}
+
+        def sequence_html(sequence, events, duration_s):
+            from html import escape
+            timed = [e for e in events["events"] if e["within"] != "outside"]
+            items = []
+            for step in sequence["steps"]:
+                when = ("" if step["start_s"] is None else
+                        f"{step['start_s']:g}–{step['end_s']:g} s" if step["end_s"] is not None else f"from {step['start_s']:g} s")
+                cls = " fd-plan-step-late" if step.get("beyond_end") else ""
+                items.append(f'<li class="fd-plan-stepitem{cls}"><b>{escape(step["title"])}</b>'
+                             f'<small>{escape(step["detail"])}</small><small class="fd-num">{escape(when)}</small></li>')
+            marks = "".join(
+                f'<span class="fd-plan-mark fd-plan-mark-{e["kind"]}" style="left:{min(100, 100*e["start_s"]/duration_s):.2f}%" '
+                f'title="{escape(e["label"])}"></span>' for e in timed if duration_s > 0)
+            axis = (f'<div class="fd-plan-clock" aria-hidden="true"><span>0 s</span>{marks}<span>{duration_s:g} s</span></div>'
+                    if timed else "")
+            return f'<ol class="fd-plan-steps" aria-label="Planned phases">{"".join(items)}</ol>{axis}'
+
+        def notes_html(check):
+            from html import escape
+            parts = []
+            for key, title in (("blocking", "Blocking"), ("warnings", "Warnings"), ("assumptions", "Provisional assumptions"), ("info", "Information")):
+                if check.get(key):
+                    parts.append(f'<p class="fd-plan-note-head fd-plan-note-{key}">{title}</p>'
+                                 + "".join(f'<p class="fd-plan-note">{escape(text)}</p>' for text in check[key]))
+            return "".join(parts) or '<p class="fd-plan-note">No notes.</p>'
+
+        def refresh_plan(view, draft, *, locked, queued, spectating, own_active):
+            """The Plan page from the draft and the backend's own definitions; sends only changes."""
+            summary = plan_model()
+            setup = None if isinstance(draft, Exception) else draft
+            case = plan_view.cg_case(cg_case.value)
+            # The selected CG case, not the profile's, places the aircraft and its marker.
+            viewer_aircraft = {**summary, "cg_body_xyz_m": [TRANSITION_CG_X[cg_case.value], 0., TRANSITION_CG_Z]}
+            overlay = plan_view.plan_overlay(draft, summary, focus=plan_focus[0], editable=not locked, cg_key=cg_case.value,
+                                             label="Plan · queued plan, read-only" if queued else
+                                             "Plan · running flight's configuration" if locked else "Plan · stationary aircraft")
+            plan_state_now[0] = {"viewer_aircraft": viewer_aircraft, "overlay": overlay}
+            if page_mode[0] != "plan":
+                plan_key[0] = None
+                return
+            check = plan_view.plan_check(draft)
+            refused, warming = getattr(pool, "refusal_text", None), getattr(pool, "preparing_text", None)
+            shown_run = bool(view.get("run_id")) or bool(view.get("active"))
+            if refused:
+                level, title, detail = "unavailable", "Simulator unavailable", refused
+            elif launch_pending[0]:
+                level, title, detail = "starting", "Starting flight…", "Submitting exactly this plan."
+            elif queued:
+                level, title, detail = "queued", f"Queued · position {view.get('queue_position')}", view.get("queue_text") or ""
+            elif own_active:
+                level, title, detail = "running", "Flight running · plan is read-only", "This is the running flight's configuration. Back to flight to follow it."
+            elif spectating or view.get("active"):
+                level, title, detail = "running", "Another flight is shown · read-only", "Plan can be edited when it ends."
+            elif check["level"] == "invalid":
+                level, title, detail = "invalid", "Invalid configuration · Start disabled", check["blocking"][0]
+            elif warming:
+                level, title, detail = "warming", "Simulator warming up", f"{warming} Start queues this plan until it is ready."
+            elif cg_checking[0]:
+                level, title, detail = "checking", "Checking model trim…", "Start is available; the CG summary updates when ready."
+            elif check["warnings"]:
+                level, title, detail = "attention", "Requires attention", check["warnings"][0]
+            else:
+                level, title, detail = "ready", "Ready to simulate", check["info"][0] if check["info"] else plan_summary.text
+            icon = {"ready": "check_circle", "invalid": "error", "attention": "warning", "checking": "hourglass_top",
+                    "warming": "hourglass_top", "queued": "schedule", "starting": "hourglass_top", "running": "lock",
+                    "unavailable": "block"}[level]
+            panel = plan_view.aircraft_panel(summary)
+            sequence = plan_view.flight_sequence(setup) if setup else None
+            events = plan_view.planned_events(setup) if setup else {"events": []}
+            options = plan_view.failure_options(setup if setup else FlightSetup(aircraft.value, initial_point.value, maneuver.value,
+                                                                                  max(duration.value or 0, MIN_DURATION.get(maneuver.value, 15)),
+                                                                                  altitude.value or 0, speed.value or 0, cg_case.value,
+                                                                                  transition_parameters.value, pusher=pusher.value))
+            hardware = hardware_summary(summary)
+            key = (repr(draft), level, title, detail, locked, shown_run, plan_focus[0], cleared_failure[0], adjusted[0], cg_checking[0],
+                   failure_on.value, failure.value, pusher.value, aircraft.value, cg_case.value, repr(options))
+            if key == plan_key[0]:
+                return
+            plan_key[0] = key
+            # Header and scope.
+            put(plan_crumb, f"{AIRCRAFT[aircraft.value].split(' · ')[0]}  /  {maneuver.options.get(maneuver.value, maneuver.value) if isinstance(maneuver.options, dict) else maneuver.value}")
+            put(plan_scope, "Queued plan · read-only" if queued else "Running flight · read-only" if locked else
+                "Draft · from the shown flight" if shown_run else "Draft")
+            put_visible(back_to_flight, shown_run)
+            # Aircraft and propulsion: the selected configuration, as the model holds it.
+            put(spec_mass, "—" if panel["mass_kg"] is None else f"{panel['mass_kg']:.1f} kg")
+            put(spec_voltage, "—" if panel["voltage_v"] is None else f"{panel['voltage_v']:.1f} V")
+            spec_voltage_note.text = panel["voltage_note"]
+            lift, push = panel["lift"], panel["pusher"]
+            put(lift_heading, f"Lift ×{lift['count']}")
+            put(lift_part_main, lift["motor"] or "Not recorded")
+            put(lift_part_sub, " · ".join(x for x in (lift["propeller"], lift["esc"]) if x))
+            put(pusher_part_main, push["motor"] or ("Not installed" if not push["installed"] else "Not recorded"))
+            put(pusher_part_sub, " · ".join(x for x in (push["propeller"],
+                                                       None if push["output_limit_pct"] is None else f"{push['output_limit_pct']:g} % output limit") if x))
+            for part, name in ((lift_part, "lift"), (pusher_part, "pusher")):
+                selected = plan_focus[0] == name
+                if plan_shown.get(("focus", name)) != selected:
+                    plan_shown[("focus", name)] = selected
+                    part.classes(add="fd-plan-part-on" if selected else "", remove="" if selected else "fd-plan-part-on")
+                    part.props(f'aria-pressed="{str(selected).lower()}"')
+            put_visible(pusher, len(PUSHERS) > 1)
+            # Mass properties: the backend case, with its approximate margin.
+            put(spec_cg_x, f"{case['x_mm']:+g} mm")
+            put(spec_margin, "not stated" if case["static_margin_pct"] is None else f"≈ {case['static_margin_pct']:g} %")
+            put(cg_warning, "Elevator-limited at this CG." if case["elevator_limited"] else "")
+            put_visible(cg_warning, case["elevator_limited"])
+            if plan_shown.get("cg_dot") != case["position"]:
+                plan_shown["cg_dot"] = case["position"]
+                cg_dot.style(replace=f"left: {100*case['position']:.2f}%")
+                cg_track.props(f'aria-label="CG {case["x_mm"]:+g} mm on the aft-to-forward scale of the defined cases"')
+            put(cg_summary, f"Simulation CG body xyz: x {case['x_mm']:+g} · y 0 · z {case['z_mm']:+g} mm (target, not measured) · x forward, y right, z down")
+            pusher_esc = (summary.get("pusher_estimate") or {}).get("esc") if isinstance(summary.get("pusher_estimate"), dict) else None
+            inertia = summary.get("inertia_kg_m2")
+            for name, text in (("cg_z", f"{case['z_mm']:+g} mm"), ("lift_esc", lift["esc"] or "—"),
+                               ("pusher_esc", (pusher_esc or {}).get("model", "—") if isinstance(pusher_esc, dict) else "—"),
+                               ("limit", "not set" if push["output_limit_pct"] is None else f"{push['output_limit_pct']:g} %"),
+                               ("current", "—" if push["current_limit_a"] is None else f"{push['current_limit_a']:g} A"),
+                               ("inertia", "—" if not inertia else " / ".join(f"{inertia[i][i]:g}" for i in range(3)) + " kg·m²"),
+                               ("aero", panel["aero_database_version"] or "—"),
+                               ("visual", {"match": "matches simulated hardware", "differs": "differs from simulated hardware",
+                                           "conflict": "hardware metadata conflicts", "insufficient": "simulated hardware not fully recorded"}[hardware["status"]])):
+                put(detail_rows[name], text)
+            put(detail_note, " · ".join(hardware["lines"]) + ". " + hardware["visual"] + (" " + hardware["note"] if hardware["note"] else ""))
+            # Sequence and environment, on the flight clock.
+            if sequence:
+                put(seq_time, f"{sequence['duration_s']:g} s · {events['clock']}")
+                put_html(seq_steps, sequence_html(sequence, events, sequence["duration_s"]))
+                put(seq_note, " ".join(x for x in (sequence["note"], " · ".join(e["label"] for e in events["events"])) if x))
+            else:
+                put(seq_time, "")
+                put_html(seq_steps, '<p class="fd-plan-small">Shown when the configuration is valid.</p>')
+                put(seq_note, "")
+            minimum = MIN_DURATION.get(maneuver.value, 15)
+            put(duration_note, (adjusted[0] + " " if adjusted[0] else "") + f"Minimum {minimum} s · maximum {plan_view.MAX_DURATION_S} s")
+            wind = wind_speed.value or 0
+            if wind or gust.value:
+                frm = (wind_from.value or 0) % 360
+                names = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
+                put(wind_text, f"From {frm:g}° ({names[round(frm/45) % 8]}) · the air moves toward {names[round((frm+180)/45) % 8]} · world frame")
+            else:
+                put(wind_text, "Calm")
+            gust_event = next((e for e in events["events"] if e["kind"] == "gust"), None)
+            gust_warning = ("" if gust_event is None or gust_event["within"] == "inside" else
+                            f"The flight ends before the gust starts ({GUST_START_S:g} s); it will not occur." if gust_event["within"] == "outside" else
+                            f"The flight ends during the gust ({GUST_START_S:g}–{GUST_START_S+GUST_DURATION_S:g} s).")
+            put(gust_text, gust_warning)
+            put_visible(gust_text, bool(gust_warning))
+            # Failure injection: supported and allowed components only; the time is validated.
+            on = bool(failure_on.value)
+            put_visible(failure_off, not on)
+            put_visible(failure_fields, on)
+            allowed = {o["id"]: o["label"] for o in options if o["available"] is not False}
+            if on and failure.value not in allowed:
+                allowed[failure.value] = FAILURES[failure.value]
+            if plan_shown.get("failure_options") != allowed:
+                plan_shown["failure_options"] = allowed
+                failure.set_options(allowed, value=failure.value if failure.value in allowed else next(iter(allowed), None))
+            target = plan_view.failure_target(failure.value)
+            put(failure_text, "" if not on else
+                (f"{target[0]} · {target[1]} · " if target else "") + f"cut at {failure_time.value or 0:g} s · scheduled, not active")
+            unavailable = [f"{o['label'].split(' (')[0]}: {o['reason'].rstrip('.')}" for o in options if o["available"] is False]
+            put(failure_unavailable, ("Unavailable for this plan: " + "; ".join(unavailable)) if unavailable else "")
+            put(failure_cleared, cleared_failure[0] or "")
+            put_visible(failure_cleared, bool(cleared_failure[0]))
+            # Status bar.
+            if plan_icon.name != icon:
+                plan_icon.set_name(icon)
+            plan_bar.classes(replace=f"fd-plan-bar w-full fd-plan-{level}")
+            put(plan_state, title)
+            put(plan_detail, detail)
+            count = sum(len(check[key]) for key in ("blocking", "warnings", "assumptions", "info"))
+            put(plan_notes_text, f"Notes · {count}")
+            if plan_shown.get("notes_label") != count:
+                plan_shown["notes_label"] = count
+                plan_notes_button.props(f'aria-label="Plan notes: {count}"')
+            put_html(plan_notes, notes_html(check))
+            save_plan.set_enabled(setup is not None)
+            put_visible(leave_queue, queued and not own_active)
+            put_visible(start, not queued and not view.get("active"))
+
+        def set_focus(name):
+            plan_focus[0] = None if plan_focus[0] == name else name
+            refresh()
+
+        def reset_plan():
+            """Backend defaults for every plan field; recordings and the running state are untouched."""
+            apply_setup(FlightSetup().validate())
+            cleared_failure[0] = None
+            plan_focus[0] = None
+            refresh()
+            schedule_cg_card()
+
+        def save_plan_clicked():
+            import json
+            try:
+                setup = selected_setup()
+            except ValueError as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            data = plan_view.plan_export(setup, plan_model(), firmware=FIRMWARE_VERSION)
+            ui.download.content(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                                f"spearhead-flight-plan-{setup.maneuver}.json", "application/json")
+
+        def step_duration(delta):
+            minimum = MIN_DURATION.get(maneuver.value, 15)
+            value = duration.value if isinstance(duration.value, (int, float)) and math.isfinite(duration.value) else minimum
+            duration.value = min(plan_view.MAX_DURATION_S, max(minimum, value + delta))
+
+        refreshing = [False]
+
         def refresh():
+            # Field changes made during a refresh (recipe sync, option lists) do not start a nested one.
+            if refreshing[0]:
+                return
+            refreshing[0] = True
             try:
                 refresh_view()
             finally:
+                refreshing[0] = False
                 for item in deferred:
                     item.flush()
 
@@ -1378,73 +1821,54 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 if not launch_pending[0] and view.get("time_s") is not None:
                     startup_elapsed.text += f" · sim clock {view['time_s']:.1f} s"
                 startup_estimate.text = activity["estimate"]
-            start.text = "Starting…" if activity else "Start flight"
-            plan_panel.props('label="Plan your next flight"' if not active and view.get("run_id") else 'label="Plan your flight"')
+            start.text = "Starting…" if launch_pending[0] else "Start flight"
             # Show the actual recipe when a shared session or recording changes.
             # After synchronization, completed-run fields can be edited for a new flight.
             if view.get("flight_setup") and setup_run[0] != view.get("run_id") and not spectating:
-                recipe = FlightSetup(**view["flight_setup"]).validate()
-                syncing_setup[0] = True
-                try:
-                    aircraft.value = recipe.aircraft
-                    initial_point.set_options(POINTS[recipe.aircraft], value=recipe.initial_point)
-                    maneuver.set_options(maneuver_options(recipe.aircraft, recipe.initial_point), value=recipe.maneuver)
-                    altitude.max = 1000 if recipe.is_forward else 110
-                    speed.min = 22 if recipe.is_forward else 0
-                    duration.min = MIN_DURATION.get(recipe.maneuver, 15)
-                    duration.value = recipe.duration_s
-                    altitude.value = recipe.altitude_m
-                    speed.value = recipe.speed_m_s
-                    cg_case.value = recipe.cg_case
-                    transition_parameters.value = recipe.transition_parameters
-                    wind_speed.value, wind_from.value, gust.value = recipe.wind_speed_m_s, recipe.wind_from_deg, recipe.gust_m_s
-                    failure.value, failure_time.value = recipe.failure, recipe.failure_time_s
-                    pusher.value = recipe.pusher
-                    setup_run[0] = view.get("run_id")
-                    plan_panel.value = False
-                finally:
-                    syncing_setup[0] = False
+                apply_setup(FlightSetup(**view["flight_setup"]).validate())
+                setup_run[0] = view.get("run_id")
+                cleared_failure[0] = None
+            if awaiting_queue[0] and own_active:
+                awaiting_queue[0] = False
+                if page_mode[0] == "plan":
+                    set_view("flight")   # the queued flight this page submitted has started
+            if not queued and not own_active:
+                awaiting_queue[0] = False
             prototype_setup = aircraft.value == "pt15"
             hover_setup = not forward_start(initial_point.value)
             prototype_forward = prototype_setup and not hover_setup
             ground_setup = initial_point.value == "ground"
             try:
-                plan_summary.text = flight_plan_text(selected_setup())
-                setup_error.text = ""
+                draft = selected_setup()
+                plan_summary.text = flight_plan_text(draft)
+                blocking = ""
             except ValueError as exc:
-                setup_error.text = str(exc)
-                plan_summary.text = "Check the flight settings below."
-            setup_error.set_visibility(bool(setup_error.text))
-            start.set_enabled(not locked and not setup_error.text)
-            start_short.set_enabled(not locked and not setup_error.text)
+                draft = exc
+                blocking = str(exc)
+                plan_summary.text = "Check the flight settings."
+            refresh_plan(view, draft, locked=locked, queued=queued, spectating=spectating, own_active=own_active)
+            start.set_enabled(not locked and not blocking and not getattr(pool, "refusal_text", None))
+            start_short.set_enabled(not locked and not blocking)
             start_short.set_visibility(not active and not queued and not spectating)
-            start_short.text = "Starting…" if activity else "Start"
+            start_short.text = "Starting…" if activity else "Fly again" if view.get("run_id") else "Start"
+            start_short.props('aria-label="Start a new flight with the plan shown in Plan"')
             stop.text = "Leave queue" if queued and not own_active else "Stop"
             stop.props(f'aria-label="{"Leave the queue" if queued and not own_active else "Stop flight"}"')
             stop.set_enabled(own_active or queued)
             stop.set_visibility(own_active or queued)
             for field in (aircraft, initial_point, maneuver, duration, altitude, cg_case, transition_parameters,
-                          wind_speed, wind_from, gust, failure, failure_time, pusher):
+                          wind_speed, wind_from, gust, failure, failure_time, pusher, failure_on, duration_down,
+                          duration_up, reset_button):
                 field.set_enabled(not locked)
             forward_choices = aircraft.value == "pt15"
             transition_choices.set_visibility(forward_choices)
             cg_card_row.set_visibility(forward_choices)
-            cg_case.label = "Simulation CG (target, not measured)"
-            transition_parameters.label = "Forward parameters"
-            caption = (TRANSITION_CGS[cg_case.value] + " · " + TRANSITION_PARAMETERS[transition_parameters.value]
-                       + " · pusher " + PUSHERS[pusher.value].split(" · ")[0]
-                       if forward_choices else "Altitude and airspeed")
-            if wind_speed.value or gust.value:
-                caption += f" · wind {wind_speed.value or 0:g} m/s" + (f" + {gust.value:g} m/s gust" if gust.value else "")
-            if failure.value != "none":
-                caption += " · " + FAILURES[failure.value]
-            advanced_settings.props(f'caption="{caption}"')
             speed.set_enabled(not locked and not hover_setup)
             # Keep numeric limits numeric; props strings also reach server-side sanitization.
             altitude.min = 3 if ground_setup else 6
             altitude.max = 30 if ground_setup else 110 if hover_setup else 1000
-            altitude.label = "Takeoff altitude (m)" if ground_setup else "Initial altitude (m)"
-            duration.label = "Hover time (s)" if ground_setup else "Flight duration (s)"
+            altitude_label.text = "Takeoff altitude · m" if ground_setup else "Initial altitude · m"
+            duration_label.text = "Hover time · s" if ground_setup else "Duration · s"
             speed.min = 0 if hover_setup else 22
             speed.max = 26 if prototype_forward else 30
             duration.min = MIN_DURATION.get(maneuver.value, 15)
@@ -1739,7 +2163,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         maneuver.on_value_change(lambda: maneuver_changed())
         altitude.on_value_change(lambda: conditions_changed())
         speed.on_value_change(lambda: conditions_changed())
-        duration.on_value_change(lambda: refresh())
+        duration.on_value_change(lambda: (None if syncing_setup[0] else adjusted.__setitem__(0, None), refresh()))
         cg_case.on_value_change(lambda: (refresh(), schedule_cg_card()))
         pusher.on_value_change(lambda: (refresh(), schedule_cg_card()))
         compare_button.on_click(lambda: compare_file(compare_path.value or ""))
@@ -1748,6 +2172,15 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         transition_parameters.on_value_change(lambda: refresh())
         for field in (wind_speed, wind_from, gust, failure, failure_time):
             field.on_value_change(lambda: refresh())
+        failure_on.on_value_change(lambda: (cleared_failure.__setitem__(0, None), refresh()))
+        duration_down.on_click(lambda: step_duration(-5))
+        duration_up.on_click(lambda: step_duration(5))
+        reset_button.on_click(reset_plan)
+        save_plan.on_click(save_plan_clicked)
+        leave_queue.on_click(stop_clicked)
+        lift_part.on("click", lambda: set_focus("lift"))
+        pusher_part.on("click", lambda: set_focus("pusher"))
+        ui.add_head_html("<style>" + Path(__file__).with_name("plan_theme.css").read_text() + "</style>")
         set_view(requested_view, push=False)
         # The passive observer publishes at 10 Hz. Hidden plots are not rebuilt,
         # and an unchanged attitude sample is not sent to the browser again.

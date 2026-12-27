@@ -249,7 +249,8 @@ def test_overlay_names_the_scheduled_motor_and_the_wind_frame():
     assert overlay["failure"]["marker"] == "M4" and "Scheduled" in overlay["failure"]["text"]
     assert overlay["wind"] == {"from_deg": 270.0, "speed_m_s": 5.0, "gust_m_s": 0.0}
     assert overlay["focus"] == "lift" and overlay["editable"] is True
-    assert plan_view.plan_overlay(ValueError("x"), SUMMARY)["failure"] is None
+    invalid = plan_view.plan_overlay(ValueError("x"), SUMMARY, cg_key="forward0")
+    assert invalid["failure"] is None and invalid["cg"]["x_mm"] == 0   # the CG still shows while the plan is invalid
 
 
 # ---------------------------------------------------------------- viewer helpers (Node)

@@ -1,0 +1,207 @@
+/* Plan page of the Flight Deck (see docs/PLAN-IMPLEMENTATION.md).
+
+   Plan and Fly are two modes of one workspace: .fd-mode-plan shows the plan header, the three
+   plan columns around the shared 3D view, the flight sequence and the status bar; .fd-mode-fly
+   shows the approved Fly layout unchanged. Colours come from the Fly variables in
+   arrow_theme.css. */
+
+.fd-mode-fly :is(.fd-plan-top, .fd-plan-specs, .fd-plan-settings, .fd-plan-seq, .fd-plan-bar) { display: none !important; }
+.fd-mode-plan :is(.fd-line, .fd-notice:not(.fd-notice-queue):not(.fd-notice-error), .fd-notice-details, .fd-startup, .fd-health,
+                  .fd-mode-row, .fd-aside, .fd-extra, .fd-footer, .fd-detail-tabs) { display: none !important; }
+.fd-mode-plan .fd-lower { display: none !important; }
+
+/* Header row of the plan. */
+.fd-plan-top { display: flex; align-items: center; gap: 14px; min-height: 50px; padding: 0 var(--fd-pad); border-bottom: 1px solid var(--fd-line);
+  background: #0d141d; flex-wrap: wrap; }
+.fd-plan-top-title { font-size: 18px; font-weight: 650; border-right: 1px solid #42505c; padding-right: 18px; }
+.fd-plan-crumb { font-size: 14px; color: #d1dce8; white-space: pre; }
+.fd-plan-scope { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--fd-quiet); border: 1px solid var(--fd-line);
+  border-radius: 4px; padding: 2px 7px; }
+.fd-plan-top-space { flex: 1; }
+.fd-plan-progress { display: none; }
+.fd-plan-top .fd-firmware-note { color: var(--fd-muted); font-size: 12px; }
+
+/* Three columns around the aircraft; the sequence sits under it. */
+.fd-mode-plan .fd-main { display: grid; height: auto; min-height: max(620px, calc(100dvh - var(--fd-header-h) - 116px)); border-bottom: 0;
+  grid-template-columns: minmax(245px, 23%) minmax(0, 1fr) minmax(263px, 25%);
+  grid-template-rows: minmax(396px, calc(100dvh - var(--fd-header-h) - 324px)) auto; grid-template-areas: "specs viewer settings" "specs seq settings"; }
+.fd-mode-plan .fd-plan-specs { grid-area: specs; }
+.fd-mode-plan .fd-plan-settings { grid-area: settings; }
+.fd-mode-plan .fd-main-viewer { grid-area: viewer; height: auto; min-height: 396px; border-inline: 1px solid var(--fd-line); }
+.fd-mode-plan .fd-plan-seq { grid-area: seq; border-inline: 1px solid var(--fd-line); }
+.fd-mode-plan .fd-main-viewer > .fd-fly-viewer { height: 100%; }
+.fd-mode-plan .fd-main-viewer .fd-fly-canvas-wrap { height: 100%; min-height: 396px; }
+.fd-main > * { animation: fd-plan-in .18s ease-out; }
+@keyframes fd-plan-in { from { opacity: .4; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .fd-main > * { animation: none; } }
+
+.fd-plan-rail { background: #0e161f; padding: 0 clamp(14px, 1.6vw, 30px); min-width: 0; }
+.fd-plan-group { padding: clamp(13px, 2.1vh, 22px) 0; border-bottom: 1px solid var(--fd-line); }
+.fd-plan-rail > :last-child { border-bottom: 0; }
+.fd-plan-h2 { display: flex; align-items: center; gap: 10px; font-size: clamp(16px, 1.2vw, 20px); font-weight: 600; margin: 0 0 8px; color: var(--fd-text); }
+.fd-plan-h2 .q-icon { color: #d5e4ed; }
+.fd-plan-label { display: block; color: #afbece; font-size: 13px; margin: 10px 0 5px; }
+.fd-plan-value { display: flex; justify-content: space-between; align-items: center; gap: 10px; color: #bcc9d7; font-size: 13px; margin: 10px 0 0; width: 100%; }
+.fd-plan-value-text { color: #eef4fc; font-weight: 550; text-align: right; font-variant-numeric: tabular-nums; }
+.fd-plan-small { display: block; color: var(--fd-muted); font-size: 11.5px; line-height: 1.45; margin-top: 6px; }
+.fd-plan-warn-text { color: var(--fd-warn); font-size: 12px; margin-top: 6px; }
+.fd-plan-fault-text { color: #ff9588; font-size: 12px; margin-top: 8px; }
+
+/* Fields: the prototype's compact outlined inputs. */
+.fd-plan-field.q-field--dense .q-field__control, .fd-plan-field.q-field--dense .q-field__marginal { height: 37px; min-height: 37px; }
+.fd-plan-field .q-field__control { background: #0a121c; border-radius: 6px; }
+.fd-plan-field.q-field--outlined .q-field__control:before { border-color: #394857; }
+.fd-plan-field.q-field--outlined.q-field--focused .q-field__control:after { border-color: var(--fd-accent); border-width: 1px; }
+.fd-plan-field.q-field--error .q-field__control:before { border-color: #ff9a80; }
+.fd-plan-field .q-field__native, .fd-plan-field .q-field__input { color: #f4f8fc; font-size: 14px; }
+.fd-plan-pusher { margin-top: 8px; }
+.fd-plan-stepper { display: flex; align-items: center; height: 37px; border: 1px solid #394857; border-radius: 6px; background: #0a121c; padding: 0 3px; }
+.fd-plan-stepper .q-field__native { text-align: center; color: #f4f8fc; }
+.fd-plan-stepper input::-webkit-inner-spin-button { appearance: none; }
+.fd-plan-step.q-btn { font-size: 20px; min-width: 40px; min-height: 32px; color: #dce7f2; }
+.fd-plan-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; width: 100%; }
+.fd-plan-gust-note { align-self: end; padding-bottom: 6px; }
+.fd-plan-switch .q-toggle__inner { color: #ff8a7e; }
+
+/* Propulsion parts focus their motors in the 3D view. */
+.fd-plan-part { display: block; width: 100%; text-align: left; background: transparent; border: 0; padding: 2px 0; color: var(--fd-text); cursor: pointer;
+  font: inherit; border-radius: 4px; }
+.fd-plan-part:hover .fd-plan-part-main, .fd-plan-part-on .fd-plan-part-main { color: var(--fd-accent); }
+.fd-plan-part:focus-visible { outline: 1px solid var(--fd-accent); outline-offset: 2px; }
+.fd-plan-part-main { display: block; font-size: 14px; }
+.fd-plan-part-sub { display: block; font-size: 11.5px; color: var(--fd-muted); margin-top: 3px; }
+
+/* CG: the defined cases on an aft-to-forward scale. */
+.fd-plan-cg-track { position: relative; height: 3px; margin: 18px 4px 7px; background: #3b4c5a; }
+.fd-plan-cg-track i { position: absolute; top: -4px; width: 11px; height: 11px; border: 2px solid #91efe9; background: #0c141d; border-radius: 50%;
+  transform: translateX(-50%); transition: left .2s; }
+@media (prefers-reduced-motion: reduce) { .fd-plan-cg-track i { transition: none; } }
+.fd-plan-ends { display: flex; justify-content: space-between; font-size: 10px; color: var(--fd-muted); width: 100%; }
+.fd-plan-details { border-bottom: 1px solid var(--fd-line); }
+.fd-plan-details .q-item { padding: 12px 0; min-height: 0; color: var(--fd-text); font-weight: 520; }
+.fd-plan-details .q-expansion-item__content { padding: 0 0 12px; }
+
+/* Flight sequence under the aircraft. */
+.fd-plan-seq { padding: 16px 4%; background: #0e161f; border-top: 1px solid var(--fd-line); min-width: 0; }
+.fd-plan-seq-head .fd-plan-h2 { margin: 0; }
+.fd-plan-seq-time { margin-left: auto; font-size: 13px; color: var(--fd-muted); }
+.fd-plan-steps { display: flex; list-style: none; margin: 12px 0 0; padding: 10px 0 0; position: relative; }
+.fd-plan-steps:before { content: ''; position: absolute; height: 2px; left: 16%; right: 16%; top: 14px; background: #59bcb9; }
+.fd-plan-stepitem { flex: 1; text-align: center; z-index: 1; min-width: 0; padding: 0 4px; }
+.fd-plan-stepitem:before { content: ''; display: block; margin: 0 auto 9px; width: 9px; height: 9px; border: 2px solid var(--fd-accent);
+  background: #0b141c; border-radius: 50%; }
+.fd-plan-stepitem b { display: block; font-size: 13px; font-weight: 600; }
+.fd-plan-stepitem small { display: block; color: var(--fd-muted); font-size: 11px; margin-top: 3px; }
+.fd-plan-step-late { opacity: .45; }
+.fd-plan-clock { position: relative; display: flex; justify-content: space-between; margin: 12px 8% 0; border-top: 1px dashed #3b4c5a;
+  font-size: 10px; color: var(--fd-quiet); padding-top: 4px; }
+.fd-plan-mark { position: absolute; top: -6px; width: 3px; height: 11px; border-radius: 1px; transform: translateX(-50%); }
+.fd-plan-mark-gust { background: #83ebff; }
+.fd-plan-mark-failure { background: #ff8a7e; }
+.fd-plan-seq-note { text-align: center; }
+
+/* Status bar: readiness, reasons, Save plan and Start. */
+.fd-plan-bar { position: sticky; bottom: 0; z-index: 7; display: flex; align-items: center; gap: 14px; min-height: 66px; padding: 8px var(--fd-pad);
+  border-top: 1px solid #364656; background: #0d141d; }
+.fd-plan-state { flex: 1; }
+.fd-plan-state-title { font-weight: 550; color: #dce7f1; }
+.fd-plan-state-detail { font-size: 12px; color: var(--fd-muted); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; }
+.fd-plan-state-icon { font-size: 22px; color: #5de3ae; }
+.fd-plan-invalid .fd-plan-state-icon, .fd-plan-unavailable .fd-plan-state-icon { color: var(--fd-critical); }
+.fd-plan-attention .fd-plan-state-icon, .fd-plan-warming .fd-plan-state-icon, .fd-plan-checking .fd-plan-state-icon,
+.fd-plan-queued .fd-plan-state-icon, .fd-plan-starting .fd-plan-state-icon { color: var(--fd-warn); }
+.fd-plan-running .fd-plan-state-icon { color: var(--fd-muted); }
+.fd-plan-invalid .fd-plan-state-detail { color: #ffb2a8; }
+.fd-plan-notes-menu { background: var(--fd-bar); border: 1px solid var(--fd-line); max-width: min(440px, 92vw); }
+.fd-plan-notes-list { padding: 10px 14px; color: var(--fd-text); font-size: 12.5px; }
+.fd-plan-note-head { margin: 8px 0 2px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--fd-quiet); }
+.fd-plan-note-blocking { color: var(--fd-critical); }
+.fd-plan-note-warnings { color: var(--fd-warn); }
+.fd-plan-note { margin: 3px 0; line-height: 1.4; }
+.fd-plan-bar .fd-primary-button { min-height: 44px; padding: 0 22px; }
+
+/* The shared 3D view in its planning state: stationary, annotated, without flight chrome. */
+.fd-fly-planning .fd-fly-chip, .fd-fly-planning .fd-fly-compass, .fd-fly-planning .fd-fly-toggle,
+.fd-fly-planning .fd-fly-views .fd-fly-button:nth-child(2) { display: none !important; }
+.fd-fly-planning .fd-fly-canvas-wrap { background: radial-gradient(ellipse, #1e3546, #0e1a26 82%); }
+.fd-plan-tools { position: absolute; top: 12px; left: 4%; right: 4%; display: flex; align-items: center; z-index: 4; pointer-events: none;
+  font-size: 11px; font-weight: 600; letter-spacing: 2px; color: #d5e4ec; text-transform: uppercase; }
+.fd-plan-tools[hidden], .fd-plan-markers[hidden], .fd-plan-inspector[hidden] { display: none; }
+.fd-plan-layers { margin-left: auto; position: relative; pointer-events: auto; letter-spacing: .3px; text-transform: none; }
+.fd-plan-layers summary { cursor: pointer; list-style: none; color: #bdccda; font-size: 13px; padding: 8px 10px; min-height: 36px; }
+.fd-plan-layers summary::-webkit-details-marker { display: none; }
+.fd-plan-layers summary:focus-visible { outline: 1px solid var(--fd-accent); }
+.fd-plan-layer-list { position: absolute; right: 0; top: 36px; min-width: 170px; background: #12212e; border: 1px solid #3c5061; border-radius: 8px;
+  padding: 8px 14px; box-shadow: 0 8px 28px #0007; }
+.fd-plan-layer { display: flex; align-items: center; gap: 8px; padding: 7px 0; font-size: 13px; font-weight: 450; cursor: pointer; }
+.fd-plan-layer input { accent-color: var(--fd-accent); width: 16px; height: 16px; }
+.fd-plan-markers { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+.fd-plan-markers text { font: 600 12px var(--fd-font); paint-order: stroke; stroke: #102130; stroke-width: 4px; }
+.fd-plan-markers .fd-plan-axis { font-size: 11px; font-weight: 550; }
+.fd-plan-markers g[data-marker] { pointer-events: auto; cursor: pointer; }
+.fd-plan-markers g[data-marker]:focus { outline: none; }
+.fd-plan-markers g[data-marker]:focus-visible circle, .fd-plan-markers g[data-marker]:hover text { stroke-width: 4px; fill: var(--fd-accent); }
+.fd-plan-inspector { position: absolute; left: 4%; bottom: 64px; z-index: 4; display: flex; flex-direction: column; gap: 2px; max-width: 280px;
+  background: #12212ee6; border: 1px solid #3c5061; border-radius: 8px; padding: 9px 12px; font-size: 12px; color: #dbe7f3; cursor: pointer; }
+.fd-plan-inspector strong { font-size: 13px; }
+.fd-plan-inspector-fault { color: #ff9588; }
+.fd-plan-inspector-note { color: var(--fd-muted); font-size: 11px; }
+
+/* Laptops and short screens. */
+@media (max-height: 840px) {
+  .fd-plan-group { padding: 11px 0; }
+  .fd-plan-label { margin: 7px 0 4px; }
+  .fd-plan-value { margin-top: 8px; }
+  .fd-plan-field.q-field--dense .q-field__control, .fd-plan-field.q-field--dense .q-field__marginal, .fd-plan-stepper { height: 33px; min-height: 33px; }
+  .fd-plan-seq { padding: 12px 4%; }
+  .fd-plan-bar { min-height: 56px; }
+  .fd-plan-top { min-height: 44px; }
+}
+@media (max-width: 1120px) {
+  .fd-plan-rail { padding: 0 14px; }
+  .fd-plan-steps { font-size: 12px; }
+  .fd-mode-plan .fd-fly-toolbar { width: max-content; max-width: 96%; flex-wrap: wrap; justify-content: center; }
+}
+/* Tablets: the aircraft and its sequence across the top, the two plan columns below. */
+@media (max-width: 854px) {
+  .fd-mode-plan .fd-main { grid-template-columns: 1fr 1fr; grid-template-rows: auto auto auto; min-height: 0;
+    grid-template-areas: "viewer viewer" "seq seq" "specs settings"; }
+  .fd-mode-plan .fd-main-viewer, .fd-mode-plan .fd-main-viewer .fd-fly-canvas-wrap { min-height: 350px; height: 350px; }
+  .fd-mode-plan .fd-main-viewer, .fd-mode-plan .fd-plan-seq { border-inline: 0; }
+  .fd-plan-specs { border-right: 1px solid var(--fd-line); }
+  .fd-plan-top .fd-firmware-note { display: none; }
+}
+/* Phones: one column. Aircraft, sequence, flight setup, then the aircraft details. */
+@media (max-width: 620px) {
+  .fd-mode-plan .fd-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "viewer" "seq" "settings" "specs"; }
+  .fd-mode-plan .fd-main-viewer, .fd-mode-plan .fd-main-viewer .fd-fly-canvas-wrap { min-height: 325px; height: 325px; }
+  .fd-plan-specs { border-right: 0; border-top: 1px solid var(--fd-line); }
+  .fd-plan-rail { padding: 0 16px; }
+  .fd-plan-crumb { display: none; }
+  .fd-plan-top { gap: 8px; padding: 6px 12px; }
+  .fd-plan-top-title { font-size: 15px; padding-right: 0; border-right: 0; }
+  .fd-plan-top .fd-plan-history .block, .fd-plan-top .fd-plan-reset .block { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }  /* visually hidden; Quasar's layered .block keeps display */
+  .fd-plan-top .q-btn { min-width: 40px; min-height: 40px; }
+  .fd-plan-seq { padding: 10px 12px; }
+  .fd-plan-stepitem small { font-size: 10px; }
+  .fd-plan-bar { gap: 2px 6px; padding: 6px 10px; min-height: 58px; }
+  .fd-plan-state-icon { font-size: 20px; }
+  .fd-plan-state-title { font-size: 13px; line-height: 1.25; }
+  .fd-plan-state-detail, .fd-plan-bar > .fd-info { display: none; }
+  .fd-plan-bar .fd-plan-notes .fd-plan-notes-text, .fd-plan-bar .fd-plan-save .block { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }  /* visually hidden; Quasar's layered .block keeps display */
+  .fd-plan-bar .fd-quiet-button { min-width: 40px; min-height: 40px; padding: 0 4px; }
+  .fd-plan-bar .fd-primary-button { min-width: 0; padding: 0 14px; }
+  .fd-plan-tools { top: 6px; }
+  .fd-mode-plan .fd-fly-tools .fd-fly-zoom { display: none; }
+  .fd-plan-inspector { bottom: 56px; max-width: 70%; }
+}
+@media (max-width: 380px) {
+  .fd-plan-pair { grid-template-columns: 1fr; }
+  .fd-plan-gust-note { padding-bottom: 0; }
+  .fd-plan-bar .fd-quiet-button { padding: 0 6px; }
+}
+/* Embedded: the page height follows the content; the bar is not sticky inside the host page. */
+.fd-embed.fd-mode-plan .fd-main { min-height: 0; }
+.fd-embed.fd-mode-plan .fd-main-viewer .fd-fly-canvas-wrap { aspect-ratio: auto; width: 100%; max-height: none; }
+.fd-embed .fd-plan-bar { position: static; }

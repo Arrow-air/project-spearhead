@@ -299,7 +299,7 @@ def cg_positions_from_x_values(config: SimulationConfig, x_values: list[float]) 
 def _render_page_shell(ui, *, fly_views=False):
     """Shared page shell: styles and the Arrow header.
 
-    With ``fly_views`` the Flight Deck page receives its in-page view buttons (Flight Deck,
+    With ``fly_views`` the Flight Deck page receives its in-page view buttons (Plan, Flight Deck,
     Engineering, Plots) and an empty status area on the right of the header; other pages link to
     those views. Returns ``{"views": {name: button}, "side": row}`` for the Flight Deck, else None.
     """
@@ -692,13 +692,13 @@ def _render_page_shell(ui, *, fly_views=False):
                     'class="fd-brand-logo" width="105" height="32">')
             ui.label("SPEARHEAD").classes("fd-brand-caption")
         with ui.element("nav").classes("fd-nav").props('aria-label="Main"'):
-            # Flight Deck, Engineering and Plots are views of the Flight Deck page.
-            for label, view in (("Flight Deck", "flight"), ("Engineering", "engineering"), ("Plots", "plots")):
+            # Plan, Flight Deck, Engineering and Plots are views of the Flight Deck page.
+            for label, view in (("Plan", "plan"), ("Flight Deck", "flight"), ("Engineering", "engineering"), ("Plots", "plots")):
                 if fly and fly_views:
                     button = ui.button(label, color=None).props("flat no-caps").classes("fd-nav-item")
                     views[view] = button
                 else:
-                    link = ui.link(label, "/" if view == "flight" else f"/?view={view}").classes("fd-nav-item")
+                    link = ui.link(label, f"/?view={view}").classes("fd-nav-item")
                     if fly and view == "flight":
                         link.props('aria-current="page"')
             if routes:
