@@ -1,4 +1,4 @@
-// Spearhead Analyze: Overview for one completed recording of this visitor.
+// Spearhead Analyze: Overview and Data Explorer for one completed recording of this visitor.
 //
 // The server (analyze_view.py, recording_analysis.py) owns every number: metrics, plot reductions,
 // exact cursor values, interval statistics and CSV. This component only asks for what is on
@@ -8,6 +8,20 @@
 
 const COLORS = ["#68e0d1", "#ffbc78", "#97aaff", "#ef92be", "#92db91", "#f1e490"];
 const GROUPS = ["Flight", "Attitude", "Rates", "Propulsion"];
+// Presets from the approved prototype. A preset is offered only when every signal exists in this
+// recording: absent RATE data or another sensor instance is never substituted.
+const PRESETS = {
+  "Attitude tracking": [["ATT.DesRoll", "ATT.Roll", "FDM.Roll"], ["ATT.DesPitch", "ATT.Pitch", "FDM.Pitch"]],
+  "Rate tracking": [["RATE.RDes", "RATE.R", "FDM.Roll rate"], ["RATE.PDes", "RATE.P", "FDM.Pitch rate"], ["RATE.YDes", "RATE.Y", "FDM.Yaw rate"]],
+  "Transition": [["FDM.TAS", "FDM.Groundspeed"], ["FDM.Altitude"], ["RCOU.C3", "RCOU.C5", "RCOU.C6", "RCOU.C7", "RCOU.C8"]],
+  "Lift balance": [["RCOU.C5", "RCOU.C6", "RCOU.C7", "RCOU.C8"], ["FDM.Roll", "FDM.Pitch"]],
+  "Vibration": [["VIBE[0].VibeX", "VIBE[0].VibeY", "VIBE[0].VibeZ"], ["VIBE[1].VibeX", "VIBE[1].VibeY", "VIBE[1].VibeZ"]],
+  "Estimator": [["ATT.Roll", "XKF1[0].Roll", "FDM.Roll"], ["ATT.Pitch", "XKF1[0].Pitch", "FDM.Pitch"]],
+  "Pusher": [["FDM.Pusher current"], ["FDM.Pusher thrust"], ["RCOU.C3"]],
+  "Aerodynamics": [["FDM.Angle of attack", "FDM.Sideslip"], ["FDM.TAS"]],
+};
+const MAX_PER_PLOT = 6;
+
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -50,13 +64,31 @@ function rangeOf(series, left, right) {
   }
   return lo === Infinity ? null : [lo, hi];
 }
+function placeSignal(panes, sel, signal, catalog, alignedOk) {
+  // Same unit and source rules as the prototype: a different unit, a full plot, or mixing FDM
+  // and DataFlash without a verified clock alignment opens a new plot instead of overlaying.
+  const info = catalog[signal];
+  const pane = panes[sel] || [];
+  const first = pane.length ? catalog[pane[0]] : null;
+  const mixes = first && (first.source !== info.source) && !alignedOk;
+  if (!pane.length) { panes[sel] = [signal]; return sel; }
+  if (pane.length >= MAX_PER_PLOT || first.unit !== info.unit || mixes) { panes.push([signal]); return panes.length - 1; }
+  pane.push(signal);
+  return sel;
+}
+function availablePresets(catalog) {
+  return Object.entries(PRESETS).filter(([, panes]) => panes.flat().every((s) => catalog[s])).map(([name]) => name);
+}
+
 export default {
   template: `<section class="fa-root" aria-label="Flight analysis"></section>`,
   props: ["config"],
   mounted() {
     this.ids = {};
     this.seq = 0;
-    this.s = { run: null, panel: "overview", group: "Flight", cursor: 0, overview: null, groupData: null, exact: null };
+    this.s = { run: null, panel: "overview", group: "Flight", cursor: 0, overview: null, groupData: null, exact: null,
+               catalog: null, flat: {}, panes: [[]], sel: 0, L: 0, R: 60, A: 0, B: 10, anchor: 0, plots: {}, stats: null,
+               preset: "", find: "" };
     this.build();
     this.setPanel("overview");
     this.applyConfig();
@@ -65,7 +97,7 @@ export default {
   },
   unmounted() {
     this.resizer?.disconnect();
-    clearTimeout(this.timers?.exact);
+    clearTimeout(this.timers?.exact); clearTimeout(this.timers?.plot); clearTimeout(this.timers?.stats);
   },
   watch: { config() { this.applyConfig(); } },
   methods: {
@@ -87,11 +119,15 @@ export default {
       if (kind === "overview") this.onOverview(payload);
       else if (kind === "group") { this.s.groupData = payload; this.drawOverview(); this.requestExact(); }
       else if (kind === "exact") { this.s.exact = payload; this.drawOverview(); }
+      else if (kind === "catalog") this.onCatalog(payload);
+      else if (kind === "plot") { this.s.plots = payload.series; this.drawExplorer(); }
+      else if (kind === "stats") { this.s.stats = payload; this.renderStats(); this.drawExplorer(); }
       else if (kind === "csv") this.download(payload);
       else if (kind === "fly") this.status(payload.message || "");
     },
     showError(kind, text) {
       if (kind === "overview" || kind === "group") { this.ov.message.hidden = false; this.ov.message.textContent = text; }
+      if (kind === "catalog" || kind === "plot" || kind === "stats") { this.ex.message.hidden = false; this.ex.message.textContent = text; }
       this.status(text);
     },
     status(text) { this.live.textContent = text; },
@@ -121,13 +157,16 @@ export default {
       head.appendChild(this.csv);
       root.appendChild(head);
       const tabs = el("div", "fa-tabs"); tabs.setAttribute("role", "tablist");
-      this.tabOv = button("Overview", "fa-tab");
-      this.tabOv.setAttribute("role", "tab"); this.tabOv.onclick = () => this.setPanel("overview");
+      this.tabOv = button("Overview", "fa-tab"); this.tabEx = button("Data Explorer", "fa-tab");
+      for (const [b, name] of [[this.tabOv, "overview"], [this.tabEx, "explorer"]]) {
+        b.setAttribute("role", "tab"); b.onclick = () => this.setPanel(name);
+      }
       this.source = el("span", "fa-source");
-      tabs.append(this.tabOv, this.source);
+      tabs.append(this.tabOv, this.tabEx, this.source);
       root.appendChild(tabs);
       this.empty = el("div", "fa-empty"); root.appendChild(this.empty);
       root.appendChild(this.buildOverview());
+      root.appendChild(this.buildExplorer());
       this.tools = el("div", "fa-tools"); root.appendChild(this.tools);
     },
     buildOverview() {
@@ -170,6 +209,54 @@ export default {
       ov.origin = el("p", "fa-note fa-origin"); box.appendChild(ov.origin);
       return box;
     },
+    buildExplorer() {
+      const ex = this.ex = {};
+      const box = ex.box = el("div", "fa-explorer");
+      ex.message = el("div", "fa-message"); ex.message.hidden = true; box.appendChild(ex.message);
+      const grid = el("div", "fa-xgrid");
+      const lib = el("div", "fa-lib");
+      const libHead = el("div", "fa-row");
+      libHead.appendChild(el("h2", "", "Signals"));
+      ex.count = el("small", "fa-push"); libHead.appendChild(ex.count);
+      lib.appendChild(libHead);
+      ex.find = el("input", "fa-find"); ex.find.type = "search"; ex.find.placeholder = "Search fields, e.g. RATE";
+      ex.find.setAttribute("aria-label", "Search signals"); ex.find.oninput = () => { this.s.find = ex.find.value; this.renderTree(); };
+      lib.appendChild(ex.find);
+      ex.tree = el("div", "fa-tree");
+      ex.tree.onchange = (e) => this.toggleSignal(e.target.value, e.target.checked);
+      lib.appendChild(ex.tree);
+      grid.appendChild(lib);
+      const work = el("div", "fa-work");
+      const tools = el("div", "fa-row fa-xtools");
+      ex.preset = el("select", "fa-select"); ex.preset.setAttribute("aria-label", "Preset");
+      ex.preset.onchange = () => this.applyPreset(ex.preset.value);
+      const add = button("+ Plot", "fa-button", "Add an empty plot"); add.onclick = () => { this.s.panes.push([]); this.s.sel = this.s.panes.length - 1; this.s.preset = ""; this.renderPlots(); };
+      const fit = button("Fit A–B", "fa-button", "Zoom to the A–B interval"); fit.onclick = () => this.zoom(Math.min(this.s.A, this.s.B), Math.max(this.s.A, this.s.B));
+      const full = button("Full range", "fa-button", "Reset the time range"); full.onclick = () => this.zoom(this.window()[0], this.window()[1]);
+      const left = button("◀", "fa-button", "Pan earlier"); left.onclick = () => this.pan(-.25);
+      const right = button("▶", "fa-button", "Pan later"); right.onclick = () => this.pan(.25);
+      ex.fly = button("View A in Fly →", "fa-button fa-fly fa-push"); ex.fly.onclick = () => this.viewInFly(this.s.A);
+      tools.append(ex.preset, add, fit, full, left, right, ex.fly);
+      work.appendChild(tools);
+      ex.align = el("p", "fa-note fa-align"); work.appendChild(ex.align);
+      ex.plots = el("div", "fa-plots"); work.appendChild(ex.plots);
+      const cursor = el("div", "fa-row fa-cursor");
+      ex.a = button("A", "fa-button", "Place A with the next click"); ex.b = button("B", "fa-button", "Place B with the next click");
+      ex.a.onclick = () => { this.s.anchor = 0; this.renderCursor(); };
+      ex.b.onclick = () => { this.s.anchor = 1; this.renderCursor(); };
+      ex.delta = el("span", "fa-mono");
+      cursor.append(ex.a, ex.b, ex.delta, el("small", "fa-push fa-hint", "Click to place · Shift + click for B · Drag to zoom · ← → pan when a plot has focus"));
+      work.appendChild(cursor);
+      const table = el("div", "fa-stats");
+      ex.table = el("table");
+      table.appendChild(ex.table);
+      work.appendChild(table);
+      ex.info = el("p", "fa-note"); work.appendChild(ex.info);
+      grid.appendChild(work);
+      box.appendChild(grid);
+      return box;
+    },
+
     // ------------------------------------------------------------------ config and runs
     applyConfig() {
       const c = this.config || {};
@@ -179,7 +266,7 @@ export default {
       this.runSelect.disabled = this.csv.disabled = !runs.length;
       this.empty.hidden = !!runs.length;
       this.empty.textContent = c.empty || "No completed recordings yet. Fly a plan, then analyze it here.";
-      this.ov.box.hidden = !runs.length;
+      this.ov.box.hidden = this.ex.box.hidden = !runs.length;
       this.tools.replaceChildren();
       if (c.tools && c.tools.length) {
         this.tools.appendChild(el("span", "fa-tools-title", "LOCAL TOOLS"));
@@ -195,22 +282,28 @@ export default {
       if (c.panel && c.panelStamp !== this.panelStamp) { this.panelStamp = c.panelStamp; this.setPanel(c.panel); }
     },
     selectRun(run, cursor) {
-      this.s = { ...this.s, run, overview: null, groupData: null, exact: null, cursor: finite(cursor) ? cursor : 0 };
-      this.ov.message.hidden = true;
+      this.s = { ...this.s, run, overview: null, groupData: null, exact: null, catalog: null, flat: {}, plots: {}, stats: null,
+                 panes: [[]], sel: 0, cursor: finite(cursor) ? cursor : 0 };
+      this.ov.message.hidden = this.ex.message.hidden = true;
       this.ov.metrics.replaceChildren(); this.meta.textContent = "Reading recording…"; this.source.textContent = "";
       this.status("Reading recording");
       this.ask("overview");
+      if (this.s.panel === "explorer") this.ask("catalog");
     },
     setPanel(name) {
       this.s.panel = name;
-      this.tabOv.classList.toggle("fa-on", name === "overview");
-      this.tabOv.setAttribute("aria-selected", String(name === "overview"));
+      this.tabOv.classList.toggle("fa-on", name === "overview"); this.tabEx.classList.toggle("fa-on", name === "explorer");
+      this.tabOv.setAttribute("aria-selected", String(name === "overview")); this.tabEx.setAttribute("aria-selected", String(name === "explorer"));
+      this.ov.box.classList.toggle("fa-hidden", name !== "overview"); this.ex.box.classList.toggle("fa-hidden", name !== "explorer");
+      this.csv.textContent = name === "explorer" ? "↓  Export A–B CSV" : "↓  Export CSV";
+      // The DataFlash catalog is read only when the Explorer is opened.
+      if (name === "explorer" && this.s.run && !this.s.catalog) { this.ex.message.hidden = false; this.ex.message.textContent = "Indexing DataFlash log…"; this.ask("catalog"); }
       this.$emit("panel", name);
       this.redraw();
     },
     updateFly() {
       const fly = (this.config || {}).fly || {};
-      for (const b of [this.ov.fly]) { b.disabled = !fly.ok; b.title = fly.ok ? "Open this recording in Fly, frozen at this sample" : fly.reason || ""; }
+      for (const b of [this.ov.fly, this.ex.fly]) { b.disabled = !fly.ok; b.title = fly.ok ? "Open this recording in Fly, frozen at this sample" : fly.reason || ""; }
       this.ov.flyNote.textContent = fly.ok ? "" : fly.reason || "";
     },
     window() {
@@ -224,6 +317,7 @@ export default {
       this.s.overview = o;
       const [w0, w1] = this.window();
       this.s.cursor = clamp(this.s.cursor, w0, w1);
+      this.s.L = w0; this.s.R = w1; this.s.A = clamp(this.s.cursor, w0, w1); this.s.B = Math.min(w1, this.s.A + 10);
       const rec = o.recording || {};
       this.meta.textContent = `${rec.aircraft || "Aircraft not recorded"}  ·  SITL recording  /  ${fmt(w1 - w0, 1)} s  /  ${o.samples} samples`
         + (finite(o.sample_interval_s) ? `  ·  ${fmt(1 / o.sample_interval_s, 0)} Hz FDM` : "");
@@ -238,6 +332,7 @@ export default {
         + (o.bad_lines ? ` ${o.bad_lines} unreadable truth line(s) were skipped.` : "");
       this.status(`Recording ${this.s.run}: ${out.label || ""}`);
       this.requestGroup();
+      if (this.s.panel === "explorer") this.drawExplorer();
     },
     renderMetrics() {
       const m = this.s.overview.metrics || [];
@@ -316,6 +411,7 @@ export default {
       this.s.exact = null;
       this.drawOverview();
       this.requestExact();
+      if (this.s.panel === "explorer") { this.renderCursor(); this.drawExplorer(); this.requestStats(); }
     },
     listenOverviewCanvas(canvas) {
       const toTime = (e) => {
@@ -419,10 +515,266 @@ export default {
       }
     },
 
+    // ------------------------------------------------------------------ explorer
+    onCatalog(cat) {
+      if (cat.indexing) { this.ex.message.hidden = false; this.ex.message.textContent = "Indexing DataFlash log… (first look only)"; return; }
+      this.ex.message.hidden = true;
+      this.s.catalog = cat;
+      const flat = {};
+      for (const g of cat.groups) for (const f of g.fields) flat[`${g.group}.${f.name}`] = { ...f, group: g.group, source: g.source, count: g.count };
+      this.s.flat = flat;
+      const log = (cat.logs || [])[0];
+      this.alignedOk = !!log && log.alignment && log.alignment.status === "verified";
+      const nLog = Object.values(flat).filter((f) => f.source === "DataFlash").length;
+      const out = this.s.overview?.outcome || {};
+      this.source.textContent = (nLog ? `DataFlash + FDM  ·  ${nLog} log fields` : "FDM only") + `  ·  ${out.label || ""}`;
+      const notes = [];
+      if (!cat.logs.length) notes.push("No DataFlash log in this recording: FDM signals only.");
+      for (const l of cat.logs) {
+        const a = l.alignment || {};
+        if (l.status === "unreadable") notes.push(`${l.file}: unreadable (${l.error}).`);
+        else notes.push(`${l.file}: ${l.records} records${l.truncated ? ", last record truncated" : ""}${l.skipped_bytes ? `, ${l.skipped_bytes} corrupt bytes skipped` : ""}; clock `
+          + (a.status === "verified" ? `aligned with FDM truth (SIM attitude, lag ${fmt(1000 * a.lag_s, 1)} ms, ${fmt(a.rms_deg, 3)}° RMS)` : `NOT aligned: ${a.reason || "unverified"} — DataFlash time is TimeUS − t0; FDM and DataFlash are not overlaid and View in Fly uses FDM time only`) + ".");
+      }
+      if (cat.logs.length > 1) notes.push("Several logs: each is shown separately; none is merged or substituted.");
+      this.ex.align.textContent = notes.join(" ");
+      const presets = availablePresets(flat);
+      const custom = el("option", "", "Custom plots"); custom.value = ""; custom.disabled = true;
+      this.ex.preset.replaceChildren(custom, ...presets.map((n) => { const o = el("option", "", n); o.value = n; return o; }));
+      this.ex.info.textContent = "Time from t0 (see Overview). A and B show the nearest native sample within half a gap tolerance (it can lie just outside the interval); statistics use every native sample inside the interval, "
+        + "NaN excluded; circular signals (headings) use a circular mean and no RMS; state signals count changes. Plots keep each pixel's minimum and maximum and break at gaps; nothing is interpolated. "
+        + "CSV exports native samples with full float precision (Python repr).";
+      if (presets.length) this.applyPreset(presets[0]); else { this.s.panes = [["FDM.Roll"], ["FDM.Pitch"]]; this.renderPlots(); }
+      this.renderTree();
+    },
+    renderTree() {
+      const flat = this.s.flat, q = this.s.find.toLowerCase().trim(), tree = this.ex.tree;
+      const groups = this.s.catalog?.groups || [];
+      const selected = new Set(this.s.panes[this.s.sel] || []);
+      const plotted = new Set(this.s.panes.flat());
+      let size = 0, lastSource = "";
+      const nodes = [];
+      for (const g of groups) {
+        const names = g.fields.map((f) => `${g.group}.${f.name}`).filter((n) => n.toLowerCase().includes(q));
+        size += names.length;
+        if (!names.length) continue;
+        if (g.source !== lastSource) { nodes.push(el("h4", "", g.source === "FDM" ? "FDM · recorded truth & model" : "ArduPilot · DataFlash")); lastSource = g.source; }
+        // As in the approved design: groups start closed; a search, or a plotted signal, opens its group.
+        const d = el("details"); d.open = !!q || names.some((n) => plotted.has(n)) || !!this.openGroups?.has(g.group);
+        d.ontoggle = () => { this.openGroups = this.openGroups || new Set(); if (d.open) this.openGroups.add(g.group); else this.openGroups.delete(g.group); };
+        const sum = el("summary", "", g.group); sum.appendChild(el("small", "", String(names.length))); d.appendChild(sum);
+        for (const n of names) {
+          const f = flat[n], label = el("label"), box = el("input");
+          box.type = "checkbox"; box.value = n; box.checked = selected.has(n);
+          label.append(box, document.createTextNode(n.slice(g.group.length + 1)), el("small", "", f.unit + (f.kind === "state" ? " state" : f.kind === "circular" ? " circular" : "")));
+          label.title = `${n} · ${f.origin}${f.description ? " · " + f.description : ""}${f.unit_raw && f.unit_raw !== f.unit ? ` · log unit ${f.unit_raw}` : ""}${f.mult ? ` · FMTU multiplier ${f.mult} (not applied, as pymavlink)` : ""}`;
+          d.appendChild(label);
+        }
+        nodes.push(d);
+      }
+      tree.replaceChildren(...(size ? nodes : [el("p", "", "No matching signals")]));
+      this.ex.count.textContent = `${size} ${size === 1 ? "field" : "fields"}`;
+    },
+    toggleSignal(name, on) {
+      if (!this.s.flat[name]) return;
+      this.s.preset = ""; this.ex.preset.value = "";
+      const pane = this.s.panes[this.s.sel] || (this.s.panes[this.s.sel] = []);
+      if (!on) { this.s.panes.forEach((p) => { const i = p.indexOf(name); if (i >= 0) p.splice(i, 1); }); }
+      else if (!this.s.panes.flat().includes(name)) this.s.sel = placeSignal(this.s.panes, this.s.sel, name, this.s.flat, this.alignedOk);
+      this.renderPlots();
+    },
+    applyPreset(name) {
+      if (!PRESETS[name]) return;
+      this.s.preset = name; this.ex.preset.value = name;
+      const panes = [];
+      for (const p of PRESETS[name]) {
+        // A preset that would mix unaligned sources is split rather than overlaid.
+        let current = [];
+        for (const sig of p) {
+          if (current.length && !this.alignedOk && this.s.flat[current[0]].source !== this.s.flat[sig].source) { panes.push(current); current = []; }
+          current.push(sig);
+        }
+        panes.push(current);
+      }
+      this.s.panes = panes; this.s.sel = 0;
+      this.renderPlots();
+    },
+    renderPlots() {
+      const ex = this.ex;
+      if (!this.s.panes.length) this.s.panes = [[]];
+      ex.plots.replaceChildren(...this.s.panes.map((pane, k) => {
+        const box = el("div", "fa-plot" + (k === this.s.sel ? " fa-focus" : ""));
+        const row = el("div", "fa-row");
+        const pick = button(`Plot ${k + 1}`, "fa-chip", `Select plot ${k + 1} for new signals`); pick.onclick = () => { this.s.sel = k; this.renderPlots(); this.renderTree(); };
+        row.appendChild(pick);
+        pane.forEach((n, i) => {
+          const b = button(`━ ${n} ×`, "fa-chip", `Remove ${n}`); b.style.color = COLORS[i];
+          b.onclick = () => { pane.splice(i, 1); this.s.preset = ""; this.renderPlots(); this.renderTree(); };
+          row.appendChild(b);
+        });
+        const close = button("×", "fa-chip fa-push", `Remove plot ${k + 1}`);
+        close.onclick = () => { this.s.panes.splice(k, 1); this.s.sel = clamp(this.s.sel, 0, Math.max(0, this.s.panes.length - 1)); this.renderPlots(); this.renderTree(); };
+        row.appendChild(close);
+        box.appendChild(row);
+        const canvas = el("canvas"); canvas.tabIndex = 0; canvas.setAttribute("aria-label", `Plot ${k + 1}: ${pane.join(", ") || "empty"}`);
+        this.listenPlot(canvas, k);
+        box.appendChild(canvas);
+        return box;
+      }));
+      this.renderTree();
+      this.renderCursor();
+      this.requestPlots();
+      this.requestStats();
+    },
+    signals() { return [...new Set(this.s.panes.flat())]; },
+    requestPlots() {
+      if (!this.s.catalog) return;
+      this.later("plot", () => {
+        const width = Math.max(300, this.ex.plots.clientWidth || 900);
+        this.ask("plot", { signals: this.signals(), left: this.s.L, right: this.s.R, width });
+      }, 90);
+    },
+    requestStats() {
+      if (!this.s.catalog) return;
+      this.later("stats", () => this.ask("stats", { signals: this.signals(), a: this.s.A, b: this.s.B }), 160);
+    },
+    zoom(lo, hi) {
+      const [w0, w1] = this.window();
+      if (!(hi - lo > 1e-3)) return;
+      this.s.L = clamp(lo, w0, w1); this.s.R = clamp(hi, w0, w1);
+      if (this.s.R - this.s.L < 1e-3) { this.s.L = w0; this.s.R = w1; }
+      this.drawExplorer(); this.requestPlots();
+    },
+    pan(fraction) {
+      const [w0, w1] = this.window(), span = this.s.R - this.s.L;
+      let L = this.s.L + fraction * span;
+      L = clamp(L, w0, Math.max(w0, w1 - span));
+      this.zoom(L, L + span);
+    },
+    listenPlot(canvas, k) {
+      const time = (e) => {
+        const r = canvas.getBoundingClientRect();
+        return this.s.L + clamp((e.clientX - r.left - 63) / (r.width - 81), 0, 1) * (this.s.R - this.s.L);
+      };
+      let start = null;
+      canvas.onpointerdown = (e) => { start = time(e); canvas.setPointerCapture(e.pointerId); };
+      canvas.onpointercancel = () => { start = null; };
+      canvas.onpointerup = (e) => {
+        if (start === null) return;
+        const t = time(e);
+        this.s.sel = k;
+        if (Math.abs(t - start) > Math.max(.03, (this.s.R - this.s.L) * .012)) this.zoom(Math.min(t, start), Math.max(t, start));
+        else if (e.shiftKey || this.s.anchor) { this.s.B = t; this.renderCursor(); this.drawExplorer(); this.requestStats(); }
+        else { this.s.A = t; this.renderCursor(); this.drawExplorer(); this.requestStats(); }
+        start = null;
+        [...this.ex.plots.children].forEach((p, i) => p.classList.toggle("fa-focus", i === k));
+      };
+      canvas.onkeydown = (e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); this.pan(e.key === "ArrowLeft" ? -.1 : .1); }
+        if (e.key === "+" || e.key === "=") { e.preventDefault(); const m = (this.s.L + this.s.R) / 2, h = (this.s.R - this.s.L) / 4; this.zoom(m - h, m + h); }
+        if (e.key === "-") { e.preventDefault(); const m = (this.s.L + this.s.R) / 2, h = this.s.R - this.s.L; this.zoom(m - h, m + h); }
+        if (e.key === "a" || e.key === "A") { this.s.A = (this.s.L + this.s.R) / 2; this.renderCursor(); this.drawExplorer(); this.requestStats(); }
+        if (e.key === "b" || e.key === "B") { this.s.B = (this.s.L + this.s.R) / 2; this.renderCursor(); this.drawExplorer(); this.requestStats(); }
+      };
+    },
+    renderCursor() {
+      const ex = this.ex;
+      ex.a.textContent = `A  ${this.s.A.toFixed(3)} s`; ex.b.textContent = `B  ${this.s.B.toFixed(3)} s`;
+      ex.a.classList.toggle("fa-on", !this.s.anchor); ex.b.classList.toggle("fa-on", !!this.s.anchor);
+      ex.delta.textContent = `Δt ${Math.abs(this.s.B - this.s.A).toFixed(3)} s`;
+    },
+    renderStats() {
+      const st = this.s.stats?.stats || {};
+      const head = el("tr");
+      for (const h of ["Signal", "A", "B", "Min", "Max", "Mean", "RMS", "Samples"]) head.appendChild(el("th", "", h));
+      const rows = [head];
+      this.s.panes.forEach((pane, k) => pane.forEach((n, i) => {
+        const s = st[n], tr = el("tr");
+        const name = el("td", "", `${k + 1} · ${n} `); name.style.color = COLORS[i];
+        name.appendChild(el("small", "", (this.s.flat[n] || {}).unit || ""));
+        tr.appendChild(name);
+        const cell = (v, title) => { const td = el("td", "", typeof v === "string" ? v : fmt(v)); if (title) td.title = title; return td; };
+        const at = (p) => p ? cell(p.value, `${n} at ${fmt(p.time_s, 4)} s (source time ${p.source_time} ${p.source_unit})`) : cell("—", "no sample within tolerance");
+        if (!s) { tr.append(cell("…"), cell("…"), cell("…"), cell("…"), cell("…"), cell("…"), cell("…")); }
+        else tr.append(at(s.a), at(s.b), cell(s.min), cell(s.max), cell(s.kind === "state" ? `${s.changes} changes` : s.mean, s.kind === "circular" ? "circular mean" : ""),
+          cell(s.kind === "value" ? s.rms : "n/a", s.kind !== "value" ? "not meaningful for this signal type" : ""),
+          cell(String(s.samples) + (s.missing ? ` (+${s.missing} NaN)` : "") + (s.duplicates ? ` · ${s.duplicates} dup` : "")));
+        rows.push(tr);
+      }));
+      this.ex.table.replaceChildren(...rows);
+    },
+    drawExplorer() {
+      if (this.s.panel !== "explorer" || !this.s.catalog) return;
+      const plots = [...this.ex.plots.querySelectorAll("canvas")];
+      const o = this.s.overview || {}, modes = o.modes || [];
+      const fail = (o.flags || []).find((f) => f.name === "Failure active" && f.first_s !== null);
+      plots.forEach((c, k) => {
+        const W = c.clientWidth, H = c.clientHeight, D = Math.min(devicePixelRatio || 1, 2);
+        if (!W) return;
+        c.width = W * D; c.height = H * D;
+        const g = c.getContext("2d"); g.scale(D, D); g.font = "11px ui-monospace, monospace";
+        const L = this.s.L, R = this.s.R, x = (t) => 63 + (W - 81) * (t - L) / (R - L || 1);
+        const line = (x0, y0, x1, y1, color) => { g.strokeStyle = color; g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); };
+        const txt = (s, px, py, color = "#94aabf", align = "center") => { g.textAlign = align; g.fillStyle = color; g.fillText(s, px, py); };
+        const pane = this.s.panes[k] || [];
+        const series = pane.map((n) => this.s.plots[n]);
+        const range = rangeOf(series, L, R);
+        if (!range) { txt(pane.length ? (series.some((s) => s && s.missing) ? "Signal not in this recording" : "No samples in this interval") : "Select a field from Signals", W / 2, H / 2); return; }
+        let [lo, hi] = range; const pad = (hi - lo) * .09 || .5; lo -= pad; hi += pad;
+        const y = (v) => 18 + (H - 43) * (hi - v) / (hi - lo);
+        for (const t of niceTicks(L, R, W > 660 ? 8 : W > 400 ? 5 : 3)) { line(x(t), 17, x(t), H - 25, "#1c2a38"); txt(`${+t.toFixed(3)}s`, x(t), H - 7); }
+        for (const v of niceTicks(lo, hi, 4)) { line(63, y(v), W - 18, y(v), "#213241"); txt(fmt(v), 56, y(v) + 4, "#94aabf", "right"); }
+        txt((this.s.flat[pane[0]] || {}).unit || "raw", 56, 11, "#99b3ce", "right");
+        g.save(); g.beginPath(); g.rect(63, 0, W - 81, H - 21); g.clip();
+        g.fillStyle = "#76d7f00c"; g.fillRect(x(Math.min(this.s.A, this.s.B)), 17, Math.abs(x(this.s.B) - x(this.s.A)), H - 42);
+        modes.forEach((m, i) => {
+          if (!i || m.time_s < L || m.time_s > R) return;
+          g.setLineDash([3, 5]); line(x(m.time_s), 17, x(m.time_s), H - 25, "#52667b"); g.setLineDash([]);
+          const w = g.measureText(m.name).width, px = x(m.time_s);
+          const spot = [px + 4, px - w - 4].find((z) => z > 63 && z + w < W - 18 && [x(this.s.A), x(this.s.B)].every((u) => z > u + 9 || z + w < u - 9));
+          if (spot !== undefined) txt(m.name, spot, 12, "#819ab0", "left");
+        });
+        if (fail && fail.first_s >= L && fail.first_s <= R) { line(x(fail.first_s), 17, x(fail.first_s), H - 25, "#ff8a7e"); txt("failure", x(fail.first_s) + 4, 26, "#ff8a7e", "left"); }
+        series.forEach((s, i) => {
+          if (!s || !s.t) return;
+          g.strokeStyle = COLORS[i]; g.fillStyle = COLORS[i]; g.lineWidth = 1.5; g.beginPath();
+          let move = true, prev = null;
+          for (let j = 0; j < s.t.length; j++) {
+            if (s.t[j] === null) { move = true; continue; }
+            const px = x(s.t[j]), py = y(s.y[j]);
+            if (move) { g.moveTo(px, py); if (s.t[j + 1] === null || j === s.t.length - 1) g.fillRect(px - 1, py - 1, 2, 2); move = false; }
+            else if (s.kind === "state") { g.lineTo(px, prev); g.lineTo(px, py); }        // steps, never ramps
+            else g.lineTo(px, py);
+            prev = py;
+          }
+          g.stroke(); g.lineWidth = 1;
+        });
+        [this.s.A, this.s.B].forEach((t, j) => {
+          const color = j ? "#f4cc87" : "#9aece5";
+          line(x(t), 17, x(t), H - 25, color); g.fillStyle = color; g.fillRect(x(t) - 8, 0, 16, 15); txt(j ? "B" : "A", x(t), 11, "#08101b");
+        });
+        // The exact native samples read at A and B (from the statistics reply), not plot points.
+        const st = this.s.stats?.stats || {};
+        pane.forEach((n, i) => ["a", "b"].forEach((key) => {
+          const p = st[n]?.[key];
+          if (!p || !finite(p.value) || p.time_s < L || p.time_s > R) return;
+          g.fillStyle = COLORS[i]; g.strokeStyle = "#08101b"; g.beginPath(); g.arc(x(p.time_s), y(p.value), 3.5, 0, 7); g.fill(); g.stroke();
+        }));
+        g.restore();
+      });
+    },
+
+    // ------------------------------------------------------------------ actions
     exportCsv() {
       if (!this.s.run) return;
-      const [w0, w1] = this.window();
-      this.ask("csv", { signals: null, a: w0, b: w1 });
+      if (this.s.panel === "explorer") {
+        const signals = this.signals();
+        if (!signals.length) { this.status("Select signals to export."); return; }
+        this.ask("csv", { signals, a: this.s.A, b: this.s.B });
+      } else {
+        const [w0, w1] = this.window();
+        this.ask("csv", { signals: null, a: w0, b: w1 });
+      }
     },
     viewInFly(t) {
       if (!(this.config || {}).fly?.ok) { this.status((this.config || {}).fly?.reason || "View in Fly is not available"); return; }
@@ -430,9 +782,10 @@ export default {
     },
     redraw() {
       if (!this.$el.clientWidth) return;            // hidden (another Flight Deck view): draw nothing
-      if (this.s.overview && this.s.groupData) this.drawOverview();
+      if (this.s.panel === "overview") { if (this.s.overview && this.s.groupData) this.drawOverview(); }
+      else { this.drawExplorer(); this.requestPlots(); }
     },
   },
 };
 
-export { rangeOf, niceTicks, fmt };
+export { rangeOf, placeSignal, availablePresets, niceTicks, fmt, PRESETS };

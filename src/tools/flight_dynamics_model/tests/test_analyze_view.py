@@ -119,3 +119,22 @@ console.log(JSON.stringify({range: v.rangeOf([{t: [0, null, 2, 9], y: [1, null, 
     assert result["range"] == [-3, 1]                                            # a break and an out-of-view point
     assert result["ticks"] == [0, 0.2, 0.4, 0.6, 0.8, 1]
     assert result["fmt"][0] == "—"
+
+
+def test_overlay_rules_and_presets_never_substitute(tmp_path):
+    result = run_js(tmp_path, """
+const catalog = {"FDM.Roll": {unit: "°", source: "FDM"}, "ATT.Roll": {unit: "°", source: "DataFlash"},
+                 "RCOU.C3": {unit: "µs", source: "DataFlash"}, "ATT.DesRoll": {unit: "°", source: "DataFlash"},
+                 "ATT.Pitch": {unit: "°", source: "DataFlash"}, "ATT.DesPitch": {unit: "°", source: "DataFlash"},
+                 "FDM.Pitch": {unit: "°", source: "FDM"}, "FDM.Roll rate": {unit: "°/s", source: "FDM"}};
+const a = [[]]; let sel = 0;
+for (const s of ["FDM.Roll", "ATT.Roll", "RCOU.C3"]) sel = v.placeSignal(a, sel, s, catalog, true);
+const b = [[]]; sel = 0;
+for (const s of ["FDM.Roll", "ATT.Roll"]) sel = v.placeSignal(b, sel, s, catalog, false);
+console.log(JSON.stringify({aligned: a, unaligned: b, presets: v.availablePresets(catalog),
+  range: v.rangeOf([{t: [0, null, 2, 9], y: [1, null, -3, 50]}], 0, 5)}));
+""")
+    assert result["aligned"] == [["FDM.Roll", "ATT.Roll"], ["RCOU.C3"]]        # different unit: new plot
+    assert result["unaligned"] == [["FDM.Roll"], ["ATT.Roll"]]                  # unverified clock: not overlaid
+    assert result["presets"] == ["Attitude tracking"]                           # no RATE: no Rate tracking
+    assert result["range"] == [-3, 1]
