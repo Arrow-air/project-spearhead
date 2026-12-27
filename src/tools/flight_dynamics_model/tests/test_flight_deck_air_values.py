@@ -46,7 +46,7 @@ def test_instruments_and_plots_use_recorded_air_relative_values(name):
     assert float(values["airspeed"]) == pytest.approx(expected_tas, abs=.006)
     figures = sitl_figures({"history": [row], "manifest": {"trim_control": {"de": 0}}})
     tas_trace = figures["Energy"].data[0]
-    assert tas_trace.name == "TAS · m/s" and tas_trace.y[0] == pytest.approx(expected_tas)
+    assert tas_trace.name == "True airspeed · m/s" and tas_trace.y[0] == pytest.approx(expected_tas)
     assert figures["Alpha"].data[0].y[0] == pytest.approx(row["alpha_deg"])
     assert figures["Yaw / sideslip"].data[1].y[0] == pytest.approx(row["beta_deg"])
     inertial = math.sqrt(sum(v*v for v in velocity))

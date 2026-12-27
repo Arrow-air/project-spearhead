@@ -211,7 +211,37 @@ def test_transition_summary_does_not_equate_firmware_handover_with_pass():
                                   "longest_forward_without_lift_s": .135, "free_duration_s": 29.045,
                                   "final_true_airspeed_m_s": 19})
     assert "FAILED" in text and "handover: yes" in text and "requires 10 s" in text
-    assert "29.0 s" in text
+    assert "29.0 s" in text and "Final true airspeed: 19.00 m/s" in text
+    old = transition_result_text({"passed": True, "final_true_airspeed_m_s": 21}, air_recorded=False)
+    assert "Final inertial speed (true airspeed not recorded): 21.00 m/s" in old and "true airspeed:" not in old
+
+
+def test_forward_to_hover_reports_inertial_speed_not_true_airspeed():
+    from spearhead.gui.sitl_page import BACK_TRANSITION_ACCEPTANCE, FORWARD_TRANSITION_ACCEPTANCE
+    # The report's historical key holds the inertial speed the analysis computed.
+    text = transition_result_text({"test_kind": "back_transition", "passed": True, "longest_hover_s": 31.2,
+                                   "final_true_airspeed_m_s": .4, "final_pusher_fraction": 0})
+    assert "Final inertial speed 0.40 m/s" in text and "TAS" not in text and "airspeed" not in text
+    assert "inertial speed ≤2 m/s" in BACK_TRANSITION_ACCEPTANCE and "TAS" not in BACK_TRANSITION_ACCEPTANCE
+    assert "groundspeed" not in BACK_TRANSITION_ACCEPTANCE.lower()
+    assert "20–30 m/s true airspeed" in FORWARD_TRANSITION_ACCEPTANCE
+
+
+def test_back_transition_acceptance_math_uses_inertial_speed_in_wind(tmp_path):
+    """Holding position in a 5 m/s wind passes the speed check; the TAS field is not consulted."""
+    import json
+    from spearhead.sitl import back_transition
+    rows = []
+    for i in range(0, 1301):
+        t = i*.05
+        rows.append({"time_s": t, "hold": False, "release_applied": True, "pwm": [1500, 1500, 1050, 1500, 1500, 1500, 1500, 1500],
+                     "control": {"throttle": 0.}, "state": [0, 0, -50, 0, 0, .2, 0, 0, 0, 0, 0, 0],
+                     "true_airspeed_m_s": 5.})
+    path = tmp_path / "truth.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows))
+    result = back_transition.analyse_back_transition(path, 0., 60., 50., 19)
+    speed_ok = result["final_true_airspeed_m_s"]
+    assert speed_ok == pytest.approx(.2)                       # 3-D inertial magnitude, not the 5 m/s TAS
 
 
 def test_coverage_readout_uses_recorded_surface_bounds_and_velocities():

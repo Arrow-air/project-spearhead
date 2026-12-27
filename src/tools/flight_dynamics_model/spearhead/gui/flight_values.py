@@ -65,6 +65,41 @@ def numeric_flight_values(view):
     return values
 
 
+def earth_velocity(state):
+    """NED velocity (north, east, down) in m/s from a truth state, or None.
+
+    ``state[3:6]`` is the inertial velocity in body axes (u, v, w) and ``state[6:9]`` the ZYX
+    Euler angles; the rotation is the standard body-to-NED direction cosine matrix.
+    """
+    if not isinstance(state, (list, tuple)) or len(state) < 9:
+        return None
+    u, v, w, phi, theta, psi = state[3:9]
+    if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in (u, v, w, phi, theta, psi)):
+        return None
+    cf, sf, ct, st, cp, sp = math.cos(phi), math.sin(phi), math.cos(theta), math.sin(theta), math.cos(psi), math.sin(psi)
+    north = ct*cp*u + (sf*st*cp - cf*sp)*v + (cf*st*cp + sf*sp)*w
+    east = ct*sp*u + (sf*st*sp + cf*cp)*v + (cf*st*sp - sf*cp)*w
+    down = -st*u + sf*ct*v + cf*ct*w
+    return north, east, down
+
+
+def speed_values(row):
+    """The three speeds of one truth row, in m/s, each None when unavailable.
+
+    ``true_airspeed`` is the recorded air-relative speed (never derived here);
+    ``groundspeed`` the horizontal earth-relative speed; ``inertial_speed`` the magnitude of the
+    full 3-D inertial velocity, which is what the hover acceptance checks use.
+    """
+    row = row or {}
+    state = row.get("state")
+    tas = row.get("true_airspeed_m_s")
+    tas = float(tas) if isinstance(tas, (int, float)) and not isinstance(tas, bool) and math.isfinite(tas) else None
+    ned = earth_velocity(state)
+    return {"true_airspeed": tas,
+            "groundspeed": None if ned is None else math.hypot(ned[0], ned[1]),
+            "inertial_speed": None if ned is None else math.sqrt(sum(c*c for c in state[3:6]))}
+
+
 def air_value(row, index):
     """Recorded air-relative value of a history row: 0 TAS m/s, 1 alpha deg, 2 beta deg, or None.
 
@@ -104,8 +139,11 @@ def live_alerts(row, cells=12):
         alerts.append("Outside measured aerodynamic data")
     pusher = row.get("pusher") or {}
     if pusher.get("above_sustainable_current"):
-        alerts.append(f"Pusher above {pusher.get('sustainable_current_a', 24):g} A "
-                      f"{pusher.get('current_limit_label', 'sustainable current')}")
+        # The configured limit of this run's pusher; older rows without it get no number.
+        limit = pusher.get("sustainable_current_a")
+        alerts.append(f"Pusher above {limit:g} A {pusher.get('current_limit_label', 'sustainable current')}"
+                      if isinstance(limit, (int, float)) and math.isfinite(limit) else
+                      f"Pusher above its {pusher.get('current_limit_label', 'sustainable current')}")
     airspeed = row.get("true_airspeed_m_s")
     if isinstance(airspeed, (int, float)) and LOW_SPEED_DATA_M_S[0] <= airspeed < LOW_SPEED_DATA_M_S[1]:
         alerts.append("Below 20 m/s: wing-body aero from 25 m/s data; 10–15 m/s CFD shows less lift")

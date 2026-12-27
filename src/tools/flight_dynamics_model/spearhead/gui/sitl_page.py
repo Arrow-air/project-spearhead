@@ -21,7 +21,8 @@ from ..sitl.ground_control import QUADPLANE_MODES, PLANE_MODES, MODE_HELP, MODE_
 from ..sitl.doublets import DOUBLETS, doublet_delta
 from ..sitl.hover_doublets import HOVER_DOUBLETS
 from .flight_setup import HOVER_DOUBLET_LABELS
-from .flight_values import VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts
+from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts,
+                            speed_values)
 from .fly_view import (RUDDERVATOR_NOTE, SURFACE_TRAVEL_DEG, fly_sample, hardware_summary, horizon_attitude,
                        propulsion_readout, viewer_config, viewer_elements)
 
@@ -227,16 +228,39 @@ def control_coverage_text(aircraft):
             if parts else "Measured coverage unavailable; consult the recorded manifest.")
 
 
-def transition_result_text(result):
+def transition_result_text(result, air_recorded=True):
+    """One-line transition verdict. Speeds are named for what the analysis measured.
+
+    The forward-to-hover check uses inertial speed (the 3-D velocity magnitude): holding
+    position in a steady wind is a hover even though the true airspeed equals the wind. Its
+    report keeps the historical key ``final_true_airspeed_m_s`` for that value. The forward
+    transition uses the recorded true airspeed when the recording has it (``air_recorded``)
+    and inertial speed in older recordings.
+    """
     if result.get("test_kind") == "back_transition":
         outcome = "PASSED" if result.get("passed") else "FAILED"
-        return f"{outcome} · Accepted hover: {result.get('longest_hover_s', 0):.1f} s (requires 10 s) · Final speed {result.get('final_true_airspeed_m_s', 0):.2f} m/s · Pusher {100*result.get('final_pusher_fraction', 0):.1f}%"
+        return (f"{outcome} · Accepted hover: {result.get('longest_hover_s', 0):.1f} s (requires 10 s) · "
+                f"Final inertial speed {result.get('final_true_airspeed_m_s', 0):.2f} m/s · "
+                f"Pusher {100*result.get('final_pusher_fraction', 0):.1f}%")
     done = "yes" if result.get("firmware_transition_done") else "no"
     outcome = "PASSED" if result.get("passed") else "FAILED"
+    speed = "Final true airspeed" if air_recorded else "Final inertial speed (true airspeed not recorded)"
     return (f"{outcome} · Firmware handover: {done} · "
             f"Forward acceptance without lift: {result.get('longest_forward_without_lift_s', 0):.1f} s (requires 10 s) · "
             f"Free flight: {result.get('free_duration_s', 0):.1f} s · "
-            f"Final TAS: {result.get('final_true_airspeed_m_s', 0):.2f} m/s")
+            f"{speed}: {result.get('final_true_airspeed_m_s', 0):.2f} m/s")
+
+
+BACK_TRANSITION_ACCEPTANCE = (
+    "Forward-to-hover requires full duration and 10 continuous seconds with fresh QLOITER confirmation, inertial "
+    "speed ≤2 m/s (magnitude of the 3-D inertial velocity), vertical speed ≤1 m/s, roll/pitch within ±10°, altitude "
+    "within ±15 m, active lift motors and pusher off. Low inertial speed is the hover criterion: holding position in "
+    "a steady wind passes even though the true airspeed then equals the wind. Mode entry alone is not a pass.")
+FORWARD_TRANSITION_ACCEPTANCE = (
+    "Transition passes only after the full flight duration and at least 10 continuous seconds in firmware-confirmed "
+    "FBWA at 20–30 m/s true airspeed (inertial speed in recordings made before true airspeed was recorded), roll and "
+    "pitch within ±15°, altitude within ±15 m, and all lift motors at armed idle. Recorded heartbeats must remain "
+    "fresh throughout that interval. Firmware handover alone is not a pass.")
 
 
 def transition_metrics(view):
@@ -427,15 +451,19 @@ def sitl_figures(snapshot, fast=False):
     # Air-relative values come from the recorded rows (wind removed by the FDM); state[3:6] is
     # the inertial body velocity. Older recordings without them leave gaps.
     tas = [air_value(r, 0) for r in truth]
+    speeds = [speed_values(r) for r in truth]
     go, figure = new_figure("FDM speed / altitude")
-    for label, values in [("TAS · m/s", tas),
+    for label, values in [("True airspeed · m/s", tas),
+                          ("Groundspeed (horizontal) · m/s", [v["groundspeed"] for v in speeds]),
+                          ("Inertial speed (3-D) · m/s", [v["inertial_speed"] for v in speeds]),
                           ("Altitude · m", [-r["state"][2] for r in truth])]:
-        figure.add_trace(go.Scatter(x=times, y=values, name=label))
+        figure.add_trace(go.Scatter(x=times, y=values, name=label,
+                                    visible=True if label.startswith(("True", "Altitude")) else "legendonly"))
     figures["Energy"] = figure
     go, figure = new_figure("Angle of attack · FDM")
     figure.add_trace(go.Scatter(x=times,
         y=[air_value(r, 1) if speed is not None and speed >= 1 else None for r, speed in zip(truth, tas)], name="Alpha"))
-    figure.update_yaxes(title_text="deg · hidden below 1 m/s TAS")
+    figure.update_yaxes(title_text="deg · hidden below 1 m/s true airspeed")
     figures["Alpha"] = figure
     go, figure = new_figure("Pitch rate · FDM")
     figure.add_trace(go.Scatter(x=times,
@@ -1442,10 +1470,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 flight_duration.text = f"{flight_time:.1f} / {target_time:g} s"
             overview_context.text = detail
             transition_run = manifest.get("test_kind") == "quad_transition"
-            acceptance_note.text = ("Transition passes only after the full flight duration and at least 10 continuous seconds in firmware-confirmed FBWA at 20–30 m/s, roll and pitch within ±15°, altitude within ±15 m, and all lift motors at armed idle. Recorded heartbeats must remain fresh throughout that interval. Firmware handover alone is not a pass." if transition_run else
+            acceptance_note.text = (FORWARD_TRANSITION_ACCEPTANCE if transition_run else
                                     "Each automatic test checks its recorded duration and scenario-specific limits. Hover checks include attitude, altitude and lift motor range. Interactive sessions record completion; they do not establish flight stability.")
             if is_back:
-                acceptance_note.text = "Forward-to-hover requires full duration and 10 continuous seconds with fresh QLOITER confirmation, TAS ≤2 m/s, vertical speed ≤1 m/s, roll/pitch within ±10°, altitude within ±15 m, active lift motors and pusher off. Mode entry alone is not a pass."
+                acceptance_note.text = BACK_TRANSITION_ACCEPTANCE
             if manifest.get("doublet_plan"):
                 acceptance_note.text = "Doublet checks verify both actual physical input lobes, neutral input restoration, recorded duration and attitude envelope. Returned-near-trim response is reported separately. Nonzero sideslip uses unmeasured β assumptions."
             acceptance_note.text += " These are simulation results from a provisional model; the physical aircraft and its CG still need validation."
@@ -1510,7 +1538,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if result is not None:
                 rms = result.get("attitude_rms_error_deg")
                 if result.get("test_kind") in ("quad_transition", "back_transition"):
-                    report.text = transition_result_text(result)
+                    report.text = transition_result_text(result, air_recorded="true_airspeed_m_s" in row)
                 elif result.get("test_kind") == "control_doublet":
                     report.text = doublet_result_text(result)
                 elif result.get("test_kind") == "quad_hover" and rms:

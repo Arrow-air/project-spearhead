@@ -1,5 +1,7 @@
 import math
 
+import numpy as np
+
 import pytest
 
 from spearhead.gui.flight_values import VALUE_LABELS, numeric_flight_values, flight_values_status
@@ -80,3 +82,57 @@ def test_low_speed_forward_flight_flags_25_m_s_base_data():
     row = {"hold": False, "control": {"de": 0.}, "true_airspeed_m_s": 14.}
     assert live_alerts(row) == ["Below 20 m/s: wing-body aero from 25 m/s data; 10–15 m/s CFD shows less lift"]
     assert live_alerts({**row, "true_airspeed_m_s": 1.}) == [] and live_alerts({**row, "true_airspeed_m_s": 22.}) == []
+
+
+def test_pusher_current_alert_uses_the_configured_limit_only():
+    from spearhead.gui.flight_values import live_alerts
+    base = {"hold": False, "control": {}}
+    assert live_alerts({**base, "pusher": {"above_sustainable_current": True, "sustainable_current_a": 80,
+                                           "current_limit_label": "AMPX continuous rating (needs cooling)"}}) == [
+        "Pusher above 80 A AMPX continuous rating (needs cooling)"]
+    # No configured number in the row: no historical default is invented.
+    assert live_alerts({**base, "pusher": {"above_sustainable_current": True}}) == ["Pusher above its sustainable current"]
+
+
+def _speed_row(u, v, w, roll, pitch, yaw, tas=None):
+    row = {"state": [0, 0, -50, u, v, w, math.radians(roll), math.radians(pitch), math.radians(yaw), 0, 0, 0]}
+    if tas is not None:
+        row["true_airspeed_m_s"] = tas
+    return row
+
+
+@pytest.mark.parametrize("case, row, expected", [
+    # Zero wind, level, 22 m/s forward: all three agree.
+    ("level", _speed_row(22, 0, 0, 0, 0, 0, tas=22), (22, 22, 22)),
+    # Hovering in position in a 5 m/s wind: TAS 5, but ground and inertial speed zero (hover passes).
+    ("hover in wind", _speed_row(0, 0, 0, 0, 0, 90, tas=5), (5, 0, 0)),
+    # Climbing at 3 m/s while drifting 4 m/s north in a calm: groundspeed 4, inertial 5.
+    ("climb", _speed_row(4, 0, -3, 0, 0, 0, tas=5), (5, 4, 5)),
+    # Pitched 10° nose up with body w: the 3-D norm is not horizontal groundspeed.
+    ("pitched", _speed_row(20, 0, 2, 0, 10, 45, tas=18), (18, None, None)),
+    # Headwind and tailwind: same groundspeed, different TAS.
+    ("headwind", _speed_row(17, 0, 0, 0, 0, 0, tas=22), (22, 17, 17)),
+    ("tailwind", _speed_row(27, 0, 0, 0, 0, 180, tas=22), (22, 27, 27)),
+    # Crosswind crab: groundspeed has both body components.
+    ("crosswind", _speed_row(22, 3, 0, 0, 0, 0, tas=22), (22, math.hypot(22, 3), math.hypot(22, 3))),
+    # Missing TAS stays missing; it is never filled with groundspeed.
+    ("old recording", _speed_row(22, 0, 0, 0, 0, 0), (None, 22, 22)),
+])
+def test_speeds_are_named_for_what_they_measure(case, row, expected):
+    from spearhead.gui.flight_values import earth_velocity, speed_values
+    from spearhead.rotations import euler_body_to_ned
+    values = speed_values(row)
+    tas, ground, inertial = expected
+    assert values["true_airspeed"] == (None if tas is None else pytest.approx(tas))
+    ned = euler_body_to_ned(*row["state"][6:9]) @ np.array(row["state"][3:6])
+    assert earth_velocity(row["state"]) == pytest.approx(tuple(ned), abs=1e-12)
+    assert values["groundspeed"] == pytest.approx(math.hypot(ned[0], ned[1]) if ground is None else ground)
+    assert values["inertial_speed"] == pytest.approx(np.linalg.norm(row["state"][3:6]) if inertial is None else inertial)
+    if case == "pitched":
+        assert values["groundspeed"] < values["inertial_speed"]       # w and pitch move speed out of the horizontal
+
+
+def test_speeds_without_state_are_unavailable():
+    from spearhead.gui.flight_values import speed_values
+    assert speed_values(None) == {"true_airspeed": None, "groundspeed": None, "inertial_speed": None}
+    assert speed_values({"state": [0]*6 + [float("nan")]*6, "true_airspeed_m_s": 0.})["true_airspeed"] == 0.
