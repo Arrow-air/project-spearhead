@@ -1,7 +1,6 @@
 import math
 
 import numpy as np
-
 import pytest
 
 from spearhead.gui.flight_values import VALUE_LABELS, numeric_flight_values, flight_values_status
@@ -138,30 +137,129 @@ def test_speeds_without_state_are_unavailable():
     assert speed_values({"state": [0]*6 + [float("nan")]*6, "true_airspeed_m_s": 0.})["true_airspeed"] == 0.
 
 
-def test_planned_end_of_flight_is_not_reported_as_a_lost_connection():
-    from spearhead.gui.flight_values import flight_alerts, flight_finishing, settle_view
+RUNNING = {"active": True, "status": "FREE FLIGHT", "run_id": "r", "mode": 5, "error": None,
+           "truth": {"hold": False, "state": [0.]*12, "control": {}},
+           "flight_setup": {"duration_s": 60.}, "stale_truth": True, "stale_mavlink": True}
+
+
+def ended(age_s, **marker):
+    return {"reason": "duration", "time_s": 101.2, "release_at_s": 41.2, "duration_s": 60., **marker, "age_s": age_s}
+
+
+def lifecycle(view):
+    from spearhead.gui.flight_values import flight_alerts, settle_view
     from spearhead.gui.fly_view import motion_state
     from spearhead.gui.sitl_page import session_state
-    row = {"hold": False, "state": [0.]*12, "control": {}}
-    running = {"active": True, "status": "FREE FLIGHT", "run_id": "r", "truth": row, "mode": 5,
-               "flight_setup": {"duration_s": 60}, "stale_truth": True, "stale_mavlink": True}
-    # Mid-flight silence is a fault: critical alerts and STALE.
-    mid = settle_view({**running, "free_time_s": 30.})
-    assert not flight_finishing(mid) and mid["stale_truth"] and mid["stale_mavlink"]
-    assert flight_alerts(mid)["critical"] == ["FDM connection stale", "MAVLink connection stale"]
-    assert session_state(mid) == ("STALE", "critical")
-    # At the planned duration the runner stops the simulator and saves the recording.
-    end = {**running, "free_time_s": 60.}
-    settled = settle_view(end)
-    assert settled is not end and end["stale_truth"]                 # the snapshot itself is untouched
-    assert settled["finishing"] and flight_alerts(settled)["critical"] == []
-    assert session_state(settled) == ("FINISHING", "warn") and motion_state(settled) == "recorded"
+    settled = settle_view(view)
+    return session_state(settled), flight_alerts(settled)["critical"], motion_state(settled)
+
+
+@pytest.mark.parametrize("flight_time", [59.94, 59.96, 59.98, 60.00, 60.3])
+def test_elapsed_time_alone_never_excuses_a_silent_stream(flight_time):
+    # The reviewer's case: active, 60 s planned, both streams silent near the end. Without the
+    # runner's marker this is an outage, whatever the flight clock says.
+    state, critical, motion = lifecycle({**RUNNING, "free_time_s": flight_time})
+    assert state == ("STALE", "critical") and motion == "stale"
+    assert critical == ["FDM connection stale", "MAVLink connection stale"]
+
+
+@pytest.mark.parametrize("flight_time", [59.94, 59.96, 59.98, 60.00])
+def test_runner_marker_is_the_evidence_of_a_planned_end(flight_time):
+    from spearhead.gui.flight_values import flight_finishing, flight_values_status, settle_view
+    view = {**RUNNING, "free_time_s": flight_time, "simulation_ended": ended(1.5)}
+    settled = settle_view(view)
+    assert flight_finishing(view) and settled["finishing"] and view["stale_truth"]   # snapshot untouched
+    assert lifecycle(view) == (("FINISHING", "warn"), [], "recorded")
     assert flight_values_status(settled) == ("FLIGHT COMPLETE · SAVING", False)
-    # The duration can also come from the manifest; no duration means no planned end.
-    assert flight_finishing({**running, "flight_setup": None, "free_time_s": 45.,
-                             "manifest": {"scenario_options": {"duration_s": 45}}})
-    assert not flight_finishing({**running, "flight_setup": None, "free_time_s": 999.})
-    assert not flight_finishing({**end, "active": False})
+
+
+def test_normal_planned_completion_goes_finishing_then_finished():
+    from spearhead.gui.sitl_page import session_state
+    from spearhead.gui.flight_values import settle_view
+    # Streams still flowing when the marker appears: finishing at once, no stale interval.
+    assert lifecycle({**RUNNING, "stale_truth": False, "stale_mavlink": False, "free_time_s": 60.,
+                      "simulation_ended": ended(0.)})[0] == ("FINISHING", "warn")
+    assert lifecycle({**RUNNING, "free_time_s": 60., "simulation_ended": ended(4.)})[:2] == (("FINISHING", "warn"), [])
+    finished = {**RUNNING, "active": False, "status": "PASSED", "stale_truth": False, "stale_mavlink": False,
+                "simulation_ended": ended(5.)}
+    assert session_state(settle_view(finished), seen_active=True) == ("FINISHED · PASSED", "idle")
+
+
+def test_extended_finalization_is_exposed_after_the_limit():
+    from spearhead.gui.flight_values import FINALIZING_LIMIT_S
+    within = lifecycle({**RUNNING, "free_time_s": 60., "simulation_ended": ended(FINALIZING_LIMIT_S)})
+    assert within[:2] == (("FINISHING", "warn"), [])
+    state, critical, motion = lifecycle({**RUNNING, "free_time_s": 60., "simulation_ended": ended(FINALIZING_LIMIT_S+1)})
+    assert state == ("STALE", "critical") and motion == "stale"
+    assert critical == ["FDM connection stale", "MAVLink connection stale", "Recording not finished 31 s after the planned end"]
+
+
+def test_runner_failure_during_finalization_is_shown_as_failed():
+    from spearhead.gui.flight_values import flight_finishing
+    # The runner exits with an error after its marker: the error wins, while active or not.
+    failing = {**RUNNING, "error": "RuntimeError('Physics log did not close cleanly')", "status": "ERROR",
+               "free_time_s": 60., "simulation_ended": ended(2.)}
+    assert not flight_finishing(failing) and lifecycle(failing)[0] == ("FAILED", "critical")
+    assert lifecycle({**failing, "active": False})[0] == ("FAILED", "critical")
+    # A report that failed without an exception is a finished, not-passed flight.
+    from spearhead.gui.sitl_page import session_state
+    assert session_state({**RUNNING, "active": False, "status": "FAILED", "simulation_ended": ended(3.)},
+                         seen_active=True) == ("FINISHED · NOT PASSED", "idle")
+
+
+def test_user_stop_keeps_its_own_state():
+    from spearhead.gui.flight_values import flight_finishing, settle_view
+    from spearhead.gui.sitl_page import session_state
+    stopping = {**RUNNING, "status": "STOPPED", "free_time_s": 15.}
+    assert session_state(settle_view(stopping)) == ("STOPPING", "warn")
+    # A Stop pressed at the very end, even with a marker, is still a stop.
+    assert not flight_finishing({**stopping, "free_time_s": 60., "simulation_ended": ended(1.)})
+    assert session_state(settle_view({**stopping, "simulation_ended": ended(1.)})) == ("STOPPING", "warn")
+    assert session_state({**stopping, "active": False}, seen_active=True) == ("FINISHED · STOPPED", "idle")
+
+
+def test_genuine_outage_near_the_planned_end_is_not_masked():
+    # The FDM stops at 59.99 s; the runner never reaches its break, so it writes no marker
+    # and eventually fails on its wall-clock deadline, which the page then shows.
+    assert lifecycle({**RUNNING, "free_time_s": 59.99, "stale_mavlink": False})[:2] == (
+        ("STALE", "critical"), ["FDM connection stale"])
+    assert lifecycle({**RUNNING, "free_time_s": 59.99, "status": "ERROR",
+                      "error": "TimeoutError('Quad hover wall-clock deadline exceeded')"})[0] == ("FAILED", "critical")
+
+
+def test_mid_flight_stale_is_unchanged():
+    assert lifecycle({**RUNNING, "free_time_s": 30.})[:2] == (
+        ("STALE", "critical"), ["FDM connection stale", "MAVLink connection stale"])
+
+
+def test_observer_reads_the_runner_marker(tmp_path):
+    import json
+    from spearhead.gui.sitl_session import RunObserver
+    from spearhead.sitl.lifecycle import SIMULATION_ENDED, mark_simulation_ended
+    observer = RunObserver(tmp_path)
+    observer.poll()
+    assert observer.snapshot(active=True)["simulation_ended"] is None
+    (tmp_path / SIMULATION_ENDED).write_text("{")          # a partial write is ignored and retried
+    observer.poll()
+    assert observer.snapshot(active=True)["simulation_ended"] is None
+    mark_simulation_ended(tmp_path, reason="duration", time_s=101.2, release_at_s=41.2, duration_s=60.)
+    assert not (tmp_path / (SIMULATION_ENDED + ".tmp")).exists()
+    assert json.loads((tmp_path / SIMULATION_ENDED).read_text())["reason"] == "duration"
+    observer.poll()
+    marker = observer.snapshot(active=True)["simulation_ended"]
+    assert marker["reason"] == "duration" and marker["duration_s"] == 60. and 0 <= marker["age_s"] < 5
+
+
+def test_every_runner_marks_its_planned_end_once_before_closing_the_log():
+    import inspect
+    from spearhead.sitl import flight, ground_flight, quad
+    for module in (flight, quad, ground_flight):
+        source = inspect.getsource(module.run)
+        assert source.count("mark_simulation_ended(") == 1, module.__name__
+        # Directly after the flight loop's normal exit, before the physics log is closed.
+        before, after = source.split("mark_simulation_ended(")
+        assert before.rstrip().splitlines()[-1].strip().startswith("raise TimeoutError")
+        assert "stop.set()" in "\n".join(after.splitlines()[:3])
 
 
 def test_startup_before_the_first_heartbeat_is_starting_not_stale():

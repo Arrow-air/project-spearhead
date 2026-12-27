@@ -19,6 +19,7 @@ from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator
 from .ground_control import ModeCommands
 from .doublets import DOUBLETS, doublet_plan, doublet_delta, doublet_mode, analyse_doublet
 from .back_transition import back_transition_command, analyse_back_transition, forward_release_ready, HOVER_MODE
+from .lifecycle import mark_simulation_ended
 
 
 def surface_pwm(channel, angle):
@@ -451,6 +452,8 @@ def run(args):
                             break
                 else:
                     raise TimeoutError("Flight wall-clock deadline exceeded")
+            mark_simulation_ended(output, reason="duration", time_s=physics.time, release_at_s=release_at,
+                                  duration_s=args.duration)
             stop.set()
             worker.join(timeout=2)
             if worker.is_alive() or failures:

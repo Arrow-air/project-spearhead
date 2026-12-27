@@ -117,38 +117,63 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def flight_finishing(view):
-    """True once an active run's flight clock has reached its planned duration.
+# The runner's work after its planned end: close the physics log (join up to 3 s), analyse the
+# flight, stop the firmware (terminate, wait up to 5 s, then kill), join again (2 s) and write
+# report.json. About 4 s in the live SITL runs; this bound leaves room for a loaded host. It is a
+# display limit only: no runner or session timeout depends on it.
+FINALIZING_LIMIT_S = 30.
 
-    The runner then stops the simulator and saves the recording, so the FDM and MAVLink streams
-    going quiet for a few seconds is the planned end of the flight, not a connection fault.
+
+def simulation_ended_age(view):
+    """Seconds since the runner marked its planned end (``sitl.lifecycle``), or None.
+
+    Only an active run that has neither an error nor a stop request counts; the marker is never
+    written by a failed or stopped flight.
     """
-    if not view.get("active"):
-        return False
-    duration = ((view.get("flight_setup") or {}).get("duration_s")
-                or ((view.get("manifest") or {}).get("scenario_options") or {}).get("duration_s"))
-    flight_time = view.get("free_time_s")
-    return _number(duration) and duration > 0 and _number(flight_time) and flight_time >= duration - .05
+    if not view.get("active") or view.get("error") or view.get("status") in ("STOPPED", "ERROR"):
+        return None
+    ended = view.get("simulation_ended")
+    age = ended.get("age_s") if isinstance(ended, dict) else None
+    return age if _number(age) and age >= 0 else None
+
+
+def flight_finishing(view):
+    """True while the runner finalises a flight that reached its planned end.
+
+    Evidence is the runner's own marker, written when its flight loop ends at the planned
+    duration (or, for the ground mission, at landing), not the elapsed flight time: a stream that
+    stops shortly before the end is a fault. The state lasts at most ``FINALIZING_LIMIT_S``; a
+    runner that has not finished by then is shown as stale again (``settle_view``).
+    """
+    age = simulation_ended_age(view)
+    return age is not None and age <= FINALIZING_LIMIT_S
 
 
 def settle_view(view):
     """The snapshot as the page presents it; the snapshot itself is not modified.
 
-    - Flight clock complete (``flight_finishing``): ``finishing`` is set and the stale flags are
-      cleared, so the planned shutdown is not reported as a lost connection.
+    - Finalising (``flight_finishing``): ``finishing`` is set and the stale flags are cleared,
+      so the planned shutdown is not reported as a lost connection.
+    - Finalising for longer than ``FINALIZING_LIMIT_S``: ``finalizing_overdue_s`` is set and the
+      stale flags are kept, so the page shows STALE with a critical alert.
     - Startup hold before the firmware's first heartbeat: ``awaiting_firmware`` is set and the
       MAVLink stale flag is cleared; the startup line reports progress. After the first
       heartbeat, a silent firmware is reported as stale as before.
+
+    Errors and stop requests are never settled: they keep their own state.
     """
-    finishing = flight_finishing(view)
-    awaiting = (bool(view.get("active")) and bool((view.get("truth") or {}).get("hold"))
-                and view.get("mode") is None and bool(view.get("stale_mavlink")))
-    if not (finishing or awaiting):
+    age = simulation_ended_age(view)
+    awaiting = (bool(view.get("active")) and not view.get("error") and view.get("status") not in ("STOPPED", "ERROR")
+                and bool((view.get("truth") or {}).get("hold")) and view.get("mode") is None
+                and bool(view.get("stale_mavlink")))
+    if age is None and not awaiting:
         return view
     view = dict(view)
-    if finishing:
+    if age is not None and age <= FINALIZING_LIMIT_S:
         view.update(finishing=True, stale_truth=False, stale_mavlink=False)
-    else:
+    elif age is not None:
+        view["finalizing_overdue_s"] = age
+    elif awaiting:
         view.update(awaiting_firmware=True, stale_mavlink=False)
     return view
 
@@ -215,6 +240,8 @@ def flight_alerts(view):
         critical.append("FDM connection stale")
     if active and row is not None and view.get("stale_mavlink"):
         critical.append("MAVLink connection stale")
+    if _number(view.get("finalizing_overdue_s")):
+        critical.append(f"Recording not finished {view['finalizing_overdue_s']:.0f} s after the planned end")
     alerts = live_alerts(row)
     operational = [a for a in alerts if not a.startswith(MODEL_ALERT_PREFIXES)]
     model = [a for a in alerts if a.startswith(MODEL_ALERT_PREFIXES)]

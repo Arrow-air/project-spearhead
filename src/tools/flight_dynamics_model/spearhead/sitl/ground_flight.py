@@ -15,6 +15,7 @@ from .__main__ import telemetry_record
 from .flight import parameters_match
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
 from .quad import GROUND_HOME, quad_parameters, ground_home_matches
+from .lifecycle import mark_simulation_ended
 from .truth_log import records
 
 
@@ -236,6 +237,7 @@ def run(args):
                             raise TimeoutError("Ground mission did not finish within flight deadline")
                 else:
                     raise TimeoutError("Ground mission wall deadline exceeded")
+            mark_simulation_ended(output, reason="landed", time_s=physics.time, flight_start_s=takeoff_at)
             stop.set(); worker.join(timeout=3)
             if worker.is_alive() or errors:
                 raise RuntimeError("Physics log did not close cleanly")

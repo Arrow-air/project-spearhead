@@ -19,6 +19,7 @@ from .transition import transition_parameters, transition_command, analyse_trans
 from ..propulsion import load_static_performance, lift_propulsion
 
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
+from .lifecycle import mark_simulation_ended
 
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
 
@@ -348,6 +349,8 @@ def run(args):
                             break
                 else:
                     raise TimeoutError("Quad hover wall-clock deadline exceeded")
+            mark_simulation_ended(output, reason="duration", time_s=physics.time, release_at_s=release_at,
+                                  duration_s=args.duration)
             stop.set(); worker.join(timeout=3)
             if worker.is_alive() or errors:
                 raise RuntimeError("Physics log did not close cleanly")

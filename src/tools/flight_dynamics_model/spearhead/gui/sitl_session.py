@@ -18,6 +18,7 @@ import yaml
 from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE
 from ..sitl.backend import CONFIG_ROOT, verify_firmware
 from ..sitl.ground_control import MODE_NAMES, session_modes
+from ..sitl.lifecycle import SIMULATION_ENDED
 from .ground_status import StatusTexts, firmware_health
 from .flight_setup import FlightSetup
 
@@ -100,11 +101,22 @@ class RunObserver:
         self.phase = None
         self.started_wall = time.monotonic()
         self.transient_metrics = {}
+        # The runner's marker that its flight loop reached the planned end (sitl.lifecycle).
+        self.simulation_ended = None
+        self.simulation_ended_wall = None
 
     def poll(self):
         phase_path = self.directory / "phase.json"
         if phase_path.exists():
             self.phase = json.loads(phase_path.read_text())
+        ended = self.directory / SIMULATION_ENDED
+        if self.simulation_ended is None and ended.exists():
+            try:
+                marker = json.loads(ended.read_text())
+            except (OSError, json.JSONDecodeError):
+                marker = None   # Written atomically; a read error is retried at the next poll.
+            if isinstance(marker, dict):
+                self.simulation_ended, self.simulation_ended_wall = marker, time.monotonic()
         manifest = self.directory / "manifest.json"
         if self.manifest is None and manifest.exists():
             try:
@@ -223,7 +235,10 @@ class RunObserver:
                          "flight_setup": self.flight_setup,
                          "command": self.last_command,
                          "health": firmware_health({} if stale_mavlink else self.messages, t, live=active),
-                         "ekf_flags": ekf.get("flags"), "error": error, "rows_seen": self.rows_seen})
+                         "ekf_flags": ekf.get("flags"), "error": error, "rows_seen": self.rows_seen,
+                         # Planned end reached; age_s is the wall time since this page's server saw it.
+                         "simulation_ended": None if self.simulation_ended is None else
+                         {**self.simulation_ended, "age_s": now-self.simulation_ended_wall}})
         # Rows are read-only (FrozenRow, numbers in tuples), so every view and
         # every page shares them; the row sequences are tuples too. Deep-copying
         # ~3000 rows at 10 Hz per flight held the GIL long enough to stall every
