@@ -41,7 +41,7 @@ import math
 from pathlib import Path
 
 SAMPLE_VERSION = 1
-MOTION = {"live": 1, "held": 2, "stale": 3, "recorded": 4}
+MOTION = {"live": 1, "held": 2, "stale": 3, "recorded": 4, "frozen": 5}
 
 ASSETS = Path(__file__).with_name("assets")
 MODEL_FILE = ASSETS / "models" / "spearhead-pt15-v2.glb"
@@ -121,6 +121,8 @@ def _fraction_list(values, count=4):
 
 def motion_state(view):
     """Whether the displayed row is a live moving sample or a frame to hold still."""
+    if view.get("frozen"):
+        return "frozen"       # View in Fly from Analyze: one selected sample of a saved recording
     if not view.get("active") or view.get("finishing"):
         return "recorded"     # a finishing run shows its last sample while the recording is saved
     if view.get("stale_truth") or view.get("error"):

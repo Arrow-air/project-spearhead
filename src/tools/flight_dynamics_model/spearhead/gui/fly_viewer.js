@@ -30,6 +30,7 @@ const MOTION_TEXT = {
   2: "Held · aircraft held for startup",
   3: "Frozen · data stale",
   4: "Recorded · last sample",
+  5: "Recorded · selected sample from Analyze",
 };
 const WAITING_TEXT = "Live · no new data · holding last sample";
 const STORAGE_KEY = "spearhead.fly.3d";

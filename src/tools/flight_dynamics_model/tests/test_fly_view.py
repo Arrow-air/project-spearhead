@@ -98,6 +98,7 @@ def test_sample_is_numeric_small_and_marks_motion_state():
     assert fly_sample(view(row(), stale_truth=True), 1)["m"] == MOTION["stale"]
     assert fly_sample(view(row(), error="lost"), 1)["m"] == MOTION["stale"]
     assert fly_sample(view(row(), active=False), 1)["m"] == MOTION["recorded"]
+    assert fly_sample(view(row(), active=False, frozen=True), 1)["m"] == MOTION["frozen"]
 
 
 def test_sample_carries_delivered_commands_and_preserves_zero_and_missing():

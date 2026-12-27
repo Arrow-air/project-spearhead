@@ -189,6 +189,8 @@ def flight_values_status(view):
         if view["truth"].get("hold"):
             return "STARTUP · AIRCRAFT HELD", False
         return "LIVE", False
+    if view.get("frozen"):
+        return "RECORDED · SELECTED SAMPLE", False
     return "RECORDED · LAST SAMPLE", False
 
 

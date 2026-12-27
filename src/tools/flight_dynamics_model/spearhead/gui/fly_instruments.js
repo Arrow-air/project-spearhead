@@ -9,7 +9,7 @@
 const TREND_SECONDS = 10;
 const MAX_POINTS = 400;
 const GAP_S = 2;
-const MOTION_TAG = { 2: "Held for startup", 3: "Stale · last received values", 4: "Recorded · last sample" };
+const MOTION_TAG = { 2: "Held for startup", 3: "Stale · last received values", 4: "Recorded · last sample", 5: "Recorded · selected sample" };
 const PRIMARY = [
   { key: "tas", label: "TAS", unit: "m/s", digits: 2, title: "True airspeed (recorded air-relative speed)" },
   { key: "alt", label: "Altitude", unit: "m", digits: 2, title: "Altitude above the simulated ground datum" },

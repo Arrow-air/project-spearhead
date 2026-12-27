@@ -49,6 +49,7 @@ def test_live_bootstrap_saved_and_stale_readings_have_distinct_status():
     assert flight_values_status(dict(view, stale_truth=True))[1] is True
     assert flight_values_status(dict(view, stale_mavlink=True))[1] is True
     assert flight_values_status(dict(view, active=False)) == ('RECORDED · LAST SAMPLE', False)
+    assert flight_values_status(dict(view, active=False, frozen=True)) == ('RECORDED · SELECTED SAMPLE', False)
 
 
 def test_live_alerts_cover_coverage_pusher_battery_and_failure():

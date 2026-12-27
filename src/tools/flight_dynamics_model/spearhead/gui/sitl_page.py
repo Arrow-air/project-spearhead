@@ -704,6 +704,15 @@ def recording_versions(manifest):
     return firmware_text, model_text
 
 
+def _browser_id():
+    """This page's NiceGUI browser id (also the hosted session key), or None."""
+    try:
+        from nicegui import app
+        return app.storage.browser.get("id")
+    except (RuntimeError, AssertionError, KeyError):
+        return None
+
+
 def visitor_id(pool):
     """Session key: one shared session locally, one per browser on a hosted server."""
     if getattr(pool, "shared", True):
@@ -714,6 +723,9 @@ def visitor_id(pool):
 
 def register_sitl_page(ui, pool, render_shell, *, public=False):
     """Register the Flight Deck. ``pool`` is a FlightPool or, for tests, a single SITLManager."""
+    from nicegui import app as nicegui_app
+    from .analyze_view import register_export_route
+    register_export_route(nicegui_app)   # owner-issued, single-use CSV tokens (see analyze_view.py)
     from .session_pool import AlreadyQueuedError, QueuedError
     sessions = pool.session if hasattr(pool, "session") else (lambda owner: pool)
     # One cache per server: pages of the same flight (its pilot and spectators) share builds.
@@ -744,7 +756,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 ui.button(icon="close", on_click=history_dialog.close, color=None).props('flat round dense aria-label="Close recordings"')
             ui.label("Review the last physical state, messages and plots. Recording controls are read-only.").classes("fd-muted text-sm")
             recording = ui.select(manager.completed_runs(), label="Recorded flights").props("dark filled dense").classes("w-full")
-            open_recording = ui.button("Open recording", icon="history", color=None).props("unelevated no-caps").classes("fd-primary-button")
+            with ui.row().classes("w-full gap-2"):
+                open_recording = ui.button("Open recording", icon="history", color=None).props("unelevated no-caps").classes("fd-primary-button")
+                analyze_recording = ui.button("Analyze", icon="query_stats", color=None).props("outline no-caps").classes("fd-quiet-button")
         embedded = ui.context.client.request.url.path == "/embed"
         if embedded:
             ui.add_body_html('''<script>
@@ -811,8 +825,16 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     with history_mini:
                         ui.tooltip("Recorded flights")
                     plan_again = ui.button("Plan another flight", icon="add", color=None).props("flat dense no-caps").classes("fd-line-plan")
+                    analyze_short = ui.button("Analyze", icon="query_stats", color=None).props('flat dense no-caps aria-label="Analyze this recording"').classes("fd-line-plan")
                     start_short = ui.button("Start", icon="play_arrow", color=None).props("unelevated dense no-caps").classes("fd-line-start")
                     stop = ui.button("Stop", icon="stop", color=None).props('outline dense no-caps').classes("fd-line-stop")
+            # View in Fly from Analyze: a recording frozen at one sample. Never live, never a new flight.
+            with ui.row().classes("w-full fd-frozen items-center gap-3 no-wrap") as frozen_panel:
+                ui.icon("pause_circle", size="20px").props('aria-hidden="true"')
+                frozen_text = ui.label("").classes("grow min-w-0").props('role="status"')
+                frozen_back = ui.button("Back to Analyze", icon="arrow_back", color=None).props("outline dense no-caps").classes("fd-quiet-button")
+                frozen_release = ui.button("Show end of recording", color=None).props("flat dense no-caps").classes("fd-quiet-button")
+            frozen_panel.set_visibility(False)
             # Alerts: critical, operational and one merged model-coverage line with its details on demand.
             with ui.element("div").classes("fd-notice w-full") as notice:
                 critical_alert = ui.label("").classes("fd-notice-critical").props('role="alert"')
@@ -1003,6 +1025,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 save_plan = ui.button("Save plan", icon="download", color=None).props('flat no-caps aria-label="Save plan as JSON"').classes("fd-quiet-button fd-plan-save")
                 leave_queue = ui.button("Leave queue", icon="close", color=None).props("outline no-caps").classes("fd-line-stop")
                 start = ui.button("Start flight", icon="play_arrow", color=None).props("unelevated no-caps").classes("fd-primary-button")
+            # Analyze: Overview and Data Explorer of this visitor's completed recordings (on request only).
+            from .analyze_view import AnalyzeController, analyze_element
+            with ui.element("section").classes("fd-analyze w-full").props('aria-label="Analyze"'):
+                analyze = analyze_element()()
             with ui.element("div").classes("fd-extra fd-engineering w-full").props('aria-label="Engineering values"') as engineering_panel:
                 engineering_readouts, engineering_units = {}, {}
                 for key, label, unit, explanation in ENGINEERING_ITEMS:
@@ -1475,13 +1501,15 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         if requested_view is None:
             first = manager.snapshot(include_history=False)
             requested_view = "flight" if first.get("run_id") or first.get("active") else "plan"
+        if requested_view == "analyze" and embedded:
+            requested_view = "plan"
 
         def set_view(name, push=True):
-            name = name if name in ("plan", "flight", "engineering", "plots") else "flight"
-            page_mode[0] = "plan" if name == "plan" else "fly"
-            if name != "plan":
+            name = name if name in ("plan", "flight", "engineering", "plots", "analyze") else "flight"
+            page_mode[0] = name if name in ("plan", "analyze") else "fly"
+            if name not in ("plan", "analyze"):
                 view_mode[0] = name
-            workspace.classes(remove="fd-mode-plan fd-mode-fly", add=f"fd-mode-{page_mode[0]}")
+            workspace.classes(remove="fd-mode-plan fd-mode-fly fd-mode-analyze", add=f"fd-mode-{page_mode[0]}")
             workspace.classes(remove="fd-view-flight fd-view-engineering fd-view-plots", add=f"fd-view-{view_mode[0]}")
             for key, button in (shell or {}).get("views", {}).items():
                 if key == name:
@@ -1502,6 +1530,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     plots["Doublet input"].set_visibility(False)
                 last_plot[0] = None
             fly_stamp[0] = (None,)  # rebuild the panels for the new view at once
+            analyze_state["config"] = None
             refresh()
         for key, button in (shell or {}).get("views", {}).items():
             button.on_click(lambda _, key=key: set_view(key))
@@ -1519,6 +1548,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if page_mode[0] == "plan":
                 viewer.show(None, viewer_config(plan_state_now[0]["viewer_aircraft"]), plan_state_now[0]["overlay"])
                 seeded[0] = None   # Fly's hidden instruments and tables are not fed; reseeded on return
+                return
+            if page_mode[0] == "analyze":
+                seeded[0] = None   # the 3D view and Fly panels are hidden and not fed while analyzing
                 return
             viewer.show(fly_sample(view, fly_run[1]), viewer_config(aircraft_data))
             seed = None
@@ -1801,6 +1833,87 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             value = duration.value if isinstance(duration.value, (int, float)) and math.isfinite(duration.value) else minimum
             duration.value = min(plan_view.MAX_DURATION_S, max(minimum, value + delta))
 
+        # ------------------------------------------------------------------ Analyze
+        frozen = [None]          # View in Fly: {run, row, t, at, offset, t0, mode, armed}
+        analyze_state = {"config": None, "run": None, "cursor": None, "stamp": 0, "panel": None, "panel_stamp": 0}
+
+        async def view_in_fly(run_id, directory, at):
+            """Open a completed recording in Fly, frozen at the nearest recorded truth sample."""
+            from .analyze_view import _runs
+            view = manager.snapshot(include_history=False)
+            if view.get("active") or view.get("queue_position") or launch_pending[0]:
+                return "View in Fly is available when no flight is running or queued."
+            if view.get("run_id") != run_id:
+                await asyncio.to_thread(manager.load_completed, run_id)
+            run = _runs(directory)
+            hit = await asyncio.to_thread(run.truth_row, at)
+            if hit is None:
+                return "This recording has no FDM truth to show."
+            armed = None
+            for item in run.meta.get("armed", []):
+                if item["time_s"] <= hit["time_s"]:
+                    armed = item["armed"]
+            frozen[0] = {"run": run_id, "row": hit["row"], "t": hit["time_s"], "at": at, "offset": hit["offset_s"],
+                         "t0": run.t0, "mode": run.mode_at(hit["time_s"]), "armed": armed}
+            analyze_state["run"], analyze_state["cursor"] = run_id, at
+            set_view("flight")
+            # Open Fly at its top (frozen banner, 3D view), not at Analyze's scroll position.
+            ui.run_javascript("requestAnimationFrame(() => window.scrollTo({top: 0}))")
+            return f"Opened in Fly at {hit['time_s']:.3f} s"
+
+        analyze_controller = AnalyzeController(analyze, manager, on_view_in_fly=view_in_fly, browser=_browser_id())
+        analyze.on("panel", lambda e: analyze_state.update(panel=e.args))
+
+        def frozen_view(view):
+            """The shown recording as it was at the frozen sample (truth row, mode and arming then)."""
+            f = frozen[0]
+            if f is None:
+                return view
+            if view.get("run_id") != f["run"] or view.get("active"):
+                frozen[0] = None
+                return view
+            row, t_sim = f["row"], f["row"].get("time_s")
+            shown = dict(view)
+            shown.update(truth=row, time_s=t_sim, estimate=None, frozen=True, free_time_s=t_sim - f["t0"],
+                         history=tuple(h for h in view.get("history") or () if h["time_s"] <= t_sim), estimates=())
+            if f["mode"] is not None:
+                shown.update(mode=f["mode"]["mode"], mode_name=f["mode"]["name"])
+            shown["armed"] = f["armed"]
+            return shown
+
+        def open_analyze(run_id=None, cursor=None):
+            frozen[0] = None
+            if run_id is not None:
+                analyze_state["run"], analyze_state["cursor"] = run_id, cursor
+                analyze_state["stamp"] += 1
+            set_view("analyze")
+
+        def analyze_config(view):
+            own_active = view.get("active") and not view.get("spectating")
+            runs = manager.completed_runs()
+            blocked = ("A flight is running; View in Fly opens recordings after it ends." if view.get("active") else
+                       "Your plan is queued; View in Fly opens recordings after it starts and ends." if view.get("queue_position") else
+                       "Starting a flight…" if launch_pending[0] else None)
+            tools = None if public else [{"label": "Model Lab", "href": "/model-lab"}, {"label": "Simulation Review", "href": "/simulation"},
+                                         {"label": "Stability", "href": "/stability"}, {"label": "CG window", "href": "/cg-sweep"},
+                                         {"label": "Latest Model Lab Run", "href": "/analyze"}]
+            running = view.get("run_id") if own_active else None
+            return {"runs": [{"id": k, "label": v} for k, v in runs.items() if k != running],
+                    "run": analyze_state["run"], "cursor": analyze_state["cursor"], "cursorStamp": analyze_state["stamp"],
+                    "fly": {"ok": blocked is None, "reason": blocked}, "tools": tools, "public": bool(public),
+                    "empty": "No completed recordings yet. Fly a plan; its recording appears here when the flight ends."}
+
+        frozen_back.on_click(lambda: set_view("analyze"))
+        frozen_release.on_click(lambda: (frozen.__setitem__(0, None), refresh()))
+        analyze_short.on_click(lambda: open_analyze(manager.snapshot(include_history=False).get("run_id")))
+
+        async def analyze_recording_clicked():
+            if recording.value is None:
+                return
+            history_dialog.close()
+            open_analyze(recording.value)
+        analyze_recording.on_click(analyze_recording_clicked)
+
         refreshing = [False]
 
         def refresh():
@@ -1816,7 +1929,17 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     item.flush()
 
         def refresh_view():
-            view = settle_view(manager.snapshot(include_history=False))
+            view = frozen_view(settle_view(manager.snapshot(include_history=False)))
+            frozen_panel.set_visibility(frozen[0] is not None and page_mode[0] == "fly")
+            if frozen[0] is not None:
+                f = frozen[0]
+                frozen_text.text = (f"Recorded flight {f['run']} · frozen at t = {f['t']:.3f} s "
+                                    f"(requested {f['at']:.3f} s; nearest FDM sample, offset {1000*f['offset']:+.1f} ms) · not live, nothing is running")
+            if page_mode[0] == "analyze":
+                config = analyze_config(view)
+                if config != analyze_state["config"]:
+                    analyze_state["config"] = config
+                    analyze.configure(config)
             active = view["active"]
             spectating = bool(view.get("spectating"))
             queued = bool(view.get("queue_position"))
@@ -2018,6 +2141,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             error.set_visibility(bool(error.text))
             historical = not active and view.get("run_id") is not None
             plan_again.set_visibility(historical)
+            analyze_short.set_visibility(historical and view.get("report") is not None)
             mode_name = view.get("mode_name")
             current_mode.text = mode_name if mode_name else "Mode —"
             mode_title = f"{MODE_LABELS.get(view.get('mode'), 'Flight mode')} · {mode_name}" if mode_name else "Flight mode: awaiting firmware"
@@ -2041,6 +2165,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             command_status.text = command_text
             command_status.classes(replace="text-sm text-amber-200" if command.get("status") in ("rejected", "timeout") else "text-sm text-sky-200")
             control_hint.text = ("Choose a mode, then select Change mode. The firmware confirms each request." if enabled else
+                                 "Saved recording frozen at the sample selected in Analyze. Nothing is running." if view.get("frozen") else
                                  "Saved recording · displays show the last sample. Edit the plan above to start a new flight." if historical else
                                  "This test controls flight modes automatically." if active and manifest and not view.get("interactive") else
                                  "Calibrating and arming — mode controls unlock when ready." if active else
@@ -2223,6 +2348,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         lift_part.on("click", lambda: set_focus("lift"))
         pusher_part.on("click", lambda: set_focus("pusher"))
         ui.add_head_html("<style>" + Path(__file__).with_name("plan_theme.css").read_text() + "</style>")
+        ui.add_head_html("<style>" + Path(__file__).with_name("analyze_theme.css").read_text() + "</style>")
         set_view(requested_view, push=False)
         # The passive observer publishes at 10 Hz. Hidden plots are not rebuilt,
         # and an unchanged attitude sample is not sent to the browser again.

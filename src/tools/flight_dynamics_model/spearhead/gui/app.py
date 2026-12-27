@@ -300,7 +300,7 @@ def _render_page_shell(ui, *, fly_views=False):
     """Shared page shell: styles and the Arrow header.
 
     With ``fly_views`` the Flight Deck page receives its in-page view buttons (Plan, Flight Deck,
-    Engineering, Plots) and an empty status area on the right of the header; other pages link to
+    Engineering, Plots, Analyze) and an empty status area on the right of the header; other pages link to
     those views. Returns ``{"views": {name: button}, "side": row}`` for the Flight Deck, else None.
     """
     ui.colors(primary="#0943bf", secondary="#191c22", accent="#527bd2")
@@ -682,7 +682,9 @@ def _render_page_shell(ui, *, fly_views=False):
     if path == "/embed":
         return None
     fly = path in ("/", "/sitl")
-    routes = [("Analyze", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
+    # Local-only model tools (never registered on a hosted server). Analyze of SITL recordings is a
+    # Flight Deck view; these pages analyze model-only runs.
+    routes = [("Model tools", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
               ("Scenarios", "/scenario-library", path == "/scenario-library")] if not _public else []
     views = {}
     with ui.header().classes("items-center fd-arrow-header text-white no-wrap"):
@@ -692,8 +694,9 @@ def _render_page_shell(ui, *, fly_views=False):
                     'class="fd-brand-logo" width="105" height="32">')
             ui.label("SPEARHEAD").classes("fd-brand-caption")
         with ui.element("nav").classes("fd-nav").props('aria-label="Main"'):
-            # Plan, Flight Deck, Engineering and Plots are views of the Flight Deck page.
-            for label, view in (("Plan", "plan"), ("Flight Deck", "flight"), ("Engineering", "engineering"), ("Plots", "plots")):
+            # Plan, Flight Deck, Engineering, Plots and Analyze are views of the Flight Deck page.
+            for label, view in (("Plan", "plan"), ("Flight Deck", "flight"), ("Engineering", "engineering"), ("Plots", "plots"),
+                                ("Analyze", "analyze")):
                 if fly and fly_views:
                     button = ui.button(label, color=None).props("flat no-caps").classes("fd-nav-item")
                     views[view] = button
