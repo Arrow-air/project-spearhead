@@ -65,6 +65,19 @@ def numeric_flight_values(view):
     return values
 
 
+def air_value(row, index):
+    """Recorded air-relative value of a history row: 0 TAS m/s, 1 alpha deg, 2 beta deg, or None.
+
+    Live rows carry them as ``true_airspeed_m_s``/``alpha_deg``/``beta_deg``; display history
+    rows as ``air``. Missing or non-finite values stay None so plots show a gap.
+    """
+    air = row.get("air")
+    if air is None:
+        air = tuple(row.get(key) for key in ("true_airspeed_m_s", "alpha_deg", "beta_deg"))
+    value = air[index] if len(air) > index else None
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
 def flight_values_status(view):
     if view.get("truth") is None:
         return "WAITING FOR FLIGHT DATA", False

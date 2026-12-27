@@ -21,7 +21,7 @@ from ..sitl.ground_control import QUADPLANE_MODES, PLANE_MODES, MODE_HELP, MODE_
 from ..sitl.doublets import DOUBLETS, doublet_delta
 from ..sitl.hover_doublets import HOVER_DOUBLETS
 from .flight_setup import HOVER_DOUBLET_LABELS
-from .flight_values import VALUE_LABELS, numeric_flight_values, flight_values_status, live_alerts
+from .flight_values import VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, live_alerts
 from .fly_view import (fly_sample, hardware_summary, horizon_attitude, propulsion_readout, viewer_config,
                        viewer_elements)
 
@@ -424,16 +424,18 @@ def sitl_figures(snapshot, fast=False):
                          line_dash="dot", line_color="#94a3b8", annotation_text="Trim")
     figure.update_yaxes(title_text="Surface angle · deg")
     figures["Elevator"] = figure
+    # Air-relative values come from the recorded rows (wind removed by the FDM); state[3:6] is
+    # the inertial body velocity. Older recordings without them leave gaps.
+    tas = [air_value(r, 0) for r in truth]
     go, figure = new_figure("FDM speed / altitude")
-    for label, values in [("TAS · m/s", [math.sqrt(sum(v*v for v in r["state"][3:6])) for r in truth]),
+    for label, values in [("TAS · m/s", tas),
                           ("Altitude · m", [-r["state"][2] for r in truth])]:
         figure.add_trace(go.Scatter(x=times, y=values, name=label))
     figures["Energy"] = figure
     go, figure = new_figure("Angle of attack · FDM")
     figure.add_trace(go.Scatter(x=times,
-        y=[math.degrees(math.atan2(r["state"][5], r["state"][3]))
-           if math.sqrt(sum(v*v for v in r["state"][3:6])) >= 1 else None for r in truth], name="Alpha"))
-    figure.update_yaxes(title_text="deg · hidden below 1 m/s")
+        y=[air_value(r, 1) if speed is not None and speed >= 1 else None for r, speed in zip(truth, tas)], name="Alpha"))
+    figure.update_yaxes(title_text="deg · hidden below 1 m/s TAS")
     figures["Alpha"] = figure
     go, figure = new_figure("Pitch rate · FDM")
     figure.add_trace(go.Scatter(x=times,
@@ -469,8 +471,7 @@ def sitl_figures(snapshot, fast=False):
         heading.append(math.degrees(accumulated)); previous = row["state"][8]
     figure.add_trace(go.Scatter(x=times, y=heading, name="Heading change"))
     figure.add_trace(go.Scatter(x=times,
-        y=[math.degrees(math.asin(max(-1, min(1, r["state"][4]/math.sqrt(sum(v*v for v in r["state"][3:6]))))))
-           if math.sqrt(sum(v*v for v in r["state"][3:6])) >= 1 else None for r in truth], name="Sideslip β"))
+        y=[air_value(r, 2) if speed is not None and speed >= 1 else None for r, speed in zip(truth, tas)], name="Sideslip β"))
     figure.update_yaxes(title_text="deg · measured β=0 only")
     figures["Yaw / sideslip"] = figure
     go, figure = new_figure("Doublet input · increment from trim")

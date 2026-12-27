@@ -357,9 +357,11 @@ def test_transition_extremes_survive_bounded_display_history(tmp_path):
 def test_diagnostic_plots_use_physical_units_and_hide_low_speed_alpha():
     row = truth()
     row['state'][3:6] = [20,0,2]
+    row.update(true_airspeed_m_s=math.hypot(20, 2), alpha_deg=math.degrees(math.atan2(2,20)), beta_deg=0.)
     row['state'][10] = math.radians(-12)
     low = truth(2)
     low['state'][3:6] = [0,0,0]
+    low.update(true_airspeed_m_s=0., alpha_deg=0., beta_deg=0.)
     figures = sitl_figures({'history':[row,low], 'manifest':{'trim_control':{'de':0},
         'control_model':{'assumed_travel_deg':{'elevator':20,'aileron':20,'rudder':20}}}})
     assert figures['Alpha'].data[0].y == pytest.approx([math.degrees(math.atan2(2,20)),None])

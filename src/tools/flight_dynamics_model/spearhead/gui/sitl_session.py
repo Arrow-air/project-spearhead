@@ -146,8 +146,11 @@ class RunObserver:
                 # Display history needs only these fields. Full sensor/coverage
                 # records remain in truth.jsonl and the current-state readout.
                 # Tuples: views share these rows, so their numbers cannot be changed.
+                # Air-relative values as recorded (wind removed by the FDM); None in older recordings.
+                air = tuple(row.get(key) for key in ("true_airspeed_m_s", "alpha_deg", "beta_deg"))
                 self.history.append(FrozenRow(time_s=row["time_s"], hold=row["hold"], state=tuple(row["state"]),
-                                              pwm=tuple(row["pwm"]), control=FrozenRow(row["control"] or {})))
+                                              pwm=tuple(row["pwm"]), control=FrozenRow(row["control"] or {}),
+                                              air=air))
         if self.phase is not None:
             self.free_start = self.phase.get("flight_start_s")
         for row in self.telemetry_tail.read():
