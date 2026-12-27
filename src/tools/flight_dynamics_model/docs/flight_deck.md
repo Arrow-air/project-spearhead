@@ -15,7 +15,7 @@ flight clearance.
 |---|---|
 | **Plan** | Aircraft, starting point, test, duration; collapsible starting conditions (CG, wind, failure) |
 | **Fly** | 3D aircraft, flight instruments, propulsion and control outputs, live alerts, progress and simulation speed |
-| **Review** | Overview, Messages, Flight plots, Technical details, Compare with aircraft; Recorded flights |
+| **Review** | Overview, Messages, Technical details, Compare with aircraft; Recorded flights. The flight plots are the Plots view |
 | **Analyze** | Model Lab (model only, no firmware) and the CG window |
 
 The page is at `/` (`/sitl` and `/embed` show the same page). A local server runs one flight at a
@@ -92,11 +92,24 @@ Startup (calibration, EKF, arming, motor start) takes about 1–2 minutes before
 clock starts. The page shows the stage, the simulator clock and the measured simulation speed;
 below 1× the computer is slower than real time, which does not change the physics.
 
-While a flight is shown, the page header, workflow steps and plan fold into one **flight bar**:
-phase (details behind its information button), mode, arming, flight time and progress,
-simulation speed, readiness, **Plan** (reopens the plan) and **Stop flight**. Alerts follow in
-three kinds: lost or stale connections (red), operational limits and injected failures (amber),
-and one line of model coverage notes that expands to every original message.
+While a flight is shown the introduction and plan fold away. The page then follows the
+approved Fly design (`Spearhead-Fly.html`): one **flight line**, one **alerts line**, the
+aircraft beside the instruments, then the propulsion and control-surface tables, all on the first
+screen of a 1280 × 800 window.
+
+- **Header.** *Flight Deck*, *Engineering* and *Plots* are views of this page (`?view=` keeps the
+  choice on reload); *Analyze* and *Scenarios* are separate pages. The right side shows the
+  session state: ready, queued, starting, held, live, stale, finishing (the flight clock has
+  reached its duration and the recording is being saved), stopping, finished, failed or recorded.
+  A saved recording is never labelled live, and the Flight Deck has no replay controls:
+  recordings open read-only at their last sample.
+- **Flight line:** aircraft, the selected flight, phase (details behind its information button),
+  firmware mode, arming, flight time with progress, simulation speed, link state, **Plan**
+  (reopens the plan) and **Stop**, or **Start** before a flight and **Leave queue** while queued.
+- **Alerts line:** lost or stale connections (red; the firmware link only after its first
+  heartbeat, and not while a finished flight is being saved), operational limits and injected failures
+  (amber), and one line of model-coverage notes whose **Model notes** button lists every original
+  message. With nothing to report during a flight the line says so.
 
 **3D aircraft.** The PT1.5 visual model (`spearhead/gui/assets/models`) moves with the FDM
 attitude, rotated about the simulation CG; the browser renders it with WebGL 2 and interpolates
@@ -109,23 +122,31 @@ the pusher shows a swept disc because its direction is not modelled. The aileron
 aileron command (left +, right −). Ruddervator positions are reconstructed from the simulated
 elevator and rudder inputs using the aerodynamic surface mapping (left = elevator + rudder,
 right = elevator − rudder, information note 0002); actual servo positions are not measured. The
-view draws surfaces up to the proposed ±30° travel and the strip marks larger reconstructed
+view draws surfaces up to the proposed ±30° travel and the table marks larger reconstructed
 values. Cameras: Orbit (world-fixed; drag, pinch or Ctrl/⌘ + scroll, Reset), and Chase, Top,
 Side, Front and Rear, which follow the heading. The thin ring is a level reference at the CG with
 N, E, S and W marks. **2D** hides the 3D view; the instruments stay live, and they are also used
-when WebGL 2 or the model is unavailable. The 3D model shows the PT1.5 visual reference hardware;
-the information button compares it with the hardware the run simulates (motor model and KV,
-propeller diameter and pitch) as matching, different or not fully recorded.
+when WebGL 2 or the model is unavailable. The footer states whether the 3D model's PT1.5
+reference hardware matches the hardware the run simulates (motor maker, family and KV, propeller
+diameter and pitch), differs, contradicts itself or is not fully recorded.
 
-**Flight instruments** beside the aircraft: artificial horizon, true airspeed (the recorded
-air-relative speed, never groundspeed), altitude, heading, climb rate, body rates, the firmware's
-own attitude estimate for comparison, and under *More values* wind and the lift pack. Below the
-aircraft, the lift motors (seen from above, with ArduPilot motor numbers), the pusher and the
-control surfaces show command, PWM and bench-curve thrust and RPM estimates. Missing values show
-a dash, zero shows 0; stale and recorded values are labelled. On phones the aircraft and the four
-primary values come first; the horizon, rates and propulsion open as sections. The *Flight plots*
-show the recorded air-relative TAS, angle of attack and sideslip; recordings without them leave
-gaps.
+**Flight instruments** beside the aircraft (FDM truth): artificial horizon with roll and pitch,
+true airspeed (the recorded air-relative speed, never groundspeed), altitude, heading and climb
+rate, each with a trend of the last 10 s of received or recorded data (gaps where data are
+missing), and body rates p, q, r. **Propulsion** lists the lift motors as seen from above (FL · M3,
+FR · M1, RL · M2, RR · M4) and the pusher: command bar (requested → delivered after an injected
+failure), PWM ("No signal" at zero output), and bench-curve thrust and RPM estimates; pusher RPM
+is not recorded. **Control surfaces** shows signed bars on a ±30° scale with the run's measured
+CFD deflection range shaded and held or extrapolated samples marked; the ruddervators are
+reconstructed. Missing values show a dash, zero shows 0; stale and recorded values are
+labelled. On phones the aircraft comes first, then the instruments and the tables.
+
+**Engineering view:** angle of attack and sideslip (hidden below 1 m/s true airspeed), true
+airspeed, groundspeed (horizontal) and inertial speed (3-D, the hover acceptance speed), FDM and
+firmware roll, pitch and heading and their differences, body rates, the pusher's requested and
+delivered command, configured output limit, limited throttle and requested duty where the run
+records them, pusher current and thrust, wind, lift pack and the sample's aerodynamic coverage.
+**Plots view:** the flight plots (see Review).
 
 **Live alerts:** elevator beyond the measured ±15° data (or any other control beyond measured
 coverage), forward flight between 3 and 20 m/s where the aerodynamic data are least reliable,
@@ -133,8 +154,9 @@ pusher above its current limit (MAD 24 A sustainable; KDE 44 A, the 180 s motor 
 pack below 3.5 V per cell, and an injected
 failure.
 
-**Status row:** link, armed state and mode from the firmware heartbeat, GPS fix and satellites,
-EKF navigation validity, sensor-health failures and the reported battery.
+**Readiness line** (during startup and in the Engineering view): GPS fix and satellites, EKF
+navigation validity, sensor-health failures and the reported battery; link, armed state and mode
+from the firmware heartbeat are in the flight line.
 
 ## Interactive mode commands
 
@@ -153,8 +175,8 @@ are disabled during startup, on a stale link, in scripted tests and in recording
 
 - **Messages:** the latest 200 firmware and Flight Deck messages with severity, timed from
   release (T−/T+).
-- **Flight plots:** roll, pitch, body rates, heading and sideslip, alpha (hidden below 1 m/s),
-  speed and altitude, firmware outputs or lift PWM with the 1100–1940 µs limits, elevator against
+- **Flight plots** (Plots view): roll, pitch, body rates, heading and sideslip, alpha (hidden below
+  1 m/s true airspeed), true airspeed, groundspeed, inertial speed and altitude, firmware outputs or lift PWM with the 1100–1940 µs limits, elevator against
   its trim, surface travel against the assumed limits, pusher command and, for doublets, the
   requested and measured input. Time is flight time: 0 at release, startup negative.
 - **Technical details:** firmware and database identity, recorded CG, control coverage, forward
