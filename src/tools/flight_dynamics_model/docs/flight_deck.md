@@ -16,7 +16,8 @@ flight clearance.
 | **Plan** | The aircraft as simulated, the stationary 3D model with motor and CG markers, the flight sequence, the flight setup, wind and failure injection, then Start |
 | **Fly** | 3D aircraft, flight instruments, propulsion and control outputs, live alerts, progress and simulation speed |
 | **Review** | Overview, Messages, Technical details, Compare with aircraft; Recorded flights. The flight plots are the Plots view |
-| **Analyze** | Model Lab (model only, no firmware) and the CG window |
+| **Analyze** | Post-flight analysis of one of your completed recordings: Overview and Data Explorer |
+| **Model tools** | Local server only: Model Lab (model only, no firmware), Simulation Review, Stability and the CG window |
 
 The page is at `/` (`/sitl` and `/embed` show the same page). A local server runs one flight at a
 time; closing the tab does not stop it. **Stop flight** ends the firmware and FDM processes.
@@ -250,6 +251,72 @@ with the open SITL run:
 A `.param` file gives the parameter comparison only.
 
 ## Analyze
+
+**Analyze** (`/?view=analyze`) opens after a flight (**Analyze** on the flight line) or from
+**Recorded flights**. It reads one completed recording of your own session; it never starts a
+simulation and never shows a running flight. Plan drafts, the queue and an active flight are not
+affected. The first look at a recording builds a small index next to it (`analysis/v1/`, a few
+MB) in a separate process; later looks read that index.
+
+Times are seconds from **t0**: the release time in the report, else the first sample outside
+the startup hold. The note under the plots names the origin and the analysis window.
+
+**Overview**
+
+- Recorded outcome: the runner's own verdict and check flags, never recomputed. Stopped, failed
+  (an error in the report or a recorded `failed` event), not passed, incomplete, unavailable and
+  passed are shown separately.
+- Max TAS, min altitude, peak |roll|, peak |pitch| and peak pusher current, over every valid
+  native FDM sample in the window, with the time and the source (FDM truth or FDM model
+  estimate; the pusher current is a model estimate, not a measurement). A missing TAS stays
+  missing; there is no fallback.
+- Flight, Attitude, Rates and Propulsion, three linked time histories each. The cursor reads the
+  exact nearest native sample (drag, click or touch; on a focused chart the arrow keys step one
+  sample, Shift+arrow 1 s, Page Up/Down 10 s, Home/End to the window ends). Gaps are drawn as
+  breaks.
+- Flight modes as confirmed by the firmware HEARTBEAT; requested modes are marked ▾ and are not
+  confirmations. Model coverage flags (control extrapolation, pusher over rating, failure
+  active) with a jump to their first sample in the window.
+- **View in Fly** opens the same recording frozen at the nearest FDM sample, with its offset from
+  the requested time. Nothing runs; **Back to Analyze** returns to the same place.
+- **Export CSV**: every FDM channel over the window, one row per native sample.
+
+**Data Explorer**
+
+The catalog is read when the tab opens. It lists the FDM channels and every DataFlash log of the
+recording, grouped by message and instance (`IMU[0]`, `IMU[1]`). Units and scaling follow the
+log's own FMT, FMTU, UNIT and MULT tables as pymavlink applies them. Location fields are not
+offered. A recording without a log is analysed from FDM data only; an unreadable log is reported
+and skipped; with several logs each keeps its own groups.
+
+- Each log's clock is checked against FDM truth: SIM roll and pitch are matched to the truth
+  attitude (lag search ±0.25 s). When the match holds, DataFlash time is TimeUS minus t0 (plus
+  the measured lag) and log and FDM signals can share a plot. When it does not, or the log has
+  no SIM message, the time base is labelled and log and FDM signals are never overlaid; View in
+  Fly then uses FDM time only.
+- Plots: signals with the same unit overlay (up to six), other units get their own plot. Drag
+  to zoom, **Fit A–B**, **Full range**, ◀ ▶ or the arrow keys to pan, + and − to zoom.
+- Cursors **A** and **B** (click, Shift-click, or the A and B keys) read the nearest native
+  sample within half a gap tolerance and show its source time; that sample can lie just outside
+  [A, B]. The table gives the samples in [A, B] and their min, max, mean and RMS, NaN excluded. Headings use a circular mean and have
+  no RMS; mode and status fields count changes.
+- Presets from the approved design (Attitude tracking, Rate tracking, Transition, Lift balance,
+  Vibration, Estimator, Pusher, Aerodynamics) are offered only when every signal exists in the
+  recording. A missing `RATE` message or sensor instance is never replaced by another.
+- **Export A–B CSV**: native samples of the plotted signals in [A, B], long format with source
+  time, units and source; floats at full precision (Python `repr`).
+
+Plots are reduced on the server to each pixel's minimum and maximum, so peaks survive; values
+under the cursors and in the table always come from the native samples. Nothing is
+interpolated.
+
+CSV links are single use, expire after two minutes and work only in the browser that asked for
+them. On a hosted server every request is resolved through the visitor's own recordings.
+
+## Model tools
+
+Local server only (header: **Model tools**, `/analyze`). These are model results without the
+firmware, not SITL recordings.
 
 - **CG window:** static margin, elevator trim and hover headroom over a list of CG positions,
   the same quantities as the CG summary. October-AeroDB estimates, not a measured envelope.
