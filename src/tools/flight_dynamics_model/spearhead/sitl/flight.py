@@ -19,7 +19,7 @@ from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator
 from .ground_control import ModeCommands
 from .doublets import DOUBLETS, doublet_plan, doublet_delta, doublet_mode, analyse_doublet
 from .back_transition import back_transition_command, analyse_back_transition, forward_release_ready, HOVER_MODE
-from .lifecycle import mark_simulation_ended
+from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
 
 def surface_pwm(channel, angle):
@@ -482,13 +482,7 @@ def run(args):
             event("failed", error=repr(exc))
         finally:
             stop.set()
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            report["firmware_shutdown"] = stop_firmware(process)
             worker.join(timeout=2)
             if link is not None:
                 link.close()
@@ -525,6 +519,7 @@ def main():
     parser.add_argument("--perturb-pitch", type=float, default=0.)
     parser.add_argument("--wall-timeout", type=float, help="Host runtime allowance; leaves physics and controller timing unchanged")
     args = parser.parse_args()
+    handle_stop_signals()
     if args.wall_timeout is not None and (not np.isfinite(args.wall_timeout) or args.wall_timeout <= 0):
         parser.error("wall timeout must be finite and positive")
     if args.interactive and args.scenario != "fbwa":

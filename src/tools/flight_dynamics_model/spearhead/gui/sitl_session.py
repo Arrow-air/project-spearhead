@@ -358,10 +358,6 @@ class SITLManager:
                     if not active:
                         self.observer.poll()  # Include buffers flushed at runner shutdown.
                     if not active and self.process.returncode != 0 and not self.stopped:
-                        try:
-                            os.killpg(self.process.pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
                         self.error = (self._console_error() if self.observer.report is None
                                       else self.observer.report.get("error"))
                     self.cached = self.observer.snapshot(active=active, stopped=self.stopped, error=self.error)
@@ -372,6 +368,7 @@ class SITLManager:
                         self.cached["command"] = deepcopy(self.pending_command)
                         self._snapshot_copies = {}
                 if not active:
+                    self._reap_group()
                     self.invalidate_recordings()  # The finished run now has a report.
                     return
                 time.sleep(.1)
@@ -505,6 +502,23 @@ class SITLManager:
             cancelled = session_path.exists() and json.loads(session_path.read_text())["cancelled"]
             self.cached = observer.snapshot(stopped=cancelled)
 
+    def _reap_group(self):
+        """Kill whatever is left of the finished runner's process group.
+
+        The group exists only for this flight (the runner starts it). The runner stops its firmware
+        child itself; if the runner ended without doing so (it was killed, or crashed), the child
+        would keep running and holding this slot's ports, and a firmware waiting for its stopped
+        physics partner cannot act on SIGTERM (see sitl.lifecycle.stop_firmware). SIGKILL is
+        therefore the only reliable signal here, and it is sent only after the runner has exited.
+        """
+        process = self.process
+        if process is None or process.poll() is None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def stop(self):
         with self.lock:
             process = self.process
@@ -529,10 +543,7 @@ class SITLManager:
                 break
             except subprocess.TimeoutExpired:
                 continue
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        self._reap_group()
         if self.worker is not None and self.worker is not threading.current_thread():
             self.worker.join(timeout=3)
 
