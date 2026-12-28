@@ -255,8 +255,17 @@ A `.param` file gives the parameter comparison only.
 **Analyze** (`/?view=analyze`) opens after a flight (**Analyze** on the flight line) or from
 **Recorded flights**. It reads one completed recording of your own session; it never starts a
 simulation and never shows a running flight. Plan drafts, the queue and an active flight are not
-affected. The first look at a recording builds a small index next to it (`analysis/v2/`, a few
-MB) in a separate process; later looks read that index.
+affected. A recording is indexed next to it (`analysis/v2/`, a few MB) in a separate process;
+later looks read that index. The FDM part is prepared in the background as soon as a flight ends,
+at low CPU priority so live flights keep theirs; the DataFlash part is built only when someone
+first opens the Data Explorer. The recorded outcome is shown at once, before any index exists.
+
+While an index is prepared the page shows what the server is doing, from its own job state:
+waiting behind other recordings (how many, never whose), reading the flight recording or indexing
+the DataFlash log (a percentage of bytes read), or preparing the plots. There is no estimated time.
+Index jobs run one at a time per server; a visitor's request runs before background preparation,
+and pages or tabs asking for the same recording share one job. A failed job is reported and does
+not hold up the others.
 
 Times are seconds from **t0**: the release time in the report, else the first sample outside
 the startup hold. The note under the plots names the origin and the analysis window.
@@ -334,7 +343,13 @@ under the cursors and in the table always come from the native samples. Nothing 
 interpolated.
 
 CSV links are single use, expire after two minutes and work only in the browser that asked for
-them. On a hosted server every request is resolved through the visitor's own recordings. The
+them. Downloads stream in 64 KiB pieces formatted off the server's event loop; nothing is held in
+memory beyond one piece, and a cancelled download stops reading the recording.
+
+A recording's DataFlash log normally ends with one incomplete record. ArduPilot writes the log in
+4 KiB blocks and keeps the remainder (under 4 KiB; up to about 0.1 s of log data in the runs measured) in memory;
+SITL has no way to write it out when it stops, so it is lost. The Explorer reports the incomplete
+record and its size and never uses it; the file itself is left as recorded. On a hosted server every request is resolved through the visitor's own recordings. The
 index (`analysis/v2/`) is rebuilt whenever a source file is added, removed, renamed, replaced or
 (de)compressed, or an index file is damaged; errors shown on the page never contain server paths.
 
