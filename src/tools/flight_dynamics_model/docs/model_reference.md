@@ -245,8 +245,20 @@ files, but neither is a PT1.5 option.
   by central differences, reports longitudinal and lateral modes and static derivatives, and
   sweeps CG by changing `cg_body_xyz` at runtime. Results are local to the trim point.
 
-The wing/tail/fuselage split in the force breakdown apportions the database total; it is
-bookkeeping, not separate component physics.
+### Wing, tail and fuselage entries are not component loads
+
+The force breakdown has `wing`, `tail` and `fuselage` entries. They are fixed shares of the total
+aerodynamic force and moment: 65 %, 25 % and 10 %, at every speed, angle and deflection. Nothing
+calculates them separately.
+
+- Only their sum has physical meaning. Trim, stability, the CG card and the equations of motion use
+  the sum.
+- Do not size a tail, a joint or a hinge from the `tail` entry. It does not follow the elevator or the
+  tail incidence, and it can have the wrong sign.
+- CFD shows how wrong the shares can be. In aerodynamics note 0004 at 22 m/s and alpha 2°, the current
+  tail gives −19.9 N·m about the origin and the fuselage about 0, while the −2° tail gives +1.4 N·m.
+- `spearhead/moment_budget.py` separates what the data can support: each rotor, the pusher, the
+  whole-aircraft table, the tail increment, each control surface and rate damping.
 
 ## Other models
 
