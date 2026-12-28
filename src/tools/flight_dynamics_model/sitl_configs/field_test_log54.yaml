@@ -1,0 +1,20 @@
+# Opt-in reproduction of the PT1.5 İnönü transitions. Not a Flight Deck preset and not flight advice.
+# Read only by spearhead.sitl.field_test; load_setup rejects this file.
+firmware: Plane-4.7.3
+parameters: field_test_log54_parameters.json
+parameter_overrides: {}
+servo3_max_us: 1940
+# Effective mass from hover PWM and the manufacturer's static thrust (24 +/- 1.5 kg); not weighed.
+mass_kg: 24
+# Design estimate. The hover moment balance suggests about -0.10 instead; see docs/inonu-physics.md.
+cg_body_xyz_m: [-0.040, 0.0, 0.065]
+tail_delta: true
+# Terminal voltage of the lift ESCs, held constant and reported to the firmware as the battery voltage.
+lift_voltage_v: 44.0
+altitude_m: 80
+# Full-output travels: the owner's believed limits through the recorded V-tail mix.
+travel_deg: {aileron: 30, elevator: 15, rudder: 7.5}
+wind: {speed_m_s: 0, from_deg: 0}
+# Optional: mission {forward_m, right_m, radius_m, altitude_m} flies AUTO to a loiter relative to the start,
+# aileron_reversed: true reproduces the Log 45 aileron direction, and
+# roll_stick {start_s, end_s, pwm_us} adds one pilot roll input after forward entry.
