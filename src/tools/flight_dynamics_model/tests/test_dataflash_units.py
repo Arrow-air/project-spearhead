@@ -178,3 +178,36 @@ def test_analysis_series_and_csv_use_base_units_and_keep_the_stored_value(tmp_pa
     lines = list(run.csv_lines(["MAGX.SMS"], -10, 10))
     row = lines[1].rstrip("\n").split(",")
     assert row[5:10] == ["59.209", "s", "59209", "ms", "×0.001 (ms → s)"]
+
+
+@pytest.mark.parametrize("extra", [1, 2, 3, 25])
+def test_an_incomplete_final_record_is_reported_with_its_size_and_never_used(tmp_path, extra):
+    """A log cut inside a record (also inside its 3-byte header) is reported as truncated with the
+    partial record described; the complete records are indexed unchanged and the file untouched."""
+    from spearhead import dataflash
+    source = (Path(__file__).parent / "fixtures" / "sitl_dataflash_excerpt.BIN").read_bytes()
+    whole = dataflash.scan_log(Path(__file__).parent / "fixtures" / "sitl_dataflash_excerpt.BIN")
+    assert not whole["truncated"] and whole["tail"] is None
+    # The first record after the FMT preamble, cut after `extra` bytes.
+    kind, spec = next((k, v) for k, v in whole["types"].items() if v["name"] == "ATT")
+    start = int(spec["offsets"][0])
+    path = tmp_path / "cut.BIN"
+    path.write_bytes(source + source[start:start + extra])
+    scanned = dataflash.scan_log(path)
+    assert scanned["records"] == whole["records"] and scanned["skipped_bytes"] == 0 and scanned["truncated"]
+    expected = {"type": "ATT", "bytes": extra, "length": spec["length"]} if extra >= 3 else {"type": None, "bytes": extra, "length": None}
+    assert scanned["tail"] == expected
+    assert path.read_bytes() == source + source[start:start + extra]          # never repaired or padded
+
+
+def test_the_catalog_reports_the_incomplete_record_to_the_page(tmp_path):
+    from analysis_fixtures import write_recording
+    from spearhead import recording_analysis as ra
+    directory, _ = write_recording(tmp_path / "run")
+    log = directory / "logs" / "00000001.BIN"
+    data = log.read_bytes()
+    last = data.rfind(b"\xa3\x95")
+    log.write_bytes(data + data[last:last + 10])  # the first 10 bytes of a record, nothing more
+    ra.build_stage(directory, "dataflash")
+    entry = ra.RunAnalysis(directory).catalog()["logs"][0]
+    assert entry["truncated"] and entry["tail"]["bytes"] == 10 and entry["bytes"] == len(data) + 10

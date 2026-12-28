@@ -552,7 +552,7 @@ def _build_dataflash(directory, out, meta, sources):
         reader.close()
         alignment = alignment_for(sim, truth, time_info, start_s=meta["t0_s"])
         logs.append({**entry, "status": "truncated" if scanned["truncated"] else "ok", "records": scanned["records"],
-                     "skipped_bytes": scanned["skipped_bytes"], "truncated": scanned["truncated"],
+                     "skipped_bytes": scanned["skipped_bytes"], "truncated": scanned["truncated"], "tail": scanned.get("tail"),
                      "types": table, "catalog": catalog, "time": time_info, "alignment": alignment,
                      "time_base": "fdm" if alignment["status"] == "verified" else f"log:{path.name}"})
     meta["dataflash"] = {"logs": logs}
@@ -940,7 +940,7 @@ class RunAnalysis:
                                "time_base": log["time_base"],
                                "fields": [{**f, "origin": "ArduPilot DataFlash"} for f in group["fields"]],
                                "count": group["count"]})
-        return {"groups": groups, "logs": [{k: log.get(k) for k in ("file", "status", "records", "skipped_bytes", "truncated",
+        return {"groups": groups, "logs": [{k: log.get(k) for k in ("file", "status", "records", "skipped_bytes", "truncated", "tail",
                                                                        "time", "alignment", "error", "bytes", "time_base")}
                                            for log in logs],
                 "dataflash_indexed": "dataflash" in self.meta}

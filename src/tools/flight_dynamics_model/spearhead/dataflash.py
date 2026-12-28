@@ -144,18 +144,20 @@ def scan_log(path):
 
     Returns ``{"types": {type_id: {"name", "format", "columns", "length", "offsets": np.uint32 array}},
     "units": {id: label}, "mults": {id: value}, "fmtu": {type_id: (units, mults)},
-    "bytes": n, "records": n, "skipped_bytes": n, "truncated": bool}``. Unknown or corrupt bytes are
-    skipped (counted) until the next valid header; a record cut off by the end of the file is
-    reported as ``truncated`` and not indexed.
+    "bytes": n, "records": n, "skipped_bytes": n, "truncated": bool, "tail": dict | None}``. Unknown
+    or corrupt bytes are skipped (counted) until the next valid header; a record cut off by the end
+    of the file, including one whose header itself is cut off, is reported as ``truncated`` and not
+    indexed, and ``tail`` describes it: ``{"type": name or None, "bytes": n, "length": n or None}``.
+    The file is read as it is; nothing is repaired or padded.
     """
     path = Path(path)
     size = path.stat().st_size
     types, offsets = {FMT_TYPE: {"name": "FMT", "format": "BBnNZ", "columns": "Type,Length,Name,Format,Columns",
                                  "length": FMT_LENGTH}}, {}
-    skipped, truncated, records = 0, False, 0
+    skipped, truncated, records, tail = 0, False, 0, None
     if size == 0:
         return {"types": {}, "units": {}, "mults": {}, "fmtu": {}, "bytes": 0, "records": 0,
-                "skipped_bytes": 0, "truncated": False}
+                "skipped_bytes": 0, "truncated": False, "tail": None}
     with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
         pos = 0
         lengths = {FMT_TYPE: FMT_LENGTH}
@@ -164,6 +166,7 @@ def scan_log(path):
                 found = data.find(HEADER, pos+1)
                 if found < 0:
                     skipped += size - pos
+                    pos = size
                     break
                 skipped += found - pos
                 pos = found
@@ -176,11 +179,14 @@ def scan_log(path):
                 found = data.find(HEADER, pos+1)
                 skipped += (size if found < 0 else found) - pos
                 if found < 0:
+                    pos = size
                     break
                 pos = found
                 continue
             if pos + length > size:
                 truncated = True
+                tail = {"type": types[kind]["name"] if kind in types else None, "bytes": size - pos, "length": length}
+                pos = size
                 break
             if kind == FMT_TYPE:
                 body = data[pos+3:pos+length]
@@ -192,6 +198,12 @@ def scan_log(path):
             offsets.setdefault(kind, []).append(pos)
             records += 1
             pos += length
+        if pos < size and HEADER.startswith(data[pos:size]):
+            # The file ends inside a record header: an incomplete record, like a cut-off body.
+            truncated = True
+            tail = {"type": None, "bytes": size - pos, "length": None}
+        elif pos < size:
+            skipped += size - pos
     if records == 0:
         raise ValueError("not a DataFlash log")
     result = {}
@@ -199,7 +211,7 @@ def scan_log(path):
         if kind in offsets:
             result[kind] = {**spec, "offsets": np.asarray(offsets[kind], dtype=np.uint32 if size < 2**32 else np.uint64)}
     log = {"types": result, "units": {}, "mults": {}, "fmtu": {}, "bytes": size, "records": records,
-           "skipped_bytes": skipped, "truncated": truncated}
+           "skipped_bytes": skipped, "truncated": truncated, "tail": tail}
     reader = DataFlashLog(path, log)
     for name, target in (("UNIT", "units"), ("MULT", "mults"), ("FMTU", "fmtu")):
         kind = reader.type_id(name)
