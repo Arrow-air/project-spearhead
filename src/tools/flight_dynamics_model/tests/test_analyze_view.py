@@ -193,7 +193,8 @@ def test_export_body_is_closed_when_the_client_disconnects(tmp_path, monkeypatch
                 pass
         controller = analyze_view.AnalyzeController(Element(), FakeManager(tmp_path), on_view_in_fly=None)
         url = controller.query("csv", directory, {"signals": None, "a": 0, "b": 1})["url"]
-        with httpx.stream("GET", f"http://127.0.0.1:{port}{url}", timeout=10) as reply:
+        # A loopback server: ambient proxy settings (e.g. ALL_PROXY=socks5://…) must not apply.
+        with httpx.Client(trust_env=False, timeout=10) as http, http.stream("GET", f"http://127.0.0.1:{port}{url}") as reply:
             received = 0
             for chunk in reply.iter_raw():
                 received += len(chunk)
