@@ -261,6 +261,22 @@ def recording_outcome(directory):
 
 # ---------------------------------------------------------------------------------- stage: fdm
 
+def _recording_info(directory, outcome):
+    manifest = _read_json(Path(directory) / "manifest.json") or {}
+    aircraft = manifest.get("aircraft") or {}
+    config = manifest.get("config") or {}
+    return {"aircraft": aircraft.get("label") or aircraft.get("id"), "scenario": config.get("scenario") or outcome.get("test_kind"),
+            "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz")}
+
+
+def recording_summary(directory):
+    """What the page can show before any index exists: the recorded outcome and the recording's
+    identity, read from report.json, the session file and manifest.json (small files, no parsing
+    of the flight record)."""
+    outcome = recording_outcome(directory)
+    return {"outcome": outcome, "recording": _recording_info(directory, outcome)}
+
+
 def _truth_values(row):
     """One truth row -> the FDM_CHANNELS values (nan where not recorded)."""
     state = row.get("state") or ()
@@ -336,9 +352,14 @@ def _build_fdm(directory, out, sources, array):
     position = 0
     bad_lines = 0
     first_free = None
+    plain = directory / "truth.jsonl"
+    total = plain.stat().st_size if plain.is_file() else None         # unknown for a compressed record
+    _progress("truth", 0, total, force=True)
     with truth:
         for line in truth:
             start, position = position, position + len(line)
+            if len(offsets) % 4096 == 0:
+                _progress("truth", position, total)
             if not line.strip():
                 continue
             try:
@@ -372,6 +393,7 @@ def _build_fdm(directory, out, sources, array):
     np.save(out / "fdm_ned.npy", np.frombuffer(position_ned, dtype=np.float64).reshape(-1, 3))
     del position_ned
     hold_mask = np.frombuffer(holds, dtype=np.int8).astype(bool)
+    _progress("telemetry", force=True)
     # Confirmed modes and arming from HEARTBEAT; the firmware sends about one per second.
     heartbeats, gaps_tm = [], 0
     telemetry = _open_text(directory / "telemetry.jsonl")
@@ -445,12 +467,7 @@ def _build_fdm(directory, out, sources, array):
                                and _finite(e.get("time_s")) and isinstance(e.get("mode"), int)]
     meta["messages"] = [{"time_s": float(e["time_s"]) - t0, "severity": e.get("severity"), "text": str(e.get("text"))[:120]}
                         for e in events if isinstance(e, dict) and e.get("event") == "firmware_message" and _finite(e.get("time_s"))][:300]
-    manifest = _read_json(directory / "manifest.json") or {}
-    aircraft = manifest.get("aircraft") or {}
-    meta["recording"] = {"aircraft": aircraft.get("label") or aircraft.get("id"), "scenario": (manifest.get("config") or {}).get("scenario")
-                         or outcome.get("test_kind"),
-                         "firmware": (manifest.get("config") or {}).get("firmware"),
-                         "physics_rate_hz": (manifest.get("config") or {}).get("physics_rate_hz")}
+    meta["recording"] = _recording_info(directory, outcome)
     del data
     _write_json(out / "meta.json", meta)
     artifacts = ["fdm.npy", "fdm_offsets.npy", "fdm_ned.npy", "meta.json"]
@@ -522,6 +539,9 @@ def _build_dataflash(directory, out, meta, sources):
              "north": np.asarray(ned[:, 0]), "east": np.asarray(ned[:, 1]), "down": np.asarray(ned[:, 2])}
     logs = []
     number = 0
+    total = sum(size for name, (size, *_) in sources.items() if not name.endswith(".gz"))
+    done = 0
+    _progress("dataflash", 0, total, force=True)
     for name in sources:
         path = directory / name
         entry = {"file": path.name, "number": number, "bytes": sources[name][0]}
@@ -530,7 +550,8 @@ def _build_dataflash(directory, out, meta, sources):
             logs.append({**entry, "status": "unsupported", "error": "compressed log; not read"})
             continue
         try:
-            scanned = dataflash.scan_log(path)
+            scanned = dataflash.scan_log(path, progress=lambda position, base=done: _progress("dataflash", base + position, total))
+            done += entry["bytes"]
         except (OSError, ValueError) as exc:
             logs.append({**entry, "status": "unreadable", "error": _safe_log_error(exc)})
             continue
@@ -1134,15 +1155,15 @@ def build_stage(directory, stage):
 
 # ------------------------------------------------------------------------------ worker process
 
-_JOB_LOCK = threading.Lock()          # one index job at a time on the whole server
-_JOBS = {}
-_JOBS_LOCK = threading.Lock()
-
-
-def _worker(directory, stage, result_path):
+def _worker(directory, stage, result_path, progress_path=None, niceness=0):
     """Worker entry. The result file holds "ok" or a visitor-safe message; details go to stderr
-    (the server log), never to the page."""
+    (the server log), never to the page. ``progress_path`` receives the measured progress (see
+    ``_progress``); ``niceness`` lowers the worker's CPU priority (background preparation)."""
     import traceback
+    global _PROGRESS_PATH
+    _PROGRESS_PATH = progress_path
+    if niceness:
+        os.nice(int(niceness))
     try:
         build_stage(directory, stage)
         Path(result_path).write_text("ok")
@@ -1160,60 +1181,235 @@ _WORKER_CODE = (
     "package = types.ModuleType('spearhead'); package.__path__ = [sys.argv[1]]\n"
     "sys.modules['spearhead'] = package\n"
     "from spearhead.recording_analysis import _worker\n"
-    "_worker(sys.argv[2], sys.argv[3], sys.argv[4])\n"
+    "_worker(*sys.argv[2:])\n"
 )
 
+# Progress of the current worker's build: {"phase", "done", "total"} (bytes of measured work; total
+# is None when it cannot be known, e.g. a compressed source). Written atomically, at most 5 per s.
+_PROGRESS_PATH = None
+_progress_last = 0.0
 
-def ensure_stage(directory, stage, timeout_s=600):
-    """Build ``stage`` for ``directory`` in a fresh worker process (blocking; call from a thread).
 
-    One job runs at a time on the server; pages asking for the same recording share it. The worker
-    exits afterwards, so its memory returns to the system. Raises AnalysisError with a
-    visitor-safe reason; the worker's own output goes to the server log.
+def _progress(phase, done=0, total=None, force=False):
+    global _progress_last
+    if _PROGRESS_PATH is None:
+        return
+    now = time.monotonic()
+    if not force and now - _progress_last < .2:
+        return
+    _progress_last = now
+    try:
+        _write_json(Path(_PROGRESS_PATH), {"phase": phase, "done": int(done), "total": None if total is None else int(total)})
+    except OSError:
+        pass
+
+
+class _Job:
+    def __init__(self, directory, stage, background):
+        self.directory, self.stage, self.background = directory, stage, background
+        self.order = time.monotonic()           # queue order; a visitor's request resets it
+        self.done = threading.Event()
+        self.error = None                       # visitor-safe message when the job failed
+        self.process = self.progress_path = self.started = None
+        self.preempted = False
+
+
+class _IndexQueue:
+    """Index jobs of the whole server: one worker process at a time.
+
+    A visitor's request runs before background preparation, which never delays a visitor by more
+    than starting a worker: a running background job for another recording is stopped (its build is
+    unpublished, so nothing is lost but its time) and queued again. Requests for the same
+    recording and stage share one job. Every job ends (a worker is killed after ``timeout_s``), so
+    no request waits indefinitely, and a failed job never blocks the ones behind it.
     """
-    import subprocess
-    import tempfile
+
+    def __init__(self, timeout_s=600):
+        self.timeout_s = timeout_s
+        self.cond = threading.Condition()
+        self.jobs = {}                          # (directory, stage) -> queued or running job
+        self.running = None
+        self.thread = None
+
+    def submit(self, directory, stage, background):
+        with self.cond:
+            job = self.jobs.get((directory, stage))
+            if job is None:
+                job = self.jobs[(directory, stage)] = _Job(directory, stage, background)
+            elif job.background and not background:
+                job.background, job.order = False, time.monotonic()
+            running = self.running
+            if (not background and running is not None and running is not job and running.background
+                    and running.directory != directory):
+                running.preempted = True            # a worker not started yet is never started
+                if running.process is not None:
+                    try:
+                        running.process.kill()
+                    except OSError:
+                        pass
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._run, name="flight-deck-index", daemon=True)
+                self.thread.start()
+            self.cond.notify_all()
+            return job
+
+    def _next(self):
+        queued = [j for j in self.jobs.values() if j is not self.running]
+        if not queued:
+            return None
+        return min(queued, key=lambda j: (j.background, j.order))
+
+    def status(self, directory, stage):
+        """{"state": "queued", "ahead": n} | {"state": "running", "phase", "done", "total"} | None.
+        ``ahead`` counts only jobs that will run first; it names no recording."""
+        with self.cond:
+            job = self.jobs.get((directory, stage))
+            if job is None:
+                return None
+            if job is self.running:
+                progress = _read_json(job.progress_path) if job.progress_path else None
+                progress = progress if isinstance(progress, dict) else {"phase": "start", "done": 0, "total": None}
+                return {"state": "running", **progress}
+            key = (job.background, job.order)
+            ahead = sum(1 for j in self.jobs.values() if j is not job and j is not self.running and (j.background, j.order) < key)
+            running = self.running
+            if running is not None and not (running.background and not job.background and running.directory != job.directory):
+                ahead += 1
+            return {"state": "queued", "ahead": ahead}
+
+    def _run(self):
+        while True:
+            with self.cond:
+                job = self._next()
+                if job is None:
+                    self.thread = None
+                    return
+                self.running, job.preempted = job, False
+            try:
+                self._build(job)
+            except AnalysisError as exc:
+                job.error = str(exc)
+            except Exception as exc:                       # never stops the queue
+                print(f"Flight Deck analysis queue: {exc!r}", file=sys.stderr, flush=True)
+                job.error = "Indexing this recording failed."
+            with self.cond:
+                self.running = None
+                if job.preempted and job.error is None and not RunAnalysis.stage_ready(job.directory, job.stage):
+                    _discard_builds(job)                    # queued again; its partial build is removed
+                    job.process = None
+                else:
+                    self.jobs.pop((job.directory, job.stage), None)
+                    job.done.set()
+
+    def _build(self, job):
+        import subprocess
+        import tempfile
+        if RunAnalysis.stage_ready(job.directory, job.stage):
+            return
+        if not Path(job.directory).is_dir():
+            raise AnalysisError("This recording is no longer available")
+        handle, result_path = tempfile.mkstemp(prefix="flight-deck-index-")
+        os.close(handle)
+        handle, job.progress_path = tempfile.mkstemp(prefix="flight-deck-progress-")
+        os.close(handle)
+        os.unlink(job.progress_path)
+        job.started = time.time()
+        try:
+            env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+            with self.cond:
+                if job.preempted:
+                    return
+                job.process = subprocess.Popen(
+                    [sys.executable, "-c", _WORKER_CODE, str(Path(__file__).resolve().parent), job.directory, job.stage,
+                     result_path, job.progress_path, str(BACKGROUND_NICENESS if job.background else 0)],
+                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            process = job.process
+            try:
+                _, stderr = process.communicate(timeout=self.timeout_s)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise AnalysisError("Indexing this recording took too long")
+            if job.preempted:
+                return
+            result = Path(result_path).read_text()
+        finally:
+            for path in (result_path, job.progress_path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        if stderr:
+            print(f"Flight Deck analysis worker ({job.stage}, {Path(job.directory).name}):\n"
+                  + stderr.decode(errors="replace")[-4000:], file=sys.stderr, flush=True)
+        if result != "ok":
+            raise AnalysisError(result.removeprefix("error: ").strip() or f"indexing stopped (exit code {process.returncode})")
+
+
+def _discard_builds(job):
+    """Remove the unpublished builds a stopped worker left in its recording (never the index)."""
+    base = Path(job.directory) / "analysis"
+    try:
+        items = list(base.iterdir())
+    except OSError:
+        return
+    for item in items:
+        try:
+            if item.name.startswith(".build-") and item.stat().st_mtime >= job.started - 1:
+                shutil.rmtree(item, ignore_errors=True)
+        except OSError:
+            pass
+
+
+# CPU priority of background preparation: it uses idle CPU and yields to live flights.
+BACKGROUND_NICENESS = 10
+_QUEUE = _IndexQueue()
+
+
+def _visitor_message(text):
+    text = text.strip() or "indexing stopped"
+    return text[:1].upper() + text[1:] + ("" if text.endswith(".") else ".")
+
+
+def index_status(directory, stage):
+    """The measured state of ``stage`` for ``directory``: {"state": "ready"}, a queued or running
+    job (see ``_IndexQueue.status``), or {"state": "idle"} when nothing is building it."""
+    directory = str(Path(directory).resolve())
+    status = _QUEUE.status(directory, stage)
+    if status is not None:
+        return status
+    return {"state": "ready"} if RunAnalysis.stage_ready(directory, stage) else {"state": "idle"}
+
+
+def prepare_in_background(directory):
+    """Queue the FDM stage of a just-finished recording at low priority (no-op when ready).
+
+    Only the FDM stage: the DataFlash index is built when someone first opens the Explorer.
+    """
+    directory = str(Path(directory).resolve())
+    if not RunAnalysis.stage_ready(directory, "fdm"):
+        _QUEUE.submit(directory, "fdm", background=True)
+
+
+
+def ensure_stage(directory, stage, timeout_s=None):
+    """Build ``stage`` for ``directory`` in a worker process (blocking; call from a thread).
+
+    Jobs run one at a time on the server (``_IndexQueue``); pages asking for the same recording
+    share one job. The worker exits afterwards, so its memory returns to the system. Raises
+    AnalysisError with a visitor-safe reason; the worker's own output goes to the server log.
+    ``timeout_s`` bounds this call's wait (default: the queue's per-job limit for each job that can
+    run before this one, plus this one).
+    """
     directory = str(Path(directory).resolve())
     if RunAnalysis.stage_ready(directory, stage):
         return
-    key = (directory, stage)
-    with _JOBS_LOCK:
-        event = _JOBS.get(key)
-        owner = event is None
-        if owner:
-            event = _JOBS[key] = threading.Event()
-    if not owner:
-        event.wait(timeout_s)
-        if not RunAnalysis.stage_ready(directory, stage):
+    job = _QUEUE.submit(directory, stage, background=False)
+    deadline = time.monotonic() + (timeout_s if timeout_s is not None else _QUEUE.timeout_s * (len(_QUEUE.jobs) + 1))
+    while not job.done.wait(.5):
+        if time.monotonic() > deadline:
             raise AnalysisError("Indexing this recording did not finish.")
-        return
-    try:
-        with _JOB_LOCK:
-            if RunAnalysis.stage_ready(directory, stage):
-                return
-            handle, result_path = tempfile.mkstemp(prefix="flight-deck-index-")
-            os.close(handle)
-            try:
-                env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-                process = subprocess.Popen([sys.executable, "-c", _WORKER_CODE, str(Path(__file__).resolve().parent),
-                                            directory, stage, result_path], env=env, stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                try:
-                    _, stderr = process.communicate(timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.communicate()
-                    raise AnalysisError("Indexing this recording took too long.")
-                result = Path(result_path).read_text()
-            finally:
-                os.unlink(result_path)
-            if stderr:
-                print(f"Flight Deck analysis worker ({stage}, {Path(directory).name}):\n"
-                      + stderr.decode(errors="replace")[-4000:], file=sys.stderr, flush=True)
-            if result != "ok":
-                message = result.removeprefix("error: ").strip() or f"indexing stopped (exit code {process.returncode})"
-                raise AnalysisError(message[:1].upper() + message[1:] + ("" if message.endswith(".") else "."))
-    finally:
-        with _JOBS_LOCK:
-            _JOBS.pop(key, None)
-        event.set()
+    if job.error is not None:
+        raise AnalysisError(_visitor_message(job.error))
+    if not RunAnalysis.stage_ready(directory, stage):
+        raise AnalysisError("Indexing this recording did not finish.")

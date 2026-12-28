@@ -181,3 +181,130 @@ def test_an_expired_recording_is_reported_not_crashed(tmp_path):
         args = {"id": 1, "kind": "overview", "run": "run"}
     asyncio.run(controller.handle(Event()))
     assert "error" in replies[-1] and str(tmp_path) not in replies[-1]["error"]
+
+
+# ---------------------------------------------------------------------------------- index queue
+
+SLOW_BACKGROUND = ("import sys, time\n"
+                   "if sys.argv[-1] != '0':\n"          # niceness: only background workers are slowed
+                   "    time.sleep(8)\n")
+
+
+def test_a_visitor_request_runs_before_background_preparation(tmp_path, monkeypatch):
+    import threading
+    import time
+    monkeypatch.setattr(ra, "_WORKER_CODE", SLOW_BACKGROUND + ra._WORKER_CODE)
+    background, _ = write_recording(tmp_path / "background")
+    wanted, _ = write_recording(tmp_path / "wanted")
+    ra.prepare_in_background(background)
+    deadline = time.monotonic() + 10
+    while ra.index_status(background, "fdm")["state"] != "running" and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert ra.index_status(background, "fdm")["state"] == "running"
+    started = time.monotonic()
+    ra.ensure_stage(wanted, "fdm")                                 # stops the slow background worker
+    assert time.monotonic() - started < 20 and ra.RunAnalysis.stage_ready(wanted, "fdm")
+    status = ra.index_status(background, "fdm")
+    assert status["state"] in ("queued", "running")                # queued again, not dropped
+    assert not [p for p in (background / "analysis").glob(".build-*")]          # nothing half-built left
+    monkeypatch.setattr(ra, "_WORKER_CODE", ra._WORKER_CODE.removeprefix(SLOW_BACKGROUND))
+    # Asking for it as a visitor upgrades the queued job: it is built without the slow-down.
+    ra.ensure_stage(background, "fdm")
+    assert ra.RunAnalysis.stage_ready(background, "fdm")
+    assert ra.index_status(background, "fdm") == {"state": "ready"}
+
+
+def test_queue_status_counts_only_jobs_ahead_and_failures_do_not_block(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(ra, "_WORKER_CODE", "import time; time.sleep(1.5)\n" + ra._WORKER_CODE)
+    first, _ = write_recording(tmp_path / "first")
+    second, _ = write_recording(tmp_path / "second")
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "report.json").write_text("{}")                     # no truth record: the job fails
+    results = {}
+
+    def ask(name, directory):
+        try:
+            ra.ensure_stage(directory, "fdm")
+            results[name] = "ok"
+        except ra.AnalysisError as exc:
+            results[name] = str(exc)
+    threads = [threading.Thread(target=ask, args=(n, d)) for n, d in (("broken", broken), ("first", first), ("second", second))]
+    for thread in threads:
+        thread.start()
+        while ra.index_status({"broken": broken, "first": first, "second": second}[thread._args[0]], "fdm")["state"] == "idle":
+            pass
+    assert ra.index_status(second, "fdm") == {"state": "queued", "ahead": 2}
+    assert ra.index_status(broken, "fdm")["state"] == "running"
+    for thread in threads:
+        thread.join(30)
+    assert results["broken"] == "This recording has no FDM truth record." and results["first"] == results["second"] == "ok"
+
+
+def test_requests_for_the_same_recording_share_one_worker(tmp_path, monkeypatch):
+    import subprocess
+    import threading
+    directory, _ = write_recording(tmp_path / "run")
+    spawned = []
+    real = subprocess.Popen
+
+    def counting(*args, **kwargs):
+        spawned.append(args[0])
+        return real(*args, **kwargs)
+    monkeypatch.setattr(subprocess, "Popen", counting)
+    monkeypatch.setattr(ra, "_WORKER_CODE", "import time; time.sleep(.5)\n" + ra._WORKER_CODE)
+    threads = [threading.Thread(target=ra.ensure_stage, args=(directory, "fdm")) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert len(spawned) == 1 and ra.RunAnalysis.stage_ready(directory, "fdm")
+
+
+def test_a_recording_deleted_while_queued_is_reported(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(ra, "_WORKER_CODE", "import time; time.sleep(1)\n" + ra._WORKER_CODE)
+    first, _ = write_recording(tmp_path / "first")
+    gone, _ = write_recording(tmp_path / "gone")
+    worker = threading.Thread(target=ra.ensure_stage, args=(first, "fdm"))
+    worker.start()
+    while ra.index_status(first, "fdm")["state"] != "running":
+        pass
+    outcome = {}
+
+    def ask():
+        try:
+            ra.ensure_stage(gone, "fdm")
+        except ra.AnalysisError as exc:
+            outcome["error"] = str(exc)
+    waiting = threading.Thread(target=ask)
+    waiting.start()
+    while ra.index_status(gone, "fdm")["state"] != "queued":
+        pass
+    shutil.rmtree(gone)
+    waiting.join(30)
+    worker.join(30)
+    assert outcome["error"] == "This recording is no longer available."
+
+
+def test_worker_progress_is_measured_bytes(tmp_path, monkeypatch):
+    import json
+    directory, _ = write_recording(tmp_path / "run", duration=120)
+    seen = []
+    monkeypatch.setattr(ra, "_PROGRESS_PATH", str(tmp_path / "progress.json"))
+    real = ra._write_json
+
+    def record(path, data):
+        if path == tmp_path / "progress.json":
+            seen.append(data)
+        return real(path, data)
+    monkeypatch.setattr(ra, "_write_json", record)
+    monkeypatch.setattr(ra, "_progress_last", 0.0)
+    ra.build_stage(directory, "dataflash")
+    phases = [s["phase"] for s in seen]
+    assert phases[0] == "truth" and "telemetry" in phases and "dataflash" in phases
+    truth = [s for s in seen if s["phase"] == "truth"]
+    assert truth[0]["total"] == (directory / "truth.jsonl").stat().st_size
+    assert all(0 <= s["done"] <= s["total"] for s in seen if s["total"] is not None)
+    assert json.loads((tmp_path / "progress.json").read_text())["phase"] == "dataflash"

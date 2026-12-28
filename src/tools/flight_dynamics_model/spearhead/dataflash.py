@@ -139,7 +139,7 @@ def _text(raw):
     return bytes(raw).split(b"\0", 1)[0].decode("ascii", "replace").strip()
 
 
-def scan_log(path):
+def scan_log(path, progress=None):
     """Record offsets and format tables of one .BIN file (pure Python; run it off the event loop).
 
     Returns ``{"types": {type_id: {"name", "format", "columns", "length", "offsets": np.uint32 array}},
@@ -148,7 +148,8 @@ def scan_log(path):
     or corrupt bytes are skipped (counted) until the next valid header; a record cut off by the end
     of the file, including one whose header itself is cut off, is reported as ``truncated`` and not
     indexed, and ``tail`` describes it: ``{"type": name or None, "bytes": n, "length": n or None}``.
-    The file is read as it is; nothing is repaired or padded.
+    The file is read as it is; nothing is repaired or padded. ``progress(position)`` is called
+    every 65536 records with the byte position reached.
     """
     path = Path(path)
     size = path.stat().st_size
@@ -198,6 +199,8 @@ def scan_log(path):
             offsets.setdefault(kind, []).append(pos)
             records += 1
             pos += length
+            if progress is not None and not records & 0xFFFF:
+                progress(pos)
         if pos < size and HEADER.startswith(data[pos:size]):
             # The file ends inside a record header: an incomplete record, like a cut-off body.
             truncated = True

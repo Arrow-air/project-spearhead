@@ -267,6 +267,7 @@ class SITLManager:
         self.stopped = False
         self.error = None
         self.pending_command = None
+        self.prepare_analysis = True     # index finished recordings in the background (see _prepare_analysis)
         self.cached = {"status": "READY", "active": False, "run_id": None,
                        "truth": None, "history": [], "estimates": [], "estimate": None,
                        "manifest": None, "report": None, "error": None,
@@ -370,6 +371,7 @@ class SITLManager:
                 if not active:
                     self._reap_group()
                     self.invalidate_recordings()  # The finished run now has a report.
+                    self._prepare_analysis()
                     return
                 time.sleep(.1)
         except Exception as exc:
@@ -518,6 +520,17 @@ class SITLManager:
             os.killpg(process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+    def _prepare_analysis(self):
+        """Start indexing the finished recording at low priority, so Analyze opens it quickly."""
+        if not self.prepare_analysis or self.observer is None:
+            return
+        try:
+            from .. import recording_analysis
+            if (Path(self.observer.directory) / "truth.jsonl").is_file():
+                recording_analysis.prepare_in_background(self.observer.directory)
+        except Exception as exc:                  # preparation is an optimisation; never fatal
+            print(f"Flight Deck analysis preparation not started: {exc!r}", file=sys.stderr, flush=True)
 
     def stop(self):
         with self.lock:
