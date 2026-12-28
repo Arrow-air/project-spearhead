@@ -111,8 +111,8 @@ All commands run from `src/tools/flight_dynamics_model` with the environment act
 
 | Runner | Scenarios | Pass criteria |
 |---|---|---|
-| `python -m spearhead.sitl.quad` | Hover hold (default); `--doublet pitch_doublet\|roll_doublet\|yaw_doublet\|throttle_doublet`; `--transition` (hover → FBWA) | Hover: full duration, settled tilt RMS < 2°, altitude within 2 m after settling, tilt < 15°, lift PWM 1100–1940 µs. Transition: full duration, confirmed FBWA, and at least 10 s continuous with fresh FBWA heartbeats, airspeed 20–30 m/s, lift at idle, roll/pitch within ±15°, altitude within ±15 m |
-| `python -m spearhead.sitl.flight` | PT1.5 forward-trim starts (with a forward-start `--config`): `fbwa`, `back_transition`, `pitch_doublet`, `roll_doublet`, `yaw_doublet`, `throttle_doublet`. Reference-design regression with the default configuration: `manual`, `steps`, `elevator` | Doublets: both input lobes delivered and neutral restored, full duration, attitude envelope; recovery reported separately. Forward → hover: 10 s with fresh QLOITER confirmation, TAS ≤ 2 m/s, vertical speed ≤ 1 m/s, roll/pitch within ±10°, altitude within ±15 m, lift active, pusher off. Steps: settling < 5 s, overshoot < 30 % |
+| `python -m spearhead.sitl.quad` | Hover hold (default); `--doublet pitch_doublet\|roll_doublet\|yaw_doublet\|throttle_doublet`; `--transition` (hover → FBWA) | Hover: full duration, settled tilt RMS < 2°, altitude within 2 m after settling, tilt < 15°, lift PWM 1100–1940 µs. Transition: full duration, confirmed FBWA, and at least 10 s continuous with fresh FBWA heartbeats, true airspeed 20–30 m/s (inertial speed in recordings made before true airspeed was recorded), lift at idle, roll/pitch within ±15°, altitude within ±15 m |
+| `python -m spearhead.sitl.flight` | PT1.5 forward-trim starts (with a forward-start `--config`): `fbwa`, `back_transition`, `pitch_doublet`, `roll_doublet`, `yaw_doublet`, `throttle_doublet`. Reference-design regression with the default configuration: `manual`, `steps`, `elevator` | Doublets: both input lobes delivered and neutral restored, full duration, attitude envelope; recovery reported separately. Forward → hover: 10 s with fresh QLOITER confirmation, inertial speed (3-D velocity magnitude) ≤ 2 m/s, vertical speed ≤ 1 m/s, roll/pitch within ±10°, altitude within ±15 m, lift active, pusher off. Steps: settling < 5 s, overshoot < 30 % |
 | `python -m spearhead.sitl.ground_flight` | Takeoff → timed hover → landing on gear in AUTO | Normal arm, mission accepted, liftoff, target height, hover dwell, landing on gear, firmware disarm, tilt < 15°, pusher off |
 | `python -m spearhead.sitl validate\|smoke\|serve` | Configuration check; 30 s protocol smoke test with the bootstrap hold; backend for an external ground station | `validate` checks data, density and reference center; `smoke` checks firmware version, heartbeat, attitude, GPS and servo telemetry |
 | `python -m spearhead.sitl.replay <run>` | Recomputes a finished run from its recorded PWM history without firmware | Position < 0.01 m, velocity < 0.001 m/s, attitude < 0.01° |
@@ -129,6 +129,14 @@ python -m spearhead.sitl.flight pitch_doublet --config my_forward_setup.yaml \
   --forward-parameters first_transition_2026_10_09 \
   --binary .sitl/arduplane-4.7.3 --output .sitl/runs/fw-pitch-001 --duration 45
 ```
+
+When a runner ends (normally, on an error or on **Stop**) it stops the firmware itself with
+SIGKILL and records how in `report.json` (`firmware_shutdown`). In lockstep the firmware waits in
+its JSON receive loop for the stopped physics and never reaches the point where it acts on
+SIGTERM, and its exit does not write the DataFlash buffer, so a graceful signal would only add a
+wait. The runner itself turns SIGINT (Stop) and SIGTERM into a normal unwind, so the firmware is
+stopped and the report written either way; the Flight Deck kills whatever is left of the run's
+process group after the runner exits, so no firmware can keep a slot's ports.
 
 A forward-start configuration is easiest to create from the Flight Deck (the setup is saved
 next to each recording) or with `spearhead.gui.flight_setup.FlightSetup(...).config()`.
@@ -157,8 +165,9 @@ proposal); servo trims are derived from the computed physical trim. The ground s
 | `manifest.json` | Configuration, aircraft and AeroDB identity, source hashes, firmware identity, CG, wind, failure, parameter overlay |
 | `truth.jsonl` | FDM state, PWM, controls, sensors, alpha/beta, airspeed, wind, battery and pusher data at 200 Hz |
 | `telemetry.jsonl` | MAVLink messages from the firmware |
-| `logs/*.BIN` | Firmware DataFlash log |
+| `logs/*.BIN` | Firmware DataFlash log, written in 4 KiB blocks; the last partial block is lost when SITL stops (see Runners) |
 | `events.json`, `report.json` | Run events and the pass/fail analysis |
+| `simulation-ended.json` | Written when the flight loop reaches its planned end (not by failed or stopped runs); the Flight Deck shows "finishing" from it |
 
 A 45 s run is about 50 MB. Recordings stay under `.sitl/`, which Git ignores; curated figures
 and metrics for published results go into the information note that uses them.

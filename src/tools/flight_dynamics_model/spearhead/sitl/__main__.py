@@ -13,6 +13,7 @@ import numpy as np
 
 from . import FIRMWARE_SW_VERSION, FIRMWARE_TAG, PARAMETER_FILE, sitl_home_argument
 from .backend import CONFIG_ROOT, Session, fdm_commit, load_setup, serve, sha256, verify_firmware
+from .lifecycle import handle_stop_signals, stop_firmware
 
 
 def telemetry_record(data):
@@ -165,13 +166,7 @@ def run(args):
             raise
         finally:
             stop.set()
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            stop_firmware(process)
             if worker is not None:
                 worker.join(timeout=2)
             if link is not None:
@@ -189,6 +184,7 @@ def main():
     parser.add_argument("--binary")
     parser.add_argument("--release-file", help="serve only: new file containing 'release' ends bootstrap hold")
     args = parser.parse_args()
+    handle_stop_signals()
     if not np.isfinite(args.duration) or args.duration <= 0:
         parser.error("duration must be positive and finite")
     if args.command != "validate" and not args.binary:

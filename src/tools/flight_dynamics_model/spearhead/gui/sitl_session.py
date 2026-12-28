@@ -18,8 +18,10 @@ import yaml
 from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE
 from ..sitl.backend import CONFIG_ROOT, verify_firmware
 from ..sitl.ground_control import MODE_NAMES, session_modes
+from ..sitl.lifecycle import SIMULATION_ENDED
 from .ground_status import StatusTexts, firmware_health
 from .flight_setup import FlightSetup
+from .fly_view import body_vector
 
 
 SCENARIOS = {
@@ -32,7 +34,7 @@ SCENARIOS = {
     "quad_transition": "PT1.5 · hover to forward flight diagnostic",
     "quad_ground": "PT1.5 · ground takeoff, hover and landing",
     "quad_interactive": "PT1.5 QuadPlane · all modes · 10 min",
-    "quad_hover": "PT1.5 QuadPlane hover · MAD lift · 60 s",
+    "quad_hover": "PT1.5 QuadPlane hover · 60 s",
     "interactive": "Interactive flight · mode controls · 10 min",
     "fbwa": "Nominal FBWA · 60 s",
     "steps": "Pitch / roll steps · 118 s",
@@ -100,11 +102,22 @@ class RunObserver:
         self.phase = None
         self.started_wall = time.monotonic()
         self.transient_metrics = {}
+        # The runner's marker that its flight loop reached the planned end (sitl.lifecycle).
+        self.simulation_ended = None
+        self.simulation_ended_wall = None
 
     def poll(self):
         phase_path = self.directory / "phase.json"
         if phase_path.exists():
             self.phase = json.loads(phase_path.read_text())
+        ended = self.directory / SIMULATION_ENDED
+        if self.simulation_ended is None and ended.exists():
+            try:
+                marker = json.loads(ended.read_text())
+            except (OSError, json.JSONDecodeError):
+                marker = None   # Written atomically; a read error is retried at the next poll.
+            if isinstance(marker, dict):
+                self.simulation_ended, self.simulation_ended_wall = marker, time.monotonic()
         manifest = self.directory / "manifest.json"
         if self.manifest is None and manifest.exists():
             try:
@@ -146,8 +159,11 @@ class RunObserver:
                 # Display history needs only these fields. Full sensor/coverage
                 # records remain in truth.jsonl and the current-state readout.
                 # Tuples: views share these rows, so their numbers cannot be changed.
+                # Air-relative values as recorded (wind removed by the FDM); None in older recordings.
+                air = tuple(row.get(key) for key in ("true_airspeed_m_s", "alpha_deg", "beta_deg"))
                 self.history.append(FrozenRow(time_s=row["time_s"], hold=row["hold"], state=tuple(row["state"]),
-                                              pwm=tuple(row["pwm"]), control=FrozenRow(row["control"] or {})))
+                                              pwm=tuple(row["pwm"]), control=FrozenRow(row["control"] or {}),
+                                              air=air))
         if self.phase is not None:
             self.free_start = self.phase.get("flight_start_s")
         for row in self.telemetry_tail.read():
@@ -220,7 +236,10 @@ class RunObserver:
                          "flight_setup": self.flight_setup,
                          "command": self.last_command,
                          "health": firmware_health({} if stale_mavlink else self.messages, t, live=active),
-                         "ekf_flags": ekf.get("flags"), "error": error, "rows_seen": self.rows_seen})
+                         "ekf_flags": ekf.get("flags"), "error": error, "rows_seen": self.rows_seen,
+                         # Planned end reached; age_s is the wall time since this page's server saw it.
+                         "simulation_ended": None if self.simulation_ended is None else
+                         {**self.simulation_ended, "age_s": now-self.simulation_ended_wall}})
         # Rows are read-only (FrozenRow, numbers in tuples), so every view and
         # every page shares them; the row sequences are tuples too. Deep-copying
         # ~3000 rows at 10 Hz per flight held the GIL long enough to stall every
@@ -249,6 +268,7 @@ class SITLManager:
         self.stopped = False
         self.error = None
         self.pending_command = None
+        self.prepare_analysis = True     # index finished recordings in the background (see _prepare_analysis)
         self.cached = {"status": "READY", "active": False, "run_id": None,
                        "truth": None, "history": [], "estimates": [], "estimate": None,
                        "manifest": None, "report": None, "error": None,
@@ -340,10 +360,6 @@ class SITLManager:
                     if not active:
                         self.observer.poll()  # Include buffers flushed at runner shutdown.
                     if not active and self.process.returncode != 0 and not self.stopped:
-                        try:
-                            os.killpg(self.process.pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
                         self.error = (self._console_error() if self.observer.report is None
                                       else self.observer.report.get("error"))
                     self.cached = self.observer.snapshot(active=active, stopped=self.stopped, error=self.error)
@@ -354,7 +370,9 @@ class SITLManager:
                         self.cached["command"] = deepcopy(self.pending_command)
                         self._snapshot_copies = {}
                 if not active:
+                    self._reap_group()
                     self.invalidate_recordings()  # The finished run now has a report.
+                    self._prepare_analysis()
                     return
                 time.sleep(.1)
         except Exception as exc:
@@ -487,6 +505,34 @@ class SITLManager:
             cancelled = session_path.exists() and json.loads(session_path.read_text())["cancelled"]
             self.cached = observer.snapshot(stopped=cancelled)
 
+    def _reap_group(self):
+        """Kill whatever is left of the finished runner's process group.
+
+        The group exists only for this flight (the runner starts it). The runner stops its firmware
+        child itself; if the runner ended without doing so (it was killed, or crashed), the child
+        would keep running and holding this slot's ports, and a firmware waiting for its stopped
+        physics partner cannot act on SIGTERM (see sitl.lifecycle.stop_firmware). SIGKILL is
+        therefore the only reliable signal here, and it is sent only after the runner has exited.
+        """
+        process = self.process
+        if process is None or process.poll() is None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def _prepare_analysis(self):
+        """Start indexing the finished recording at low priority, so Analyze opens it quickly."""
+        if not self.prepare_analysis or self.observer is None:
+            return
+        try:
+            from .. import recording_analysis
+            if (Path(self.observer.directory) / "truth.jsonl").is_file():
+                recording_analysis.prepare_in_background(self.observer.directory)
+        except Exception as exc:                  # preparation is an optimisation; never fatal
+            print(f"Flight Deck analysis preparation not started: {exc!r}", file=sys.stderr, flush=True)
+
     def stop(self):
         with self.lock:
             process = self.process
@@ -511,10 +557,7 @@ class SITLManager:
                 break
             except subprocess.TimeoutExpired:
                 continue
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        self._reap_group()
         if self.worker is not None and self.worker is not threading.current_thread():
             self.worker.join(timeout=3)
 
@@ -551,15 +594,37 @@ def new_run_id():
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
 
 
+# Lift rotor stations (body x, y, z in m; order FR, RR, RL, FL) of the two geometries flown in SITL:
+# the 14 October drawing and the nominal rectangle it replaced.
+DRAWING_LIFT_POSITIONS = ((.675, .55, -.043), (-.75, .55, -.043), (-.75, -.55, -.043), (.675, -.55, -.043))
+LEGACY_LIFT_POSITIONS = ((.55, .55, .15), (-.85, .55, .15), (-.85, -.55, .15), (.55, -.55, .15))
+
+
+def lift_geometry(positions):
+    """``"current"`` or ``"legacy"`` for recorded rotor stations that match one, else ``None``.
+
+    ``None`` covers missing, malformed and unrecognized stations: none of them shows which
+    geometry was flown.
+    """
+    rows = [body_vector(row) for row in positions] if isinstance(positions, (list, tuple)) else []
+    if len(rows) != 4 or None in rows:
+        return None
+    for name, known in (("current", DRAWING_LIFT_POSITIONS), ("legacy", LEGACY_LIFT_POSITIONS)):
+        if all(abs(a-b) < 1e-6 for row, station in zip(rows, known) for a, b in zip(row, station)):
+            return name
+    return None
+
+
 def recording_label(run_id, directory):
-    """Mark recordings made before the 14 October drawing geometry (rotor x +0.675 / -0.750 m)."""
+    """The run id, marked when its aircraft or lift geometry is not the current one or not known."""
     try:
-        aircraft = json.loads((Path(directory) / "manifest.json").read_text()).get("aircraft") or {}
+        manifest = json.loads((Path(directory) / "manifest.json").read_text())
     except (OSError, ValueError):
         return run_id
-    positions = aircraft.get("lift_positions_body_m")
-    if aircraft.get("id") in ("pt15", "pt1_as_built") and positions and abs(positions[0][0] - .675) < 1e-6:
-        return run_id
+    aircraft = manifest.get("aircraft") if isinstance(manifest, dict) else None
+    if not isinstance(aircraft, dict) or not aircraft.get("id"):
+        return run_id + " · aircraft not recorded"
     if aircraft.get("id") == "reference_design":
         return run_id + " · reference design"
-    return run_id + " · legacy geometry (before 14 Oct)"
+    geometry = lift_geometry(aircraft.get("lift_positions_body_m"))
+    return run_id + {"current": "", "legacy": " · legacy geometry (before 14 Oct)"}.get(geometry, " · lift geometry not confirmed")

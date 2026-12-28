@@ -19,6 +19,7 @@ from .transition import transition_parameters, transition_command, analyse_trans
 from ..propulsion import load_static_performance, lift_propulsion
 
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
+from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
 
@@ -348,6 +349,8 @@ def run(args):
                             break
                 else:
                     raise TimeoutError("Quad hover wall-clock deadline exceeded")
+            mark_simulation_ended(output, reason="duration", time_s=physics.time, release_at_s=release_at,
+                                  duration_s=args.duration)
             stop.set(); worker.join(timeout=3)
             if worker.is_alive() or errors:
                 raise RuntimeError("Physics log did not close cleanly")
@@ -360,13 +363,10 @@ def run(args):
             report["error"] = repr(exc); event("failed", error=repr(exc))
         finally:
             stop.set()
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try: process.wait(timeout=5)
-                except subprocess.TimeoutExpired: process.kill(); process.wait()
+            shutdown = stop_firmware(process)
             worker.join(timeout=3)
             if link is not None: link.close()
-            report.update(normal_arm=arm_ack, ground_home_confirmed=home_confirmed, observed_parameters=observed, release_at_s=release_at,
+            report.update(firmware_shutdown=shutdown, normal_arm=arm_ack, ground_home_confirmed=home_confirmed, observed_parameters=observed, release_at_s=release_at,
                           final_mode=telemetry.get("HEARTBEAT",{}).get("custom_mode"), errors=errors,
                           wall_s=time.monotonic()-started, simulated_s=physics.time)
             if plan:
@@ -404,6 +404,7 @@ def main():
     parser.add_argument("--mavlink-port", type=int, default=16360)
     parser.add_argument("--rc-in-port", type=int, help="Firmware RC input UDP port; set per concurrent flight")
     args = parser.parse_args()
+    handle_stop_signals()
     if not np.isfinite(args.duration) or args.duration < 15:
         parser.error("hover duration must be finite and at least 15 seconds")
     if args.wall_timeout is not None and (not np.isfinite(args.wall_timeout) or args.wall_timeout <= 0):

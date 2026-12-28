@@ -296,7 +296,13 @@ def cg_positions_from_x_values(config: SimulationConfig, x_values: list[float]) 
     return [np.array([x_value, base_cg[1], base_cg[2]], dtype=float) for x_value in x_values]
 
 
-def _render_page_shell(ui) -> None:
+def _render_page_shell(ui, *, fly_views=False):
+    """Shared page shell: styles and the Arrow header.
+
+    With ``fly_views`` the Flight Deck page receives its in-page view buttons (Plan, Flight Deck,
+    Engineering, Plots, Analyze) and an empty status area on the right of the header; other pages link to
+    those views. Returns ``{"views": {name: button}, "side": row}`` for the Flight Deck, else None.
+    """
     ui.colors(primary="#0943bf", secondary="#191c22", accent="#527bd2")
     ui.add_head_html(
         """
@@ -674,21 +680,51 @@ def _render_page_shell(ui) -> None:
     ui.add_head_html("<style>" + Path(__file__).with_name("arrow_theme.css").read_text() + "</style>")
     path = ui.context.client.request.url.path
     if path == "/embed":
-        return
-    nav = [("Flight Deck", "/", path in ("/", "/sitl"))]
-    if not _public:
-        nav += [("Analyze", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
-                ("Scenarios", "/scenario-library", path == "/scenario-library")]
-    with ui.header().classes("items-center justify-between fd-arrow-header text-white"):
-        with ui.row().classes("items-center gap-2"):
-            ui.html('<img src="https://www.arrowair.com/images/arrow-flint_logo-lockup-white2x.png" alt="Arrow" style="width:118px;height:36px;object-fit:contain">')
+        return None
+    fly = path in ("/", "/sitl")
+    # Local-only model tools (never registered on a hosted server). Analyze of SITL recordings is a
+    # Flight Deck view; these pages analyze model-only runs.
+    routes = [("Model tools", "/analyze", path in ("/analyze", "/model-lab", "/simulation", "/stability", "/cg-sweep")),
+              ("Scenarios", "/scenario-library", path == "/scenario-library")] if not _public else []
+    views = {}
+    with ui.header().classes("items-center fd-arrow-header text-white no-wrap"):
+        with ui.row().classes("items-center no-wrap fd-brand"):
+            # Local copy of Arrow's official lockup (assets/brand/SOURCES.md); the alt text is the fallback.
+            ui.html('<img src="/flight-deck-assets/brand/arrow-flint_logo-lockup-white2x.png" alt="Arrow" '
+                    'class="fd-brand-logo" width="105" height="32">')
             ui.label("SPEARHEAD").classes("fd-brand-caption")
-        with ui.row().classes("items-center fd-nav"):
-            for label, target, active in nav:
-                link = ui.link(label, target)
+        with ui.element("nav").classes("fd-nav").props('aria-label="Main"'):
+            # Plan, Flight Deck, Engineering, Plots and Analyze are views of the Flight Deck page.
+            for label, view in (("Plan", "plan"), ("Flight Deck", "flight"), ("Engineering", "engineering"), ("Plots", "plots"),
+                                ("Analyze", "analyze")):
+                if fly and fly_views:
+                    button = ui.button(label, color=None).props("flat no-caps").classes("fd-nav-item")
+                    views[view] = button
+                else:
+                    link = ui.link(label, f"/?view={view}").classes("fd-nav-item")
+                    if fly and view == "flight":
+                        link.props('aria-current="page"')
+            if routes:
+                ui.element("span").classes("fd-nav-divider").props('aria-hidden="true"')
+            for label, target, active in routes:
+                link = ui.link(label, target).classes("fd-nav-item fd-nav-secondary")
                 if active:
                     link.props('aria-current="page"')
-    ui.separator()
+            if routes:
+                # On narrow screens the secondary pages move into this menu, so the three Flight
+                # Deck views and the session state stay visible without scrolling the header.
+                more = ui.button(icon="more_horiz", color=None).props(
+                    'flat dense no-caps aria-label="More pages" aria-haspopup="menu" aria-expanded="false"').classes(
+                    "fd-nav-item fd-nav-more")
+                with more, ui.menu().props('anchor="bottom right" self="top right"').classes("fd-nav-menu") as menu:
+                    menu.on_value_change(lambda event, button=more: button.props(f'aria-expanded="{str(bool(event.value)).lower()}"'))
+                    for label, target, active in routes:
+                        item = ui.menu_item(label, on_click=lambda target=target: ui.navigate.to(target))
+                        item.classes("fd-nav-menu-item")
+                        if active:
+                            item.props('aria-current="page"')
+        side = ui.row().classes("items-center no-wrap fd-header-side")
+    return {"views": views, "side": side} if fly and fly_views else None
 
 
 def _page_intro(ui, title: str, description: str) -> None:
@@ -1723,6 +1759,8 @@ def create_app() -> None:
     ui = _require_nicegui()
     from nicegui import app as nicegui_app
     nicegui_app.add_static_file(url_path="/embed-preview", local_file=Path(__file__).with_name("embed_preview.html"))
+    import mimetypes
+    mimetypes.add_type("model/gltf-binary", ".glb")  # Fly view airframe; not in every system MIME table.
     nicegui_app.add_static_files(url_path="/flight-deck-assets", local_directory=Path(__file__).with_name("assets"))
     from .sitl_page import register_sitl_page
     from .session_pool import FlightPool

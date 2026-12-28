@@ -1,0 +1,144 @@
+/* Analyze view of the Flight Deck (approved Spearhead-Data-Explorer design). Uses the Fly variables
+   from arrow_theme.css. .fd-mode-analyze shows only the Analyze section; the other modes hide it. */
+
+.fd-mode-plan .fd-analyze, .fd-mode-fly .fd-analyze { display: none !important; }
+.fd-mode-analyze > :not(.fd-analyze):not(.fd-notice-queue):not(.fd-notice-error) { display: none !important; }
+.fd-frozen { padding: 8px var(--fd-pad); background: #14262f; border-bottom: 1px solid #2b585b; color: #cfe9ec; font-size: 13px; }
+.fd-frozen .q-icon { color: var(--fd-accent); }
+.fd-mode-plan .fd-frozen, .fd-mode-analyze .fd-frozen { display: none !important; }
+
+.fa-root { max-width: 1600px; margin: 0 auto; padding: 20px 3% 28px; color: #e4edf6; font: 14px var(--fd-font, system-ui);
+  font-variant-numeric: tabular-nums; }
+.fa-root h1, .fa-root h2, .fa-root h4, .fa-root p { margin: 0; line-height: 1.3; }   /* not Quasar heading metrics */
+.fa-root h1 { font-size: 23px; letter-spacing: -.7px; font-weight: 650; }
+.fa-root h2 { font-size: 16px; letter-spacing: -.2px; font-weight: 600; }
+.fa-root small, .fa-root p { font-size: 12px; color: #99aec2; }
+.fa-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.fa-row, .fa-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.fa-push { margin-left: auto; }
+.fa-hidden { display: none !important; }
+.fa-root button, .fa-root select { font: 500 13px var(--fd-font, system-ui); color: #cbdbe8; background: #142332;
+  border: 1px solid #304254; border-radius: 6px; padding: 8px 12px; cursor: pointer; min-height: 36px; }
+.fa-root button:hover:not(:disabled), .fa-root select:hover { border-color: var(--fd-accent); }
+.fa-root button:focus-visible, .fa-root select:focus-visible, .fa-root canvas:focus-visible, .fa-root input:focus-visible,
+.fa-root summary:focus-visible, .fa-metric:focus-visible { outline: 2px solid var(--fd-accent); outline-offset: 2px; }
+.fa-root button:disabled { opacity: .45; cursor: not-allowed; }
+.fa-meta { color: #a9bccd; font-size: 13px; }
+.fa-select { max-width: min(360px, 100%); }
+.fa-tabs { display: flex; align-items: center; gap: 6px; margin: 14px 0 0; border-bottom: 1px solid var(--fd-line); }
+.fa-tab.fa-tab { border: 0; border-radius: 0; background: none; border-bottom: 2px solid transparent; padding: 10px 2px; margin-right: 14px; }
+.fa-tab.fa-on { color: var(--fd-accent); border-bottom-color: var(--fd-accent); background: #12262b; padding: 10px 4px; }
+.fa-source { margin-left: auto; color: #b7c8d8; font-size: 12px; }
+.fa-source[data-status="failed"], .fa-source[data-status="not_passed"] { color: #ffb2a8; }
+.fa-empty { margin: 40px 0; color: #a9bccd; font-size: 15px; }
+.fa-message { margin: 14px 0 0; padding: 10px 14px; border: 1px solid #3c5061; border-radius: 8px; background: #12212e; color: #dbe7f3; }
+.fa-on { background: #163235 !important; color: var(--fd-accent) !important; border-color: #2b585b !important; }
+.fa-primary.fa-primary { background: var(--fd-accent); color: #082026; font-weight: 650; border-color: var(--fd-accent); }
+.fa-note { line-height: 1.55; margin-top: 10px; }
+.fa-warn { margin: 8px 0 0; padding: 6px 10px; border-radius: 6px; border: 1px solid #806235; background: #2a2114; color: #f4cc87; font-size: 12px; }
+.fa-clock { font-size: 11px; color: #f4cc87; border: 1px dashed #806235; border-radius: 10px; padding: 1px 8px; }
+.fa-at-limit { color: #f4cc87; }
+.fa-note summary { cursor: pointer; font-size: 12px; color: #a9bccd; }
+.fa-note[open] summary { margin-bottom: 4px; }
+
+/* Overview */
+.fa-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 18px 0; border: 1px solid var(--fd-line);
+  border-radius: 9px; background: #0f1a26; padding: 16px 0; }
+.fa-metric { padding: 0 20px; border-left: 1px solid var(--fd-line); cursor: default; }
+.fa-metric[tabindex] { cursor: pointer; }
+.fa-metric:first-child { border-left: 0; }
+.fa-metric strong { display: block; font-size: 23px; font-weight: 550; margin-top: 3px; letter-spacing: -.6px; }
+.fa-metric .fa-sub { display: block; margin-top: 2px; font-size: 11px; color: #7f97ab; }
+.fa-deck { display: grid; grid-template-columns: minmax(0, 1fr) 292px; gap: 16px; align-items: start; }
+.fa-panel { border: 1px solid var(--fd-line); border-radius: 9px; background: #0d1722; padding: 17px; min-width: 0; }
+.fa-panel > p { line-height: 1.55; margin-top: 10px; }
+.fa-rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.fa-group { gap: 4px; }
+.fa-group button { padding: 6px 10px; }
+.fa-chart { width: 100%; height: clamp(300px, 42vh, 560px); display: block;
+  touch-action: pan-y; cursor: crosshair; margin: 10px 0 0; }
+.fa-modes { position: relative; height: 22px; margin: 2px 0 8px; }
+.fa-seg { position: absolute; top: 0; height: 18px; border-top: 3px solid; font: 10px ui-monospace, monospace; color: #9fb5c8; overflow: hidden;
+  white-space: nowrap; text-overflow: ellipsis; padding: 2px 5px 0 0; box-sizing: border-box; }
+.fa-req, .fa-fail { position: absolute; top: -12px; transform: translateX(-50%); font-style: normal; font-size: 11px; color: #f4cc87; }
+.fa-fail { color: #ff8a7e; top: 4px; }
+.fa-foot { display: flex; align-items: center; gap: 14px; border-top: 1px solid var(--fd-line); padding-top: 13px; }
+.fa-foot input { flex: 1; min-width: 40px; accent-color: var(--fd-accent); }
+.fa-time { font: 600 15px ui-monospace, monospace; min-width: 84px; }
+.fa-event { width: 100%; padding: 12px 0 !important; display: flex !important; border: 0 !important; border-bottom: 1px solid var(--fd-line) !important;
+  border-radius: 0 !important; align-items: center; gap: 10px; background: transparent !important; text-align: left; }
+.fa-event span { margin-left: auto; font: 12px ui-monospace, monospace; color: #aec2d5; }
+.fa-event i { height: 8px; width: 8px; border-radius: 50%; flex: 0 0 auto; }
+.fa-event:hover { color: var(--fd-accent) !important; }
+.fa-outcome { font-weight: 600; font-size: 14px !important; color: #dbe7f3 !important; }
+.fa-passed, .fa-completed { color: #5de3ae !important; }
+.fa-failed, .fa-not_passed { color: #ff9a8e !important; }
+.fa-stopped, .fa-incomplete, .fa-unavailable { color: #ffd38a !important; }
+.fa-ok { color: #a9c7b8 !important; }
+.fa-bad { color: #ffb2a8 !important; }
+.fa-origin { margin-top: 14px; }
+.fa-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; margin-top: 18px; color: #9eb2c7; font-size: 12px; }
+.fa-tools a { color: #dae6ef; text-decoration: none; }
+.fa-tools a:hover { color: var(--fd-accent); }
+.fa-tools-title { letter-spacing: 1px; }
+
+/* Data Explorer */
+.fa-xgrid { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+.fa-lib, .fa-plot, .fa-stats { background: #0d1722; border-radius: 8px; border: 1px solid var(--fd-line); overflow: hidden; min-width: 0; }
+.fa-lib > .fa-row { padding: 14px 14px 0; }
+.fa-find { width: calc(100% - 24px); margin: 13px 12px 9px; border-radius: 6px; border: 1px solid #304254; padding: 9px 10px; background: #09121c;
+  color: white; font: 13px var(--fd-font, system-ui); }
+.fa-tree { height: clamp(390px, calc(100vh - 325px), 880px); overflow: auto; scrollbar-width: thin; padding: 0 10px 14px; }
+.fa-tree h4 { font-size: 10px; text-transform: uppercase; letter-spacing: 1.6px; color: #80a1b7; margin: 12px 4px 5px; }
+.fa-tree summary { padding: 7px 5px; color: #c9d6e5; font: 600 12px ui-monospace, monospace; cursor: pointer; }
+.fa-tree summary small { float: right; }
+.fa-tree summary:hover, .fa-tree label:hover { background: #192c3d; }
+.fa-tree label { display: flex; align-items: center; gap: 8px; padding: 5px 6px 5px 15px; font: 12px ui-monospace, monospace; cursor: pointer; color: #aabed2;
+  min-height: 28px; }
+.fa-tree label:has(:checked) { color: var(--fd-accent); background: #10282f; }
+.fa-tree input { margin: 0; width: 14px; height: 14px; accent-color: var(--fd-accent); }
+.fa-tree label small { margin-left: auto; font: 11px var(--fd-font, system-ui); }
+.fa-xtools { gap: 7px; }
+.fa-xtools button, .fa-xtools select, .fa-cursor button { padding: 6px 10px; font-size: 12px; }
+.fa-fly.fa-fly { color: var(--fd-accent); border-color: #336a70; }
+.fa-align { margin-top: 8px; }
+.fa-plot { margin-top: 10px; padding: 8px 12px 0; }
+.fa-plot.fa-focus { border-color: #4c9999; }
+.fa-chip.fa-chip { border: 0; background: none; color: #b5c5d5; padding: 3px 4px; font: 12px ui-monospace, monospace; min-height: 28px; }
+.fa-chip.fa-chip:hover { color: white; background: #1f3444; }
+.fa-plot .fa-row { gap: 8px; }
+.fa-plot canvas { width: 100%; height: clamp(139px, 19vh, 310px); display: block; touch-action: pan-y; cursor: crosshair; }
+.fa-cursor { margin: 12px 0; font: 12px ui-monospace, monospace; gap: 7px; }
+.fa-mono { font: 600 12px ui-monospace, monospace; }
+.fa-stats { overflow: auto; }
+.fa-stats table { width: 100%; border-collapse: collapse; white-space: nowrap; font: 12px ui-monospace, monospace; }
+.fa-stats th, .fa-stats td { text-align: right; padding: 8px 12px; border-bottom: 1px solid #233040; color: #d4ddea; }
+.fa-stats th { font: 500 12px var(--fd-font, system-ui); color: #96aec0; background: #101f2c; }
+.fa-stats th:first-child, .fa-stats td:first-child { text-align: left; }
+
+@media (max-width: 1120px) {
+  .fa-deck { grid-template-columns: minmax(0, 1fr); }
+  .fa-rail { display: grid; grid-template-columns: 1fr 1fr; }
+  .fa-metric { padding: 0 10px; }
+  .fa-metric strong { font-size: 19px; }
+}
+@media (max-width: 760px) {
+  .fa-root { padding: 14px 12px 24px; }
+  .fa-xgrid { grid-template-columns: minmax(0, 1fr); }
+  .fa-tree { height: 200px; }
+  .fa-source { display: none; }
+  .fa-hint { display: none; }
+}
+@media (max-width: 620px) {
+  .fa-head h1 { width: 100%; }
+  .fa-metrics { grid-template-columns: 1fr 1fr; gap: 14px; padding: 14px 0; }
+  .fa-metric, .fa-metric:first-child { border: 0; padding: 0 12px; }
+  .fa-rail { display: flex; }
+  .fa-panel { padding: 12px; }
+  .fa-chart { height: 395px; }
+  .fa-foot { gap: 8px; flex-wrap: wrap; }
+  .fa-foot .fa-primary { width: 100%; }
+  .fa-group button { padding: 6px 8px; }
+  .fa-push { margin-left: 0; }
+  .fa-xtools .fa-fly { width: 100%; }
+}

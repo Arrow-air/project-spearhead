@@ -206,12 +206,86 @@ def test_transition_plot_uses_forward_trim_instead_of_hover_neutral():
     assert figures["Elevator"].layout.shapes[0].y0 == pytest.approx(-8.2)
 
 
+FREE_ROW = {"hold": False, "state": [0.]*3 + [21., 0., 0.] + [0.]*6, "true_airspeed_m_s": 19.}
+
+
 def test_transition_summary_does_not_equate_firmware_handover_with_pass():
     text = transition_result_text({"passed": False, "firmware_transition_done": True,
                                   "longest_forward_without_lift_s": .135, "free_duration_s": 29.045,
-                                  "final_true_airspeed_m_s": 19})
+                                  "final_true_airspeed_m_s": 19}, FREE_ROW)
     assert "FAILED" in text and "handover: yes" in text and "requires 10 s" in text
-    assert "29.0 s" in text
+    assert "29.0 s" in text and "Final true airspeed: 19.00 m/s" in text
+    old = transition_result_text({"passed": True, "final_true_airspeed_m_s": 21}, {**FREE_ROW, "true_airspeed_m_s": None})
+    assert "Final inertial speed (true airspeed not recorded): 21.00 m/s" in old and "true airspeed:" not in old
+
+
+@pytest.mark.parametrize("row, label", [
+    (FREE_ROW, "Final true airspeed"),
+    ({**FREE_ROW, "true_airspeed_m_s": 0.}, "Final true airspeed"),          # a recorded zero is a value
+    ({**FREE_ROW, "true_airspeed_m_s": None}, "Final inertial speed (true airspeed not recorded)"),   # key present, no value
+    ({k: v for k, v in FREE_ROW.items() if k != "true_airspeed_m_s"}, "Final inertial speed (true airspeed not recorded)"),
+    ({**FREE_ROW, "hold": True}, "Final speed"),          # a held row was not analysed
+    ({k: v for k, v in FREE_ROW.items() if k != "hold"}, "Final speed"),
+    (None, "Final speed"),                                # incomplete recording: no final row
+    ("not a row", "Final speed"),
+])
+def test_forward_transition_speed_is_named_by_the_quantity_the_analysis_used(row, label):
+    from spearhead.gui.sitl_page import final_speed_label
+    assert final_speed_label({"test_kind": "quad_transition"}, row) == label
+    # The forward-to-hover analysis always uses inertial speed.
+    assert final_speed_label({"test_kind": "back_transition"}, row) == "Final inertial speed"
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), "21", True])
+def test_missing_report_values_are_unavailable_not_zero(value):
+    forward = {"test_kind": "quad_transition", "passed": False, "final_true_airspeed_m_s": value,
+               "free_duration_s": value, "longest_forward_without_lift_s": value}
+    text = transition_result_text(forward, FREE_ROW)
+    assert "Final true airspeed: unavailable" in text and "Free flight: unavailable" in text
+    assert "without lift: unavailable (requires 10 s)" in text and "0.00" not in text and "0.0 s" not in text
+    back = transition_result_text({"test_kind": "back_transition", "passed": False, "final_true_airspeed_m_s": value,
+                                   "longest_hover_s": value, "final_pusher_fraction": value}, FREE_ROW)
+    assert "Final inertial speed unavailable" in back and "Accepted hover: unavailable" in back and "Pusher unavailable" in back
+    # Missing keys altogether, as in the analysis's "no released frames" report.
+    empty = transition_result_text({"test_kind": "quad_transition", "passed": False, "reason": "No released physics frames"}, None)
+    assert "Final speed: unavailable" in empty and empty.endswith("No released physics frames") and "0.0" not in empty
+
+
+def test_measured_zero_report_values_stay_zero():
+    text = transition_result_text({"test_kind": "back_transition", "passed": True, "longest_hover_s": 0,
+                                   "final_true_airspeed_m_s": 0., "final_pusher_fraction": 0.}, FREE_ROW)
+    assert "Accepted hover: 0.0 s" in text and "Final inertial speed 0.00 m/s" in text and "Pusher 0.0%" in text
+    forward = transition_result_text({"passed": False, "final_true_airspeed_m_s": 0., "free_duration_s": 0.,
+                                      "longest_forward_without_lift_s": 0.}, {**FREE_ROW, "true_airspeed_m_s": 0.})
+    assert "Final true airspeed: 0.00 m/s" in forward and "Free flight: 0.0 s" in forward
+
+
+def test_forward_to_hover_reports_inertial_speed_not_true_airspeed():
+    from spearhead.gui.sitl_page import BACK_TRANSITION_ACCEPTANCE, FORWARD_TRANSITION_ACCEPTANCE
+    # The report's historical key holds the inertial speed the analysis computed.
+    text = transition_result_text({"test_kind": "back_transition", "passed": True, "longest_hover_s": 31.2,
+                                   "final_true_airspeed_m_s": .4, "final_pusher_fraction": 0})
+    assert "Final inertial speed 0.40 m/s" in text and "TAS" not in text and "airspeed" not in text
+    assert "inertial speed ≤2 m/s" in BACK_TRANSITION_ACCEPTANCE and "TAS" not in BACK_TRANSITION_ACCEPTANCE
+    assert "groundspeed" not in BACK_TRANSITION_ACCEPTANCE.lower()
+    assert "20–30 m/s true airspeed" in FORWARD_TRANSITION_ACCEPTANCE
+
+
+def test_back_transition_acceptance_math_uses_inertial_speed_in_wind(tmp_path):
+    """Holding position in a 5 m/s wind passes the speed check; the TAS field is not consulted."""
+    import json
+    from spearhead.sitl import back_transition
+    rows = []
+    for i in range(0, 1301):
+        t = i*.05
+        rows.append({"time_s": t, "hold": False, "release_applied": True, "pwm": [1500, 1500, 1050, 1500, 1500, 1500, 1500, 1500],
+                     "control": {"throttle": 0.}, "state": [0, 0, -50, 0, 0, .2, 0, 0, 0, 0, 0, 0],
+                     "true_airspeed_m_s": 5.})
+    path = tmp_path / "truth.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows))
+    result = back_transition.analyse_back_transition(path, 0., 60., 50., 19)
+    speed_ok = result["final_true_airspeed_m_s"]
+    assert speed_ok == pytest.approx(.2)                       # 3-D inertial magnitude, not the 5 m/s TAS
 
 
 def test_coverage_readout_uses_recorded_surface_bounds_and_velocities():
@@ -357,9 +431,11 @@ def test_transition_extremes_survive_bounded_display_history(tmp_path):
 def test_diagnostic_plots_use_physical_units_and_hide_low_speed_alpha():
     row = truth()
     row['state'][3:6] = [20,0,2]
+    row.update(true_airspeed_m_s=math.hypot(20, 2), alpha_deg=math.degrees(math.atan2(2,20)), beta_deg=0.)
     row['state'][10] = math.radians(-12)
     low = truth(2)
     low['state'][3:6] = [0,0,0]
+    low.update(true_airspeed_m_s=0., alpha_deg=0., beta_deg=0.)
     figures = sitl_figures({'history':[row,low], 'manifest':{'trim_control':{'de':0},
         'control_model':{'assumed_travel_deg':{'elevator':20,'aileron':20,'rudder':20}}}})
     assert figures['Alpha'].data[0].y == pytest.approx([math.degrees(math.atan2(2,20)),None])
@@ -539,3 +615,177 @@ def test_spectator_view_changes_never_reach_the_pilot(tmp_path):
     watched["notifications"].append({"text": "spectator only"})
     own = pilot.snapshot()
     assert own["status"] == "FLYING" and not own["spectating"] and own["notifications"] == []
+
+
+def test_passed_transition_story_and_hover_doublet_never_invent_zero():
+    from spearhead.gui.sitl_page import doublet_result_text, flight_story
+    finished = {"active": False, "status": "PASSED", "run_id": "r"}
+    title, detail, *_ = flight_story({**finished, "report": {"test_kind": "quad_transition", "passed": True}})
+    assert title == "Simulation checks passed" and detail.startswith("unavailable completed") and "0 s" not in detail
+    _, detail, *_ = flight_story({**finished, "report": {"test_kind": "back_transition", "passed": True,
+                                                          "free_duration_s": 60.01, "longest_hover_s": 0.}})
+    assert detail == "60 s completed · 0.0 s met the hover checks."
+    hover = doublet_result_text({"doublet_plan": {"regime": "hover"}, "pulses": [], "peak_rate_deg_s": []})
+    assert "Final altitude offset unavailable" in hover and "Horizontal drift unavailable" in hover
+    assert "Final altitude offset -0.25 m" in doublet_result_text({"doublet_plan": {"regime": "hover"},
+                                                                     "final_altitude_offset_m": -.25})
+
+
+def _models():
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    from spearhead.gui.sitl_page import AIRCRAFT
+    models = {name: aircraft_summary(load_aircraft_config(name, aerodynamics="tail_update_2026_10_07")) for name in AIRCRAFT}
+    # A second selectable configuration, so a change of selection can be exercised.
+    return {**models, "other": {"id": "other", "label": "Other aircraft", "mass_kg": 30., "cg_body_xyz_m": [.1, 0., 0.]}}
+
+
+@pytest.mark.parametrize("manifest", [
+    {"config": {"firmware": "x"}},                       # aircraft key missing
+    {"config": {"firmware": "x"}, "aircraft": {}},       # empty
+    {"config": {"firmware": "x"}, "aircraft": None},     # null
+    {"config": {"firmware": "x"}, "aircraft": "pt15"},   # not metadata
+])
+def test_recording_without_aircraft_metadata_never_inherits_the_selection(manifest):
+    from spearhead.gui.fly_view import hardware_summary, viewer_config
+    from spearhead.gui.sitl_page import aircraft_for_view
+    models = _models()
+    for selected in models:              # choosing another aircraft changes nothing
+        for active in (False, True):
+            data, source = aircraft_for_view({"run_id": "r", "active": active, "manifest": manifest}, models, selected)
+            assert (data, source) == ({}, "unknown")
+    assert hardware_summary(data)["status"] == "insufficient"          # never "match"
+    config = viewer_config(data)
+    assert config["cgKnown"] is False and config["cg"] == [0., 0., 0.]  # neutral geometry, CG not claimed
+
+
+def test_recording_uses_only_its_own_aircraft_metadata():
+    from spearhead.gui.fly_view import hardware_summary, viewer_config
+    from spearhead.gui.sitl_page import aircraft_for_view
+    models = _models()
+    recorded = {**models["pt15"], "label": "PT1.5 as recorded", "cg_body_xyz_m": [.01, 0., .15]}
+    view = {"run_id": "r", "active": False, "manifest": {"aircraft": recorded}}
+    assert all(aircraft_for_view(view, models, name) == (recorded, "recorded") for name in models)
+    # Partial metadata: what is there is used, the rest is reported as not recorded.
+    partial = {"id": "pt15", "label": "PT1.5"}
+    data, source = aircraft_for_view({**view, "manifest": {"aircraft": partial}}, models, "pt15")
+    assert (data, source) == (partial, "recorded")
+    assert hardware_summary(data)["status"] == "insufficient" and viewer_config(data)["cgKnown"] is False
+    lift_only = {**partial, "lift_motor": models["pt15"].get("lift_motor"), "lift_propeller": models["pt15"].get("lift_propeller")}
+    assert hardware_summary(lift_only)["status"] != "match"           # pusher fields missing
+
+
+def test_planning_and_starting_runs_use_the_configured_aircraft():
+    from spearhead.gui.sitl_page import aircraft_for_view
+    models = _models()
+    other = next(name for name in models if name != "pt15")
+    assert aircraft_for_view({"run_id": None}, models, "pt15") == (models["pt15"], "selected")
+    assert aircraft_for_view({"run_id": None, "manifest": {}}, models, other) == (models[other], "selected")
+    # Starting, before the runner writes its manifest: the run's own setup names the aircraft.
+    starting = {"run_id": "r", "active": True, "manifest": None, "flight_setup": {"aircraft": "pt15"}}
+    assert aircraft_for_view(starting, models, other) == (models["pt15"], "planned")
+    assert aircraft_for_view({**starting, "flight_setup": None}, models, "pt15") == (models["pt15"], "planned")
+    # A finished run without any manifest has no hardware to show.
+    assert aircraft_for_view({"run_id": "r", "active": False, "manifest": None}, models, "pt15") == ({}, "unknown")
+
+
+# --- hardware descriptions follow the selected or recorded profile (follow-up to #35) ---
+
+def _summary(name, **options):
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    return aircraft_summary(load_aircraft_config(name, **options))
+
+
+def _historical():
+    """A PT1.5 recording from before the 21 November hardware change."""
+    return {**_summary("pt15"), "label": "PT1.5 KDE + pusher (estimate)", "mass_kg": 21.,
+            "lift_motor": {"model": "KDE5215XF-220", "kv_rpm_per_v": 220}}
+
+
+def test_vehicle_scope_names_the_hardware_of_its_own_metadata():
+    from spearhead.gui.sitl_page import vehicle_scope
+    current = _summary("pt15")
+    assert vehicle_scope(current, vtol=True) == (f"PT1.5 Quad-X · {current['mass_kg']:g} kg · four {current['lift_motor']['model']} "
+                                                 "lift motors · neutral pilot sticks")
+    assert vehicle_scope(_historical(), vtol=True) == "PT1.5 Quad-X · 21 kg · four KDE5215XF-220 lift motors · neutral pilot sticks"
+    assert vehicle_scope(_summary("pt1_as_built"), vtol=True).startswith("PT1 Quad-X · 17.9 kg · four KDE5215XF-220")
+    assert vehicle_scope(current, vtol=False) == "PT1.5 fixed-wing · 22 kg · lift motors off · neutral pilot sticks"
+    assert vehicle_scope(_summary("reference_design"), vtol=False) == "Fixed-wing reference aircraft · neutral pilot sticks"
+
+
+@pytest.mark.parametrize("aircraft,name", [
+    ({}, None), ({"id": "pt15"}, "PT1.5"), ({"label": "Test article"}, "Test article"),
+    ({"id": "pt15", "mass_kg": "21", "lift_motor": "KDE5215XF-220"}, "PT1.5"),      # wrong types
+    ({"id": ["pt15"], "label": 3, "mass_kg": float("nan"), "lift_motor": {"model": None}}, None),
+    ({"id": "pt15", "mass_kg": True, "lift_motor": {}}, "PT1.5"),
+])
+def test_missing_or_malformed_hardware_is_reported_as_not_recorded(aircraft, name):
+    from spearhead.gui.sitl_page import aircraft_name, vehicle_scope
+    current = _summary("pt15")
+    assert aircraft_name(aircraft) == name
+    for vtol in (True, False):
+        text = vehicle_scope(aircraft, vtol=vtol)
+        assert "mass not recorded" in text and current["lift_motor"]["model"] not in text and "22 kg" not in text
+        assert ("Aircraft not recorded" in text) == (name is None)
+        assert ("PT1.5" in text) == (name == "PT1.5")
+    assert "lift motors not recorded" in vehicle_scope(aircraft, vtol=True)
+
+
+def test_hover_hint_names_the_selected_pusher_option():
+    from spearhead.aircraft import pusher_options
+    from spearhead.gui.sitl_page import hover_hint
+    for option in pusher_options("pt15"):
+        summary = _summary("pt15", pusher=option)
+        text = hover_hint(summary)
+        for part in (summary["lift_motor"], summary["pusher_estimate"]["motor"], summary["pusher_estimate"]["propeller"]):
+            assert part["model"] in text
+    assert "no pusher installed" in hover_hint(_summary("pt1_as_built"))
+
+
+def test_recording_without_usable_aircraft_metadata_cannot_break_the_page(tmp_path):
+    from spearhead.gui.fly_view import propulsion_readout, pusher_details
+    from spearhead.recording_analysis import _recording_info
+    for index, aircraft in enumerate((None, "pt15", [], {})):
+        run = tmp_path / str(index)
+        run.mkdir()
+        (run / "manifest.json").write_text(json.dumps({"config": {}, "aircraft": aircraft}))
+        assert sitl_session.recording_label("run", run) == "run · aircraft not recorded"
+        assert _recording_info(run, {})["aircraft"] is None
+        view = {"manifest": {"aircraft": aircraft}, "truth": truth()}
+        propulsion_readout(view)
+        assert pusher_details(view)["output_limit_pct"] is None
+    (tmp_path / "0/manifest.json").write_text("[]")
+    assert sitl_session.recording_label("run", tmp_path / "0") == "run · aircraft not recorded"
+
+
+GOOD_ROTORS = [[.675, .55, -.043], [-.75, .55, -.043], [-.75, -.55, -.043], [.675, -.55, -.043]]
+UNCONFIRMED_ROTORS = [
+    None, [], {}, "rotors", 3, [[]], [["bad"]], [None], [[.675]], [[.675, .55, -.043]], GOOD_ROTORS[:3], GOOD_ROTORS+GOOD_ROTORS[:1],
+    [*GOOD_ROTORS[:3], [.675, -.55]], [*GOOD_ROTORS[:3], ["0.675", -.55, -.043]], [*GOOD_ROTORS[:3], [True, -.55, -.043]],
+    [*GOOD_ROTORS[:3], [float("nan"), -.55, -.043]], [*GOOD_ROTORS[:3], [float("inf"), -.55, -.043]],
+    [*GOOD_ROTORS[:3], [10**400, -.55, -.043]], [*GOOD_ROTORS[:3], [.7, -.55, -.043]],   # valid numbers, unknown geometry
+]
+
+
+def test_malformed_lift_geometry_is_not_legacy_and_cannot_hide_other_recordings(tmp_path):
+    """The label itself and the real recording list, with valid and malformed recordings side by side."""
+    legacy = [[.55, .55, .15], [-.85, .55, .15], [-.85, -.55, .15], [.55, -.55, .15]]
+    cases = {"good": (GOOD_ROTORS, ""), "legacy": (legacy, " · legacy geometry (before 14 Oct)")}
+    cases.update({f"bad-{i}": (rotors, " · lift geometry not confirmed") for i, rotors in enumerate(UNCONFIRMED_ROTORS)})
+    for name, (rotors, _) in cases.items():
+        directory = _finished_recording(tmp_path, name)
+        (directory / "manifest.json").write_text(json.dumps({"aircraft": {"id": "pt15", "lift_positions_body_m": rotors}}))
+    _finished_recording(tmp_path, "absent")   # no rotor stations recorded at all
+    expected = {name: name+suffix for name, (_, suffix) in cases.items()} | {"absent": "absent · lift geometry not confirmed"}
+    assert {name: sitl_session.recording_label(name, tmp_path / name) for name in expected} == expected
+    assert SITLManager(root=tmp_path).completed_runs() == expected
+
+
+def test_no_hardware_model_or_mass_is_written_into_the_page_modules():
+    """Model names and masses belong to the profiles; the 3D reference in fly_view is the one exception."""
+    import re
+    import spearhead.gui as gui
+    fixed = re.compile(r"\bKDE|\bMAD\b|HOBBYWING|Hobbywing|FLUXER|\bAPC\b|\bAMPX\b|\b\d+(?:\.\d+)? kg\b")
+    for name in ("sitl_page.py", "sitl_session.py", "flight_setup.py", "plan_view.py", "analyze_view.py", "analyze_view.js",
+                 "fly_viewer.js", "fly_tables.js", "fly_instruments.js"):
+        lines = (Path(gui.__file__).parent / name).read_text().splitlines()
+        assert [line.strip() for line in lines if fixed.search(line.split("  # ")[0]) and not line.lstrip().startswith(("#", "//"))] == [], name

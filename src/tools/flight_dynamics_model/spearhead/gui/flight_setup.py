@@ -5,12 +5,18 @@ import math
 
 import yaml
 
-from ..aircraft import pusher_options, selected_pusher_option
+from ..aircraft import AIRCRAFT_CONFIGS, pusher_options, selected_pusher_option
 from ..sitl.backend import CONFIG_ROOT
 from ..sitl import failures as failure_model
 
+
+def profile_mass_kg(name):
+    """The mass a bundled profile states; the selector label follows it."""
+    return float(yaml.safe_load((AIRCRAFT_CONFIGS / f"{name}.yaml").read_text())["aircraft"]["mass"])
+
+
 # Flight Deck flies PT1.5 only; the 25 kg reference design stays in Model Lab (old AeroDB and geometry).
-AIRCRAFT = {"pt15": "PT1.5 · 22 kg"}
+AIRCRAFT = {"pt15": f"PT1.5 · {profile_mass_kg('pt15'):g} kg"}
 DOUBLET_LABELS = {"pitch_doublet": "Pitch doublet · elevator ±3°", "roll_doublet": "Roll doublet · aileron ±5°",
                   "yaw_doublet": "Yaw doublet · rudder ±5°", "throttle_doublet": "Throttle doublet · up to ±10 points"}
 HOVER_DOUBLET_LABELS = {"pitch_doublet": "Pitch doublet · attitude ±8°", "roll_doublet": "Roll doublet · attitude ±8°",
@@ -56,7 +62,7 @@ FAILURES = {
     "pusher_out": "Pusher cut",
     "battery_low": "Low battery (awaits BATT parameter approval)",
 }
-# Pusher motor options of the PT1.5 profile (HOBBYWING 5230SL 380KV with the APC 20x12 since 21 November 2026).
+# Pusher motor options of the PT1.5 profile.
 PUSHERS = pusher_options("pt15")
 DEFAULT_PUSHER = selected_pusher_option("pt15")
 # A gust reaches its peak 1.5 s after it starts; same direction as the steady wind.

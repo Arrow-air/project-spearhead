@@ -13,8 +13,10 @@ import numpy as np
 from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .flight import parameters_match
+from .lifecycle import handle_stop_signals, stop_firmware
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
 from .quad import GROUND_HOME, quad_parameters, ground_home_matches
+from .lifecycle import mark_simulation_ended
 from .truth_log import records
 
 
@@ -236,6 +238,7 @@ def run(args):
                             raise TimeoutError("Ground mission did not finish within flight deadline")
                 else:
                     raise TimeoutError("Ground mission wall deadline exceeded")
+            mark_simulation_ended(output, reason="landed", time_s=physics.time, flight_start_s=takeoff_at)
             stop.set(); worker.join(timeout=3)
             if worker.is_alive() or errors:
                 raise RuntimeError("Physics log did not close cleanly")
@@ -244,13 +247,10 @@ def run(args):
             report["error"] = repr(exc); event("failed", error=repr(exc)); set_phase("FAILED")
         finally:
             stop.set()
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try: process.wait(timeout=5)
-                except subprocess.TimeoutExpired: process.kill(); process.wait()
+            shutdown = stop_firmware(process)
             worker.join(timeout=3)
             if link is not None: link.close()
-            report.update(normal_arm=arm_ack, mission_accepted=mission.accepted, firmware_disarmed=disarmed,
+            report.update(firmware_shutdown=shutdown, normal_arm=arm_ack, mission_accepted=mission.accepted, firmware_disarmed=disarmed,
                           observed_parameters=observed, ground_home_confirmed=home_confirmed,
                           flight_start_s=takeoff_at, wall_s=time.monotonic()-started, simulated_s=physics.time,
                           errors=errors, final_mode=telemetry.get("HEARTBEAT",{}).get("custom_mode"))
@@ -270,6 +270,7 @@ def main():
     parser.add_argument("--mavlink-port", type=int, default=16360)
     parser.add_argument("--rc-in-port", type=int, help="Firmware RC input UDP port; set per concurrent flight")
     args = parser.parse_args()
+    handle_stop_signals()
     if not np.isfinite(args.duration) or not 15 <= args.duration <= 600:
         parser.error("Hover dwell must be 15–600 seconds")
     if args.duration != int(args.duration):

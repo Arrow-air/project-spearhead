@@ -114,6 +114,7 @@ docker run --rm -p 8080:8080 -e MAX_FLIGHTS=2 flight-deck
 | `KEEP_RECORDINGS_HOURS` | 168 | Visitor recordings older than this are deleted |
 | `RECORDINGS_MAX_GB` | 5 | Beyond this total, the oldest visitor recordings are deleted |
 | `MIN_FREE_GB` | 2 | No new flight starts while the recordings disk has less free space |
+| `FLIGHT_DECK_ANALYSIS_CACHE_MB` | 48 | Memory for decoded DataFlash messages shared by all Analyze pages of the server process |
 | `FLIGHT_DECK_STORAGE_SECRET` | random per start | Signs the visitor cookie; set it so visitors keep their session across restarts |
 | `SPEARHEAD_JIT` | `required` in the image | Compiled numerical kernels (Numba) are required: if they cannot be prepared the server does not start, and if the startup warm-up fails it refuses flights. `auto` (the default outside the image) falls back to the interpreter; `0` always interprets. See [real-time performance](realtime_performance.md#execution-policy-kernel-cache-and-hosted-use) |
 | `NUMBA_CACHE_DIR` | `/var/cache/spearhead` in the image | Compiled kernels, in a directory per source and dependency version; inside the container, not on the recordings volume |
@@ -152,7 +153,12 @@ The image starts the Flight Deck with `--public`. Compared with a local run:
 - **Compare with aircraft** is hidden and the server never reads a file path or keeps an
   uploaded log;
 - only the Flight Deck page is served (`/`, `/sitl`, `/embed`); the analysis pages share one
-  global session and accept uploads, so they stay local-only;
+  global session and accept uploads, so they stay local-only (Model tools);
+- **Analyze** reads only the visitor's own completed recordings, resolved on the server for
+  every request and CSV download. The first look at a recording builds an index next to it
+  (`analysis/v2/`, a few MB) in a short-lived worker process, one job at a time per server;
+  queries then read it memory-mapped, and decoded DataFlash messages share a bounded cache
+  (`FLIGHT_DECK_ANALYSIS_CACHE_MB`);
 - visitor recordings are deleted by the limits above.
 
 Concurrent flights use separate port blocks (FDM, MAVLink and RC input ports offset by 20 per
