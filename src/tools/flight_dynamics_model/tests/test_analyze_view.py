@@ -100,6 +100,118 @@ def test_export_links_work_only_in_the_browser_that_asked(tmp_path):
     assert owner.get(url).status_code == 404                  # and only once
 
 
+def test_csv_chunks_are_the_encoded_lines_exactly():
+    from spearhead.gui.analyze_view import csv_chunks
+    lines = ["analysis_time_s,signal,unit\n", "0.000000000,ATT.Roll,°\n", "", "1.5,x,µs ü 中\n",
+             "2," + "y" * 300 + "\n", "3,z,m\n"]
+    expected = "".join(lines).encode("utf-8")
+    for size in (1, 7, 64, 1000, 64 * 1024):
+        chunks = list(csv_chunks(iter(lines), size))
+        assert b"".join(chunks) == expected
+        assert all(len(c) >= size for c in chunks[:-1])                      # bounded count of hops
+        assert all(c.decode("utf-8") for c in chunks)                         # no split characters
+    closed = []
+
+    def rows():
+        try:
+            while True:
+                yield "row\n"
+        finally:
+            closed.append(True)
+    chunks = csv_chunks(rows(), 16)
+    assert next(chunks) == b"row\n" * 4
+    chunks.close()
+    assert closed == [True]                                                  # closing reaches the source
+
+
+def test_export_bytes_match_the_rows_for_any_chunk_size(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from spearhead.gui import analyze_view
+    directory, _ = write_recording(tmp_path / "run")
+    ra.build_stage(directory, "dataflash")
+    app = FastAPI()
+    analyze_view._route_registered = False
+    analyze_view.register_export_route(app)
+    client = TestClient(app)
+
+    class Element:
+        def on(self, *args):
+            pass
+    controller = analyze_view.AnalyzeController(Element(), FakeManager(tmp_path), on_view_in_fly=None)
+    run = analyze_view._runs(directory)
+    signals = ["FDM.TAS", "ATT.Roll", "ATT.Pitch"]
+    expected = {"long": "".join(run.csv_lines(signals, 0, 1)).encode(),
+                "wide": "".join(analyze_view.fdm_wide_csv(run, 0, 1)).encode()}
+    for size in (1, 100, analyze_view.EXPORT_CHUNK_BYTES):
+        monkeypatch.setattr(analyze_view, "EXPORT_CHUNK_BYTES", size)
+        for kind, chosen in (("long", signals), ("wide", None)):
+            reply = client.get(controller.query("csv", directory, {"signals": chosen, "a": 0, "b": 1})["url"])
+            assert reply.status_code == 200 and reply.content == expected[kind]
+            assert reply.headers["content-type"] == "text/csv; charset=utf-8"
+    assert analyze_view._open_exports == 0
+
+
+def test_export_body_is_closed_when_the_client_disconnects(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    uvicorn = pytest.importorskip("uvicorn")
+    httpx = pytest.importorskip("httpx")
+    import socket
+    import threading
+    import time
+    from fastapi import FastAPI
+    from spearhead.gui import analyze_view
+    directory, _ = write_recording(tmp_path / "run")
+    ra.build_stage(directory, "dataflash")
+    produced, closed = [], threading.Event()
+
+    def endless(run, a, b):
+        try:
+            while True:
+                produced.append(1)
+                yield "x" * 99 + "\n"
+        finally:
+            closed.set()
+    monkeypatch.setattr(analyze_view, "fdm_wide_csv", endless)
+    app = FastAPI()
+    analyze_view._route_registered = False
+    analyze_view.register_export_route(app)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(.02)
+
+        class Element:
+            def on(self, *args):
+                pass
+        controller = analyze_view.AnalyzeController(Element(), FakeManager(tmp_path), on_view_in_fly=None)
+        url = controller.query("csv", directory, {"signals": None, "a": 0, "b": 1})["url"]
+        with httpx.stream("GET", f"http://127.0.0.1:{port}{url}", timeout=10) as reply:
+            received = 0
+            for chunk in reply.iter_raw():
+                received += len(chunk)
+                if received > 300_000:
+                    break
+        assert closed.wait(10)                                       # the generator was closed
+        count = len(produced)
+        time.sleep(.3)
+        assert len(produced) == count                                # and produces nothing more
+        deadline = time.monotonic() + 5
+        while analyze_view._open_exports and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert analyze_view._open_exports == 0
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
 # ------------------------------------------------------------------------------- browser helpers
 
 def run_js(tmp_path, body):

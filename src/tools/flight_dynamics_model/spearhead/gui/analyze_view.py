@@ -27,6 +27,11 @@ _exports_lock = threading.Lock()
 _route_registered = False
 _runs_cache = OrderedDict()
 _runs_lock = threading.Lock()
+# Bytes per response body chunk. Rows are joined into chunks of at least this size (a single row
+# longer than this is sent whole), so the route makes one thread hop and one socket write per chunk
+# instead of per row; memory per download stays near one chunk.
+EXPORT_CHUNK_BYTES = 64 * 1024
+_open_exports = 0  # export bodies started and not yet closed (tests check cleanup on disconnect)
 # Signals per plot, statistics or export request: the server's limit, published to the page.
 MAX_SIGNALS = 24
 MAX_PER_PLOT = 6
@@ -85,8 +90,33 @@ def register_export_route(app):
     _route_registered = True
     from fastapi import HTTPException
     from fastapi.responses import StreamingResponse
+    from starlette.concurrency import run_in_threadpool
     from starlette.requests import Request
 
+    class ExportResponse(StreamingResponse):
+        """Closes the body when the stream ends for any reason, including a client disconnect."""
+
+        async def stream_response(self, send):
+            try:
+                await super().stream_response(send)
+            finally:
+                await self.body_iterator.aclose()
+
+    async def export_body(chunks):
+        """Produce each chunk in a worker thread (the event loop never runs CSV formatting) and
+        close the generator, releasing its recording, however the response ends."""
+        global _open_exports
+        _open_exports += 1
+        try:
+            while True:
+                chunk = await run_in_threadpool(next, chunks, None)
+                if chunk is None:
+                    return
+                yield chunk
+        finally:
+            # Cancellation waits for a running next() to return, so the generator is idle here.
+            chunks.close()
+            _open_exports -= 1
 
     def analysis_export(token: str, request):
         now = time.monotonic()
@@ -111,9 +141,9 @@ def register_export_route(app):
             raise HTTPException(status_code=410, detail="This recording is no longer available.")
         lines = (run.csv_lines(job["signals"], job["a"], job["b"]) if job["signals"] is not None
                  else fdm_wide_csv(run, job["a"], job["b"]))
-        return StreamingResponse(lines, media_type="text/csv; charset=utf-8",
-                                 headers={"Content-Disposition": f'attachment; filename="{job["filename"]}"',
-                                          "Cache-Control": "no-store"})
+        return ExportResponse(export_body(csv_chunks(lines)), media_type="text/csv; charset=utf-8",
+                              headers={"Content-Disposition": f'attachment; filename="{job["filename"]}"',
+                                       "Cache-Control": "no-store"})
 
     # This module uses postponed annotations; give FastAPI the real types before registering.
     analysis_export.__annotations__ = {"token": str, "request": Request}
@@ -126,6 +156,28 @@ def _browser(request):
         return request.session.get("id")
     except (AssertionError, AttributeError):
         return None
+
+
+def csv_chunks(lines, size=None):
+    """UTF-8 bytes of ``lines`` joined into chunks of at least ``size`` bytes (the last may be
+    shorter). The concatenation equals the encoded lines exactly; whole lines are encoded, so a
+    multi-byte character is never split. Closing the result closes ``lines``."""
+    size = EXPORT_CHUNK_BYTES if size is None else size
+    parts, length = [], 0
+    try:
+        for line in lines:
+            data = line.encode("utf-8")
+            parts.append(data)
+            length += len(data)
+            if length >= size:
+                yield b"".join(parts)
+                parts, length = [], 0
+        if parts:
+            yield b"".join(parts)
+    finally:
+        close = getattr(lines, "close", None)
+        if close is not None:
+            close()
 
 
 def fdm_wide_csv(run, a, b):
