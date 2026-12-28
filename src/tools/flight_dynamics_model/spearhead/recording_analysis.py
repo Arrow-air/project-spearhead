@@ -1296,18 +1296,25 @@ class _IndexQueue:
         ``ahead`` counts only jobs that will run first; it names no recording."""
         with self.cond:
             job = self.jobs.get((directory, stage))
-            if job is None:
-                return None
-            if job is self.running:
-                progress = _read_json(job.progress_path) if job.progress_path else None
-                progress = progress if isinstance(progress, dict) else {"phase": "start", "done": 0, "total": None}
-                return {"state": "running", **progress}
-            key = (job.background, job.order)
-            ahead = sum(1 for j in self.jobs.values() if j is not job and j is not self.running and (j.background, j.order) < key)
-            running = self.running
-            if running is not None and not (running.background and not job.background and running.directory != job.directory):
-                ahead += 1
-            return {"state": "queued", "ahead": ahead}
+            return None if job is None else self._status_of(job)
+
+    def job_status(self, job):
+        """The state of this job: as ``status``, or {"state": "done"} once it has ended."""
+        with self.cond:
+            return {"state": "done"} if job.done.is_set() else self._status_of(job)
+
+    def _status_of(self, job):
+        """Called with ``self.cond`` held."""
+        if job is self.running:
+            progress = _read_json(job.progress_path) if job.progress_path else None
+            progress = progress if isinstance(progress, dict) else {"phase": "start", "done": 0, "total": None}
+            return {"state": "running", **progress}
+        key = (job.background, job.order)
+        ahead = sum(1 for j in self.jobs.values() if j is not job and j is not self.running and (j.background, j.order) < key)
+        running = self.running
+        if running is not None and not (running.background and not job.background and running.directory != job.directory):
+            ahead += 1
+        return {"state": "queued", "ahead": ahead}
 
     def _run(self):
         while True:
@@ -1427,19 +1434,28 @@ def prepare_in_background(directory):
 
 
 
-def ensure_stage(directory, stage, timeout_s=None):
-    """Build ``stage`` for ``directory`` in a worker process (blocking; call from a thread).
-
-    Jobs run one at a time on the server (``_IndexQueue``); pages asking for the same recording
-    share one job. The worker exits afterwards, so its memory returns to the system. Raises
-    AnalysisError with a visitor-safe reason; the worker's own output goes to the server log.
-    ``timeout_s`` bounds this call's wait (default: the queue's per-job limit for each job that can
-    run before this one, plus this one).
-    """
+def request_stage(directory, stage):
+    """Queue ``stage`` for ``directory`` as a visitor's request; returns the job, or None when the
+    stage is already ready. Pages that show progress call this first, so the job exists before
+    they ask for its state (``job_status``)."""
     directory = str(Path(directory).resolve())
     if RunAnalysis.stage_ready(directory, stage):
+        return None
+    return _QUEUE.submit(directory, stage, background=False)
+
+
+def job_status(job):
+    """The measured state of a job from ``request_stage``: queued, running or {"state": "done"}."""
+    return _QUEUE.job_status(job)
+
+
+def wait_stage(job, directory, stage, timeout_s=None):
+    """Wait for a job from ``request_stage`` (blocking; call from a thread). Raises AnalysisError
+    with a visitor-safe reason. ``timeout_s`` bounds the wait (default: the queue's per-job limit for
+    each job that can run before this one, plus this one)."""
+    if job is None:
         return
-    job = _QUEUE.submit(directory, stage, background=False)
+    directory = str(Path(directory).resolve())
     deadline = time.monotonic() + (timeout_s if timeout_s is not None else _QUEUE.timeout_s * (len(_QUEUE.jobs) + 1))
     while not job.done.wait(.5):
         if time.monotonic() > deadline:
@@ -1448,3 +1464,13 @@ def ensure_stage(directory, stage, timeout_s=None):
         raise AnalysisError(_visitor_message(job.error))
     if not RunAnalysis.stage_ready(directory, stage):
         raise AnalysisError("Indexing this recording did not finish.")
+
+
+def ensure_stage(directory, stage, timeout_s=None):
+    """Build ``stage`` for ``directory`` in a worker process (blocking; call from a thread).
+
+    Jobs run one at a time on the server (``_IndexQueue``); pages asking for the same recording
+    share one job. The worker exits afterwards, so its memory returns to the system. Raises
+    AnalysisError with a visitor-safe reason; the worker's own output goes to the server log.
+    """
+    wait_stage(request_stage(directory, stage), directory, stage, timeout_s)

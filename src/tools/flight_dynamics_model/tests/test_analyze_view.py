@@ -243,6 +243,68 @@ def test_the_outcome_is_shown_before_the_index_and_progress_is_measured(tmp_path
     assert len(replies) == 1 and "preparing" not in replies[0][1]
 
 
+def _overview_controller(tmp_path):
+    from spearhead.gui import analyze_view
+    replies = []
+
+    class Element:
+        def on(self, *args):
+            pass
+
+        def run_method(self, name, rid, kind, payload):
+            replies.append((kind, payload))
+
+    class Event:
+        args = {"id": 1, "kind": "overview", "run": "run"}
+    return analyze_view.AnalyzeController(Element(), FakeManager(tmp_path), on_view_in_fly=None), Event(), replies
+
+
+def test_a_late_job_submission_is_never_reported_as_idle(tmp_path, monkeypatch):
+    """Regression: the first state used to be read before the job was queued (it said "idle").
+    Submission is delayed here on purpose; the page must still only ever see queued or running."""
+    import asyncio
+    import time
+    from spearhead.gui import analyze_view
+    directory, _ = write_recording(tmp_path / "run", duration=60)
+    monkeypatch.setattr(ra, "_WORKER_CODE", "import time; time.sleep(.5)\n" + ra._WORKER_CODE)
+    monkeypatch.setattr(analyze_view, "PROGRESS_INTERVAL_S", .05)
+    order = []
+    submit, status = ra._QUEUE.submit, ra.job_status
+
+    def late_submit(*args, **kwargs):
+        time.sleep(.3)                       # what a busy thread pool does to the submission
+        order.append("submit")
+        return submit(*args, **kwargs)
+
+    def recorded_status(job):
+        order.append("status")
+        return status(job)
+    monkeypatch.setattr(ra._QUEUE, "submit", late_submit)
+    monkeypatch.setattr(ra, "job_status", recorded_status)
+    controller, event, replies = _overview_controller(tmp_path)
+    asyncio.run(controller.handle(event))
+    assert order[0] == "submit" and "status" in order
+    preparing = [payload for _, payload in replies if payload.get("preparing")]
+    assert preparing and all(p["status"]["state"] in ("queued", "running") for p in preparing)
+    assert preparing[0]["summary"]["outcome"]["status"] == "passed"
+    assert "preparing" not in replies[-1][1] and replies[-1][1]["samples"] > 0
+
+
+def test_a_job_that_ends_before_its_state_is_read_sends_no_preparation(tmp_path, monkeypatch):
+    import asyncio
+    directory, _ = write_recording(tmp_path / "run", duration=60)
+    request = ra.request_stage
+
+    def already_finished(directory, stage):
+        job = request(directory, stage)
+        ra.wait_stage(job, directory, stage)          # done before the page asks for its state
+        return job
+    monkeypatch.setattr(ra, "request_stage", already_finished)
+    controller, event, replies = _overview_controller(tmp_path)
+    asyncio.run(controller.handle(event))
+    assert len(replies) == 1 and "preparing" not in replies[0][1] and replies[0][1]["samples"] > 0
+
+
 # ------------------------------------------------------------------------------- browser helpers
 
 def run_js(tmp_path, body):

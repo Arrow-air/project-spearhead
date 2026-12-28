@@ -282,20 +282,28 @@ class AnalyzeController:
 
     async def _prepare(self, rid, kind, directory, stage, summary, *, progress):
         """Build ``stage`` (shared with any other request for it), telling the page the measured
-        state while it waits: queued behind other recordings, or the worker's phase and progress."""
-        job = asyncio.create_task(asyncio.to_thread(ra.ensure_stage, directory, stage))
+        state while it waits: queued behind other recordings, or the worker's phase and progress.
+
+        The job is queued before its state is first read, so a page is never told that nothing is
+        happening; a job that has already ended sends no preparation message at all.
+        """
+        job = await asyncio.to_thread(ra.request_stage, directory, stage)
+        if job is None:                                 # became ready meanwhile
+            forget(directory)
+            return
+        waiting = asyncio.create_task(asyncio.to_thread(ra.wait_stage, job, directory, stage))
         last = None
         while True:
             if progress:
-                state = await asyncio.to_thread(ra.index_status, directory, stage)
-                if state != last and state.get("state") != "ready":
+                state = await asyncio.to_thread(ra.job_status, job)   # reads the progress file
+                if state != last and state.get("state") in ("queued", "running"):
                     self.reply(rid, kind, {"preparing": True, "stage": stage, "status": state,
                                            **({"summary": summary} if summary is not None else {})})
                     last = state
-            done, _ = await asyncio.wait({job}, timeout=PROGRESS_INTERVAL_S)
+            done, _ = await asyncio.wait({waiting}, timeout=PROGRESS_INTERVAL_S)
             if done:
                 break
-        job.result()                                    # raises the job's visitor-safe error
+        waiting.result()                                # raises the job's visitor-safe error
         forget(directory)
 
     def query(self, kind, directory, request):
