@@ -1,4 +1,4 @@
-"""Official ArduPlane QuadPlane hover with four independent KDE motors."""
+"""Official ArduPlane QuadPlane hover with four independent lift motors (PT1.5: MAD V8013)."""
 
 import argparse
 from dataclasses import asdict
