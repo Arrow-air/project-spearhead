@@ -279,7 +279,8 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
     params = params if dataset_id is None else select_aerodynamics(params, str(dataset_id))
     if params.pusher_system is not None:
         from .pusher import estimate_pusher
-        params = replace(params, Tmax=estimate_pusher(params.pusher_system, params.battery.voltage_v,
+        voltage = params.battery.voltage_v if params.pusher_voltage_v is None else params.pusher_voltage_v
+        params = replace(params, Tmax=estimate_pusher(params.pusher_system, voltage,
                                                      1, 0, params.rho)["thrust_n"])
     return params
 
@@ -318,6 +319,8 @@ def aircraft_summary(params) -> dict[str, Any]:
         "deflection_database_path": None if params.deflection_database_path is None else str(params.deflection_database_path),
         "control_data": control_data,
         "battery_voltage_v": params.battery.voltage_v,
+        **({"lift_voltages_v": params.lift_voltages_v} if params.lift_voltages_v is not None else {}),
+        **({"pusher_voltage_v": params.pusher_voltage_v} if params.pusher_voltage_v is not None else {}),
         "pusher_installed": params.pusher_installed,
         "pusher_max_thrust_n": params.Tmax,
         "pusher_estimate": None if params.pusher_system is None else {

@@ -142,3 +142,7 @@ class AircraftParams:
     control_deflection_policy: str = "hold"
     # Elevator, aileron, rudder; provisional mechanical limits for extrapolation.
     control_surface_limits_deg: tuple[float, float, float] = (5., 5., 5.)
+    # Independent constant supply for offline pusher studies. No pack sag model.
+    pusher_voltage_v: float | None = None
+    # Optional per-rotor terminal voltages, in the same order as lift commands.
+    lift_voltages_v: tuple[float, ...] | None = None

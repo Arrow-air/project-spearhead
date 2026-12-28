@@ -151,7 +151,8 @@ def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s
     if params.pusher_system is None:
         return {"thrust_n": float(propulsion_model_placeholder(control, params)[0][0])}
     from .pusher import estimate_pusher
-    return estimate_pusher(params.pusher_system, params.battery.voltage_v, control.throttle,
+    voltage = params.battery.voltage_v if params.pusher_voltage_v is None else params.pusher_voltage_v
+    return estimate_pusher(params.pusher_system, voltage, control.throttle,
                            axial_speed_m_s, params.rho)
 
 
@@ -208,7 +209,12 @@ def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarra
     force = np.zeros(3)
     moment = np.zeros(3)
     samples = []
-    rotor_samples = curve.lookup_many(params.battery.voltage_v, commands)
+    if params.lift_voltages_v is None:
+        rotor_samples = curve.lookup_many(params.battery.voltage_v, commands)
+    else:
+        if len(params.lift_voltages_v) != len(commands):
+            raise ValueError("Supply one terminal voltage per lift rotor")
+        rotor_samples = [curve.lookup(v, u) for v, u in zip(params.lift_voltages_v, commands)]
     for position, sign, sample in zip(lift.positions_body_m, lift.reaction_torque_signs, rotor_samples):
         rotor_force = np.array([0.0, 0.0, -sample["thrust_n"]])
         force += rotor_force
@@ -223,7 +229,7 @@ class LiftLoads:
     """Lift rotor loads for one set of motor commands, computed once per physics frame.
 
     The lift model is a static bench curve: thrust, torque and current depend only on
-    the motor commands, the profile's nominal battery voltage and fixed geometry (rotor
+    the motor commands, the frame's fixed supply voltages and fixed geometry (rotor
     positions, CG, torque signs). None of these change within a physics frame, because
     the firmware's commands are held for the whole frame and failures are applied to
     them before the frame starts. So one evaluation serves every RK4 stage, the sensor
@@ -298,6 +304,14 @@ def hover_collective(params: AircraftParams) -> float:
     if lift is None or lift.performance_path is None:
         raise ValueError("Hover collective requires a lift performance curve")
     curve = load_static_performance(lift.performance_path)
+    if params.lift_voltages_v is not None:
+        if len(params.lift_voltages_v) != len(lift.positions_body_m):
+            raise ValueError("Supply one terminal voltage per lift rotor")
+        thrust = [sum(curve.lookup(v, t)["thrust_n"] for v in params.lift_voltages_v)
+                  for t in curve.throttles]
+        if params.mass * params.g > thrust[-1]:
+            raise ValueError("Aircraft weight exceeds the configured static lift capacity")
+        return float(np.interp(params.mass * params.g, thrust, curve.throttles))
     thrust = np.array([curve.lookup(params.battery.voltage_v, t)["thrust_n"] for t in curve.throttles])
     per_rotor_weight = params.mass * params.g / len(lift.positions_body_m)
     if per_rotor_weight > thrust[-1]:
