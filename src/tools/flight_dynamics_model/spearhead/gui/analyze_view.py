@@ -31,6 +31,7 @@ _runs_lock = threading.Lock()
 # longer than this is sent whole), so the route makes one thread hop and one socket write per chunk
 # instead of per row; memory per download stays near one chunk.
 EXPORT_CHUNK_BYTES = 64 * 1024
+PROGRESS_INTERVAL_S = .5            # how often a waiting page is told the index job's state
 _open_exports = 0  # export bodies started and not yet closed (tests check cleanup on disconnect)
 # Signals per plot, statistics or export request: the server's limit, published to the page.
 MAX_SIGNALS = 24
@@ -255,18 +256,13 @@ class AnalyzeController:
             return
         try:
             directory = self.resolve(request.get("run"))
-            if kind in ("overview", "group", "exact", "catalog", "plot", "stats", "csv", "fly"):
-                if not ra.RunAnalysis.stage_ready(directory, "fdm"):
-                    if kind == "overview":
-                        self.reply(rid, kind, {"indexing": True})
-                    await asyncio.to_thread(ra.ensure_stage, directory, "fdm")
-                    forget(directory)
+            if not ra.RunAnalysis.stage_ready(directory, "fdm"):
+                # The report is readable now: the page shows the outcome while the index builds.
+                summary = await asyncio.to_thread(ra.recording_summary, directory) if kind == "overview" else None
+                await self._prepare(rid, kind, directory, "fdm", summary, progress=kind in ("overview", "catalog"))
             # Checked even when no log is present now: a log removed since indexing makes it stale.
             if kind in ("catalog", "plot", "stats", "csv") and not ra.RunAnalysis.stage_ready(directory, "dataflash"):
-                if kind == "catalog":
-                    self.reply(rid, kind, {"indexing": True})
-                await asyncio.to_thread(ra.ensure_stage, directory, "dataflash")
-                forget(directory)
+                await self._prepare(rid, kind, directory, "dataflash", None, progress=kind == "catalog")
             if kind == "fly":
                 message = await self.on_view_in_fly(request.get("run"), directory, _clean_float(request.get("at"), 0.))
                 self.reply(rid, kind, {"message": message})
@@ -283,6 +279,24 @@ class AnalyzeController:
             print(f"Flight Deck analysis request failed ({kind}): {exc!r}", file=sys.stderr, flush=True)
             payload = {"error": "This request could not be completed."}
         self.reply(rid, kind, payload)
+
+    async def _prepare(self, rid, kind, directory, stage, summary, *, progress):
+        """Build ``stage`` (shared with any other request for it), telling the page the measured
+        state while it waits: queued behind other recordings, or the worker's phase and progress."""
+        job = asyncio.create_task(asyncio.to_thread(ra.ensure_stage, directory, stage))
+        last = None
+        while True:
+            if progress:
+                state = await asyncio.to_thread(ra.index_status, directory, stage)
+                if state != last and state.get("state") != "ready":
+                    self.reply(rid, kind, {"preparing": True, "stage": stage, "status": state,
+                                           **({"summary": summary} if summary is not None else {})})
+                    last = state
+            done, _ = await asyncio.wait({job}, timeout=PROGRESS_INTERVAL_S)
+            if done:
+                break
+        job.result()                                    # raises the job's visitor-safe error
+        forget(directory)
 
     def query(self, kind, directory, request):
         try:

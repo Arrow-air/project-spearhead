@@ -656,8 +656,10 @@ def alignment_for(sim, truth, time_info=None, start_s=None):
     out = {"status": "unverified", "reason": None, "candidate_lag_s": None, "applied_lag_s": 0., "attitude_rms_deg": None,
            "channels": {}, "samples": 0, "overlap_s": 0., "method": ALIGN_METHOD}
 
-    def reject(reason):
+    def reject(reason, kind=None):
         out["reason"] = reason
+        if kind is not None:
+            out["reason_kind"] = kind       # lets the page explain an expected limitation
         return out
     if sim is None or "TimeUS" not in sim:
         return reject("no SIM message in this log")
@@ -722,7 +724,8 @@ def alignment_for(sim, truth, time_info=None, start_s=None):
     attitude = [np.interp(ts, tt, truth[k]) - channels[k][keep] for k in ("roll", "pitch")]
     informative = [k for k in info if info[k]["informative"]]
     if not informative:
-        return reject("insufficient excitation: no SIM channel changes enough with the lag to identify it")
+        return reject("insufficient excitation: no SIM channel changes enough with the lag to identify it",
+                      "insufficient_motion")
     picks = sorted(info[k]["lag_s"] for k in informative)
     if picks[-1] - picks[0] > c["agree_steps"] * c["step_s"] + 1e-9:
         return reject("ambiguous: channels disagree on the lag ("

@@ -97,6 +97,44 @@ function linkedToFdm(signals, catalog) {
   // View A in Fly maps A to FDM time; every plotted signal must be on the FDM clock for that.
   return signals.every((n) => (catalog[n] || {}).time_base === "fdm");
 }
+// What the page says while an index is prepared: the server's measured job state, never an
+// estimate. A percentage appears only when the worker reports bytes done of a known total.
+const PHASES = { start: "Preparing flight analysis", truth: "Reading flight recording", telemetry: "Preparing flight plots",
+                 dataflash: "Indexing DataFlash signals" };
+function preparingText(status) {
+  const st = status || {};
+  if (st.state === "queued") {
+    return st.ahead > 0 ? `Waiting for ${st.ahead === 1 ? "another recording" : `${st.ahead} other recordings`} to finish processing…`
+                        : "Preparing flight analysis…";
+  }
+  if (st.state === "running") {
+    const pct = finite(st.done) && finite(st.total) && st.total > 0 ? `  ·  ${Math.min(99, Math.floor(100 * st.done / st.total))}%` : "";
+    return `${PHASES[st.phase] || PHASES.start}${pct}…`;
+  }
+  return "Preparing flight analysis…";
+}
+// The log's integrity note: an incomplete final record is always reported, with its size. The
+// cause is named only when the evidence fits it (a file of whole 4 KiB blocks).
+function logNote(l) {
+  let text = `${l.file}: ${l.records} records`;
+  if (l.truncated) {
+    const t = l.tail || {};
+    text += finite(t.bytes) ? `, last record incomplete (${t.type ? t.type + " " : ""}${t.bytes}${finite(t.length) ? ` of ${t.length}` : ""} bytes, not used)` : ", last record truncated";
+    if (finite(l.bytes) && l.bytes % 4096 === 0) text += ". The file ends on a 4 KiB block: ArduPilot writes this log in 4 KiB blocks, and the unwritten remainder is lost when SITL stops";
+  }
+  if (l.skipped_bytes) text += `, ${l.skipped_bytes} corrupt bytes skipped`;
+  return text;
+}
+function clockNote(a) {
+  if (a.status === "verified") {
+    return `clock verified against FDM truth (lag ${fmt(1000 * a.applied_lag_s, 1)} ms applied, identified by SIM ${Object.entries(a.channels || {}).filter(([, c]) => c.informative).map(([k]) => k).join(", ")}; attitude ${fmt(a.attitude_rms_deg, 4)}° RMS)`;
+  }
+  const after = "Its signals stay on the log's own clock (TimeUS − t0, no lag applied), are not overlaid with FDM or other logs, and View A in Fly is off while they are plotted";
+  if (a.reason_kind === "insufficient_motion") {
+    return `clock kept separate: this flight has too little attitude and position change to measure the lag between the log and FDM time, as expected for steady flight such as a straight-and-level hold. ${after}`;
+  }
+  return `clock NOT verified: ${a.reason || "unverified"}. ${after}`;
+}
 function availablePresets(catalog) {
   return Object.entries(PRESETS).filter(([, panes]) => panes.flat().every((s) => catalog[s])).map(([name]) => name);
 }
@@ -147,6 +185,8 @@ export default {
       else if (kind === "fly") this.status(payload.message || "");
     },
     showError(kind, text) {
+      if (kind === "catalog") { this.s.catalogAsked = false; this.s.catalogPreparing = false; }  // reopening retries
+      if (kind === "overview") this.s.preparing = false;
       if (kind === "overview" || kind === "group") { this.ov.message.hidden = false; this.ov.message.textContent = text; }
       if (kind === "catalog" || kind === "plot" || kind === "stats") { this.ex.message.hidden = false; this.ex.message.textContent = text; }
       this.status(text);
@@ -306,12 +346,21 @@ export default {
     },
     selectRun(run, cursor) {
       this.s = { ...this.s, run, overview: null, groupData: null, exact: null, catalog: null, flat: {}, plots: {}, stats: null,
-                 panes: [[]], sel: 0, cursor: finite(cursor) ? cursor : 0 };
+                 panes: [[]], sel: 0, cursor: finite(cursor) ? cursor : 0, preparing: false, catalogPreparing: false,
+                 catalogAsked: this.s.panel === "explorer" };
       this.ov.message.hidden = this.ex.message.hidden = true;
-      this.ov.metrics.replaceChildren(); this.meta.textContent = "Reading recording…"; this.source.textContent = "";
+      this.clearOverview(); this.meta.textContent = "Reading recording…"; this.source.textContent = "";
       this.status("Reading recording");
       this.ask("overview");
       if (this.s.panel === "explorer") this.ask("catalog");
+    },
+    clearOverview() {
+      // Nothing of the previously selected recording stays on screen next to the new one's outcome.
+      const ov = this.ov;
+      ov.metrics.replaceChildren(); ov.modes.replaceChildren(); ov.checks.replaceChildren(); ov.modeList.replaceChildren();
+      ov.flags.replaceChildren(); ov.origin.textContent = ""; ov.time.textContent = "—";
+      ov.canvas.width = ov.canvas.width;                    // clears the drawing
+      this.ex.plots.replaceChildren(); this.ex.table.replaceChildren(); this.ex.align.textContent = "";
     },
     setPanel(name) {
       this.s.panel = name;
@@ -320,7 +369,10 @@ export default {
       this.ov.box.classList.toggle("fa-hidden", name !== "overview"); this.ex.box.classList.toggle("fa-hidden", name !== "explorer");
       this.csv.textContent = name === "explorer" ? "↓  Export A–B CSV" : "↓  Export CSV";
       // The DataFlash catalog is read only when the Explorer is opened.
-      if (name === "explorer" && this.s.run && !this.s.catalog) { this.ex.message.hidden = false; this.ex.message.textContent = "Indexing DataFlash log…"; this.ask("catalog"); }
+      if (name === "explorer" && this.s.run && !this.s.catalog && !this.s.catalogAsked) {
+        this.ex.message.hidden = false; this.ex.message.textContent = "Preparing flight analysis…";
+        this.s.catalogAsked = true; this.ask("catalog");
+      }
       this.$emit("panel", name);
       this.redraw();
     },
@@ -340,7 +392,9 @@ export default {
 
     // ------------------------------------------------------------------ overview
     onOverview(o) {
-      if (o.indexing) { this.meta.textContent = "Indexing recording… (first look only)"; return; }
+      if (o.preparing) { this.onPreparing(o); return; }
+      if (this.s.preparing) this.status("Analysis ready");
+      this.s.preparing = false;
       this.s.overview = o;
       const [w0, w1] = this.window();
       this.s.cursor = clamp(this.s.cursor, w0, w1);
@@ -361,6 +415,19 @@ export default {
       this.requestGroup();
       if (this.s.panel === "explorer") this.drawExplorer();
     },
+    onPreparing(o) {
+      // The recorded outcome is shown at once; the rest of the Overview follows the index.
+      const text = preparingText(o.status), first = !this.s.preparing;
+      this.s.preparing = true;
+      this.meta.textContent = text;
+      if (o.summary) {
+        const rec = o.summary.recording || {}, out = o.summary.outcome || {};
+        this.source.textContent = `${rec.aircraft || "Aircraft not recorded"}  ·  ${out.label || "—"}`;
+        this.source.dataset.status = out.status || "";
+        if (first) this.renderChecks(out);
+      }
+      if (first || o.status?.state !== "running") this.status(text);       // phase changes, not every percent
+    },
     renderMetrics() {
       const m = this.s.overview.metrics || [];
       this.ov.metrics.replaceChildren(...m.map((x) => {
@@ -375,8 +442,8 @@ export default {
         return d;
       }));
     },
-    renderChecks() {
-      const o = this.s.overview, out = o.outcome || {};
+    renderChecks(outcome) {
+      const out = outcome || this.s.overview.outcome || {};
       const box = this.ov.checks;
       box.replaceChildren(el("h2", "", "Recorded outcome"));
       const badge = el("p", `fa-outcome fa-${out.status}`, out.label || "—"); box.appendChild(badge);
@@ -544,7 +611,15 @@ export default {
 
     // ------------------------------------------------------------------ explorer
     onCatalog(cat) {
-      if (cat.indexing) { this.ex.message.hidden = false; this.ex.message.textContent = "Indexing DataFlash log… (first look only)"; return; }
+      if (cat.preparing) {
+        const text = preparingText(cat.status), first = !this.s.catalogPreparing;
+        this.s.catalogPreparing = true;
+        this.ex.message.hidden = false; this.ex.message.textContent = text;
+        if (first || cat.status?.state !== "running") this.status(text);
+        return;
+      }
+      if (this.s.catalogPreparing) this.status("DataFlash signals ready");
+      this.s.catalogPreparing = false;
       this.ex.message.hidden = true;
       this.s.catalog = cat;
       const flat = {};
@@ -562,9 +637,7 @@ export default {
       for (const l of cat.logs) {
         const a = l.alignment || {};
         if (l.status === "unreadable" || l.status === "unsupported") notes.push(`${l.file}: ${l.status} (${l.error}).`);
-        else notes.push(`${l.file}: ${l.records} records${l.truncated ? ", last record truncated" : ""}${l.skipped_bytes ? `, ${l.skipped_bytes} corrupt bytes skipped` : ""}; clock `
-          + (a.status === "verified" ? `verified against FDM truth (lag ${fmt(1000 * a.applied_lag_s, 1)} ms applied, identified by SIM ${Object.entries(a.channels || {}).filter(([, c]) => c.informative).map(([k]) => k).join(", ")}; attitude ${fmt(a.attitude_rms_deg, 4)}° RMS)`
-            : `NOT verified: ${a.reason || "unverified"}. Its signals stay on the log's own clock (TimeUS − t0, no lag applied), are not overlaid with FDM or other logs, and View A in Fly is off while they are plotted`) + ".");
+        else notes.push(`${logNote(l)}; ${clockNote(a)}.`);
       }
       if (cat.logs.length > 1) notes.push("Several logs: each is shown separately; none is merged or substituted.");
       this.ex.align.textContent = notes.join(" ");
@@ -833,4 +906,5 @@ export default {
   },
 };
 
-export { rangeOf, placeSignal, presetPanes, canOverlay, linkedToFdm, availablePresets, niceTicks, fmt, PRESETS, MAX_SIGNALS };
+export { rangeOf, placeSignal, presetPanes, canOverlay, linkedToFdm, availablePresets, niceTicks, fmt, PRESETS, MAX_SIGNALS,
+         preparingText, logNote, clockNote };

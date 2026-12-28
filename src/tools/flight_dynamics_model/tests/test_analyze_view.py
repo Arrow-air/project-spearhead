@@ -212,6 +212,37 @@ def test_export_body_is_closed_when_the_client_disconnects(tmp_path, monkeypatch
         thread.join(timeout=10)
 
 
+def test_the_outcome_is_shown_before_the_index_and_progress_is_measured(tmp_path, monkeypatch):
+    import asyncio
+    from spearhead.gui import analyze_view
+    directory, _ = write_recording(tmp_path / "run", duration=60)
+    monkeypatch.setattr(ra, "_WORKER_CODE", "import time; time.sleep(1)\n" + ra._WORKER_CODE)
+    monkeypatch.setattr(analyze_view, "PROGRESS_INTERVAL_S", .1)
+    replies = []
+
+    class Element:
+        def on(self, *args):
+            pass
+
+        def run_method(self, name, rid, kind, payload):
+            replies.append((kind, payload))
+    controller = analyze_view.AnalyzeController(Element(), FakeManager(tmp_path), on_view_in_fly=None)
+
+    class Event:
+        args = {"id": 1, "kind": "overview", "run": "run"}
+    asyncio.run(controller.handle(Event()))
+    first, last = replies[0][1], replies[-1][1]
+    assert first["preparing"] and first["summary"]["outcome"]["status"] == "passed"     # at once, from the report
+    assert first["status"]["state"] in ("queued", "running")
+    assert all(r[1].get("preparing") for r in replies[:-1]) and "preparing" not in last
+    assert last["outcome"]["status"] == "passed" and last["samples"] > 0
+    states = [r[1]["status"] for r in replies[:-1]]
+    assert all(s["state"] != "running" or s["total"] is None or 0 <= s["done"] <= s["total"] for s in states)
+    replies.clear()
+    asyncio.run(controller.handle(Event()))                    # cached reopen: no preparation at all
+    assert len(replies) == 1 and "preparing" not in replies[0][1]
+
+
 # ------------------------------------------------------------------------------- browser helpers
 
 def run_js(tmp_path, body):
@@ -255,6 +286,38 @@ console.log(JSON.stringify({aligned: place(verified, ["FDM.Roll", "ATT.Roll", "R
     assert result["presetUnverified"] == [["ATT.DesRoll", "ATT.Roll"], ["FDM.Roll"], ["ATT.DesPitch", "ATT.Pitch"], ["FDM.Pitch"]]
     assert result["linked"] == [True, False]                                    # View A in Fly only on the FDM clock
     assert result["range"] == [-3, 1]
+
+
+def test_preparation_text_reports_only_measured_state(tmp_path):
+    result = run_js(tmp_path, """
+const t = v.preparingText;
+console.log(JSON.stringify([t(null), t({state: "queued", ahead: 0}), t({state: "queued", ahead: 1}), t({state: "queued", ahead: 3}),
+  t({state: "running", phase: "start", done: 0, total: null}), t({state: "running", phase: "truth", done: 50, total: 200}),
+  t({state: "running", phase: "truth", done: 200, total: 200}), t({state: "running", phase: "telemetry", done: 0, total: null}),
+  t({state: "running", phase: "dataflash", done: 1, total: 3}), t({state: "running", phase: "truth", done: 5, total: null})]));
+""")
+    assert result == ["Preparing flight analysis…", "Preparing flight analysis…",
+                      "Waiting for another recording to finish processing…", "Waiting for 3 other recordings to finish processing…",
+                      "Preparing flight analysis…", "Reading flight recording  ·  25%…", "Reading flight recording  ·  99%…",
+                      "Preparing flight plots…", "Indexing DataFlash signals  ·  33%…", "Reading flight recording…"]
+
+
+def test_log_notes_never_hide_an_incomplete_record_or_an_unverified_clock(tmp_path):
+    result = run_js(tmp_path, """
+const sitl = {file: "00000001.BIN", records: 663047, bytes: 4096 * 7000, truncated: true, tail: {type: "XKF1", bytes: 36, length: 56}};
+const other = {...sitl, bytes: 4096 * 7000 + 36};
+const clean = {file: "00000001.BIN", records: 10, bytes: 4096, truncated: false, tail: null};
+console.log(JSON.stringify({sitl: v.logNote(sitl), other: v.logNote(other), clean: v.logNote(clean),
+  legacy: v.logNote({file: "a.BIN", records: 3, truncated: true}),
+  motion: v.clockNote({status: "unverified", reason: "insufficient excitation: x", reason_kind: "insufficient_motion"}),
+  ambiguous: v.clockNote({status: "unverified", reason: "ambiguous: channels disagree"})}));
+""")
+    assert "last record incomplete (XKF1 36 of 56 bytes, not used)" in result["sitl"] and "4 KiB" in result["sitl"]
+    assert "last record incomplete" in result["other"] and "4 KiB" not in result["other"]   # cause named only when it fits
+    assert result["clean"] == "00000001.BIN: 10 records"
+    assert result["legacy"] == "a.BIN: 3 records, last record truncated"
+    assert result["motion"].startswith("clock kept separate: this flight has too little") and "own clock" in result["motion"]
+    assert result["ambiguous"].startswith("clock NOT verified: ambiguous")
 
 
 def test_time_bases_and_unit_classes_never_mix(tmp_path):
