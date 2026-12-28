@@ -757,6 +757,29 @@ def test_recording_without_usable_aircraft_metadata_cannot_break_the_page(tmp_pa
     assert sitl_session.recording_label("run", tmp_path / "0") == "run · aircraft not recorded"
 
 
+GOOD_ROTORS = [[.675, .55, -.043], [-.75, .55, -.043], [-.75, -.55, -.043], [.675, -.55, -.043]]
+UNCONFIRMED_ROTORS = [
+    None, [], {}, "rotors", 3, [[]], [["bad"]], [None], [[.675]], [[.675, .55, -.043]], GOOD_ROTORS[:3], GOOD_ROTORS+GOOD_ROTORS[:1],
+    [*GOOD_ROTORS[:3], [.675, -.55]], [*GOOD_ROTORS[:3], ["0.675", -.55, -.043]], [*GOOD_ROTORS[:3], [True, -.55, -.043]],
+    [*GOOD_ROTORS[:3], [float("nan"), -.55, -.043]], [*GOOD_ROTORS[:3], [float("inf"), -.55, -.043]],
+    [*GOOD_ROTORS[:3], [10**400, -.55, -.043]], [*GOOD_ROTORS[:3], [.7, -.55, -.043]],   # valid numbers, unknown geometry
+]
+
+
+def test_malformed_lift_geometry_is_not_legacy_and_cannot_hide_other_recordings(tmp_path):
+    """The label itself and the real recording list, with valid and malformed recordings side by side."""
+    legacy = [[.55, .55, .15], [-.85, .55, .15], [-.85, -.55, .15], [.55, -.55, .15]]
+    cases = {"good": (GOOD_ROTORS, ""), "legacy": (legacy, " · legacy geometry (before 14 Oct)")}
+    cases.update({f"bad-{i}": (rotors, " · lift geometry not confirmed") for i, rotors in enumerate(UNCONFIRMED_ROTORS)})
+    for name, (rotors, _) in cases.items():
+        directory = _finished_recording(tmp_path, name)
+        (directory / "manifest.json").write_text(json.dumps({"aircraft": {"id": "pt15", "lift_positions_body_m": rotors}}))
+    _finished_recording(tmp_path, "absent")   # no rotor stations recorded at all
+    expected = {name: name+suffix for name, (_, suffix) in cases.items()} | {"absent": "absent · lift geometry not confirmed"}
+    assert {name: sitl_session.recording_label(name, tmp_path / name) for name in expected} == expected
+    assert SITLManager(root=tmp_path).completed_runs() == expected
+
+
 def test_no_hardware_model_or_mass_is_written_into_the_page_modules():
     """Model names and masses belong to the profiles; the 3D reference in fly_view is the one exception."""
     import re

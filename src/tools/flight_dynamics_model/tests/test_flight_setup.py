@@ -282,10 +282,16 @@ def test_invalid_conditions_rejected(changes, message):
 
 def test_recordings_with_old_geometry_are_labelled(tmp_path):
     from spearhead.gui.sitl_session import recording_label
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
     new = tmp_path / "new"; new.mkdir()
-    (new / "manifest.json").write_text(json.dumps({"aircraft": {"id": "pt15", "lift_positions_body_m": [[.675, .55, -.043]]}}))
     old = tmp_path / "old"; old.mkdir()
-    (old / "manifest.json").write_text(json.dumps({"aircraft": {"id": "pt1_as_built"}}))
+    rectangle = [[.55, .55, .15], [-.85, .55, .15], [-.85, -.55, .15], [.55, -.55, .15]]
+    for name in ("pt15", "pt1_as_built"):   # the geometry the bundled profiles fly today
+        summary = json.loads(json.dumps(aircraft_summary(load_aircraft_config(name))))
+        (new / "manifest.json").write_text(json.dumps({"aircraft": summary}))
+        assert recording_label("new", new) == "new"
+        (old / "manifest.json").write_text(json.dumps({"aircraft": {**summary, "lift_positions_body_m": rectangle}}))
+        assert recording_label("old", old) == "old · legacy geometry (before 14 Oct)"
     assert recording_label("new", new) == "new"
     assert recording_label("old", old) == "old · legacy geometry (before 14 Oct)"
     assert recording_label("missing", tmp_path / "none") == "missing"

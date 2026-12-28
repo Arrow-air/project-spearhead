@@ -21,6 +21,7 @@ from ..sitl.ground_control import MODE_NAMES, session_modes
 from ..sitl.lifecycle import SIMULATION_ENDED
 from .ground_status import StatusTexts, firmware_health
 from .flight_setup import FlightSetup
+from .fly_view import body_vector
 
 
 SCENARIOS = {
@@ -593,8 +594,29 @@ def new_run_id():
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
 
 
+# Lift rotor stations (body x, y, z in m; order FR, RR, RL, FL) of the two geometries flown in SITL:
+# the 14 October drawing and the nominal rectangle it replaced.
+DRAWING_LIFT_POSITIONS = ((.675, .55, -.043), (-.75, .55, -.043), (-.75, -.55, -.043), (.675, -.55, -.043))
+LEGACY_LIFT_POSITIONS = ((.55, .55, .15), (-.85, .55, .15), (-.85, -.55, .15), (.55, -.55, .15))
+
+
+def lift_geometry(positions):
+    """``"current"`` or ``"legacy"`` for recorded rotor stations that match one, else ``None``.
+
+    ``None`` covers missing, malformed and unrecognized stations: none of them shows which
+    geometry was flown.
+    """
+    rows = [body_vector(row) for row in positions] if isinstance(positions, (list, tuple)) else []
+    if len(rows) != 4 or None in rows:
+        return None
+    for name, known in (("current", DRAWING_LIFT_POSITIONS), ("legacy", LEGACY_LIFT_POSITIONS)):
+        if all(abs(a-b) < 1e-6 for row, station in zip(rows, known) for a, b in zip(row, station)):
+            return name
+    return None
+
+
 def recording_label(run_id, directory):
-    """Mark recordings made before the 14 October drawing geometry (rotor x +0.675 / -0.750 m)."""
+    """The run id, marked when its aircraft or lift geometry is not the current one or not known."""
     try:
         manifest = json.loads((Path(directory) / "manifest.json").read_text())
     except (OSError, ValueError):
@@ -602,9 +624,7 @@ def recording_label(run_id, directory):
     aircraft = manifest.get("aircraft") if isinstance(manifest, dict) else None
     if not isinstance(aircraft, dict) or not aircraft.get("id"):
         return run_id + " · aircraft not recorded"
-    positions = aircraft.get("lift_positions_body_m")
-    if aircraft.get("id") in ("pt15", "pt1_as_built") and positions and abs(positions[0][0] - .675) < 1e-6:
-        return run_id
     if aircraft.get("id") == "reference_design":
         return run_id + " · reference design"
-    return run_id + " · legacy geometry (before 14 Oct)"
+    geometry = lift_geometry(aircraft.get("lift_positions_body_m"))
+    return run_id + {"current": "", "legacy": " · legacy geometry (before 14 Oct)"}.get(geometry, " · lift geometry not confirmed")

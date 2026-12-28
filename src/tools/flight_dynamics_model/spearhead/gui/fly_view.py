@@ -168,14 +168,22 @@ def ruddervator_deflections(de, dr):
     return de + dr, de - dr
 
 
+def body_vector(value):
+    """``value`` when it is three finite numbers (body x, y, z in metres), else ``None``."""
+    try:
+        valid = isinstance(value, (list, tuple)) and len(value) == 3 and all(_finite(c) for c in value)
+    except OverflowError:   # an integer too large for a float
+        valid = False
+    return value if valid else None
+
+
 def viewer_config(aircraft):
     """Static per-run viewer geometry: CG and camera target in viewer coordinates."""
-    cg = (aircraft or {}).get("cg_body_xyz_m")
-    if not (isinstance(cg, (list, tuple)) and len(cg) == 3 and all(_finite(c) for c in cg)):
-        cg = (0., 0., 0.)
+    recorded_cg = body_vector((aircraft or {}).get("cg_body_xyz_m"))
+    cg = (0., 0., 0.) if recorded_cg is None else recorded_cg
     # Lift reaction torque +1 (about body z, down) spins the rotor about viewer +Y (up).
     return {"cg": [round(c, 4) for c in body_to_viewer(cg)], "target": list(CAMERA_TARGET_GLB),
-            "liftSpin": [1, -1, 1, -1], "cgKnown": "cg_body_xyz_m" in (aircraft or {})}
+            "liftSpin": [1, -1, 1, -1], "cgKnown": recorded_cg is not None}
 
 
 def _text(value, digits, unit=""):

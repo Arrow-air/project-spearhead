@@ -663,3 +663,17 @@ def test_pt15_profile_matches_the_visual_reference_and_loads_its_own_lift_curve(
     for missing in ({}, {"battery_voltage_v": 44.4}, {**summary, "lift_performance_path": None},
                     {**summary, "lift_performance_path": "/old/server/unknown_motor.csv"}):
         assert _lift_curve(missing) == (None, None)
+
+
+@pytest.mark.parametrize("cg", [None, [], [0, 0], [0, 0, 0, 0], "0,0,0", {"x": 0}, 0, ["0", 0, 0], [True, 0, 0], [None, 0, 0],
+                                [math.nan, 0, 0], [0, math.inf, 0], [0, 0, -math.inf], [10**400, 0, 0], [[0], 0, 0]])
+def test_invalid_cg_is_neither_known_nor_drawn(cg):
+    config = viewer_config({"cg_body_xyz_m": cg})
+    assert config["cgKnown"] is False and config["cg"] == viewer_config({})["cg"] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("cg,viewer", [([0, 0, 0], [0, 0, 0]), ([0., 0., 0.], [0, 0, 0]), ((-.04, 0, .065), [0, -.065, .04])])
+def test_valid_cg_is_known_including_the_origin(cg, viewer):
+    config = viewer_config({"cg_body_xyz_m": cg})
+    assert config["cgKnown"] is True and config["cg"] == viewer
+    assert viewer_config({})["cgKnown"] is False and viewer_config(None)["cgKnown"] is False

@@ -23,7 +23,7 @@ from .flight_setup import HOVER_DOUBLET_LABELS
 from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts, settle_view,
                             speed_values)
 from . import plan_view
-from .fly_view import (ENGINEERING_ITEMS, RUDDERVATOR_NOTE, SURFACE_TRAVEL_DEG, engineering_values, fly_sample,
+from .fly_view import (ENGINEERING_ITEMS, RUDDERVATOR_NOTE, SURFACE_TRAVEL_DEG, body_vector, engineering_values, fly_sample,
                        hardware_summary, instrument_sample, instrument_seed, panel_data, panel_stamp, panels_due, viewer_config,
                        viewer_elements)
 
@@ -2122,7 +2122,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 aircraft_readout.text += " · Displaying " + (str(displayed_aircraft.get("label") or aircraft_name(displayed_aircraft) or "aircraft not recorded")
                                                              if aircraft_source == "recorded" else "aircraft not recorded")
             aircraft_readout.text += f" · AeroDB {displayed_aircraft.get('aero_database_version') or 'not recorded'}"
-            cg = displayed_aircraft["cg_body_xyz_m"] if "cg_body_xyz_m" in displayed_aircraft else None
+            cg = body_vector(displayed_aircraft.get("cg_body_xyz_m"))
             if not manifest and forward_choices:
                 cg = [TRANSITION_CG_X[cg_case.value], 0, TRANSITION_CG_Z]
             origin = displayed_aircraft.get("moment_center_body_xyz_m")
