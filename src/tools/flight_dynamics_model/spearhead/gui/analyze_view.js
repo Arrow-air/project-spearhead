@@ -114,13 +114,13 @@ function preparingText(status) {
   return "Preparing flight analysis…";
 }
 // The log's integrity note: an incomplete final record is always reported, with its size. The
-// cause is named only when the evidence fits it (a file of whole 4 KiB blocks).
+// likely cause is mentioned, qualified, only when the evidence fits it (a file of whole 4 KiB blocks).
 function logNote(l) {
   let text = `${l.file}: ${l.records} records`;
   if (l.truncated) {
     const t = l.tail || {};
     text += finite(t.bytes) ? `, last record incomplete (${t.type ? t.type + " " : ""}${t.bytes}${finite(t.length) ? ` of ${t.length}` : ""} bytes, not used)` : ", last record truncated";
-    if (finite(l.bytes) && l.bytes % 4096 === 0) text += ". The file ends on a 4 KiB block: ArduPilot writes this log in 4 KiB blocks, and the unwritten remainder is lost when SITL stops";
+    if (finite(l.bytes) && l.bytes % 4096 === 0) text += ". The file ends on a 4 KiB boundary, consistent with SITL stopping before ArduPilot wrote its last partial 4 KiB block";
   }
   if (l.skipped_bytes) text += `, ${l.skipped_bytes} corrupt bytes skipped`;
   return text;

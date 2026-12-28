@@ -347,11 +347,16 @@ them. Downloads stream in 64 KiB pieces formatted off the server's event loop; n
 memory beyond one piece, and a cancelled download stops reading the recording.
 
 A recording's DataFlash log normally ends with one incomplete record. ArduPilot writes the log in
-4 KiB blocks and keeps the remainder (under 4 KiB; up to about 0.1 s of log data in the runs measured) in memory;
-SITL has no way to write it out when it stops, so it is lost. The Explorer reports the incomplete
-record and its size and never uses it; the file itself is left as recorded. On a hosted server every request is resolved through the visitor's own recordings. The
-index (`analysis/v2/`) is rebuilt whenever a source file is added, removed, renamed, replaced or
-(de)compressed, or an index file is damaged; errors shown on the page never contain server paths.
+4 KiB blocks and keeps the remainder (under 4 KiB; up to about 0.1 s of log data in the runs
+measured) in memory, and SITL has no way to write it out when it stops. The Explorer reports the
+incomplete record, its type and size, and never uses it; the file itself is left as recorded. When
+the file ends on a 4 KiB boundary the note adds that this is consistent with that cause; the
+boundary alone does not prove it, so no other cause is ruled out.
+
+On a hosted server every request is resolved through the visitor's own recordings. The index
+(`analysis/v2/`) is rebuilt whenever a source file is added, removed, renamed, replaced or
+(de)compressed, or an index file is damaged, and its DataFlash part also when it was made by an
+older version of the scanner; errors shown on the page never contain server paths.
 
 ## Model tools
 

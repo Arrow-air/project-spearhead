@@ -374,7 +374,8 @@ console.log(JSON.stringify({sitl: v.logNote(sitl), other: v.logNote(other), clea
   motion: v.clockNote({status: "unverified", reason: "insufficient excitation: x", reason_kind: "insufficient_motion"}),
   ambiguous: v.clockNote({status: "unverified", reason: "ambiguous: channels disagree"})}));
 """)
-    assert "last record incomplete (XKF1 36 of 56 bytes, not used)" in result["sitl"] and "4 KiB" in result["sitl"]
+    assert "last record incomplete (XKF1 36 of 56 bytes, not used)" in result["sitl"]
+    assert "4 KiB boundary, consistent with SITL stopping" in result["sitl"]     # qualified, not asserted
     assert "last record incomplete" in result["other"] and "4 KiB" not in result["other"]   # cause named only when it fits
     assert result["clean"] == "00000001.BIN: 10 records"
     assert result["legacy"] == "a.BIN: 3 records, last record truncated"
