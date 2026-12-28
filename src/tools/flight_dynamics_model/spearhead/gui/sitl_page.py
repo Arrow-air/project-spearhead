@@ -2037,8 +2037,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             speed.min = 0 if hover_setup else 22
             speed.max = 26 if prototype_forward else 30
             duration.min = MIN_DURATION.get(maneuver.value, 15)
-            setup_hint.text = ("Air-start hover · MAD lift · selected pusher motor with the 20×12 propeller estimate." if hover_setup else
-                               "Air-start at six-axis trim · provisional pusher · Spearhead hover awaits MAD performance data.")
+            # Hardware names come from the selected profile, so historical and alternative profiles read correctly.
+            lift_model = (current_models[aircraft.value].get("lift_motor") or {}).get("model")
+            setup_hint.text = (f"Air-start hover · {lift_model or 'profile'} lift · selected pusher motor with the 20×12 propeller estimate." if hover_setup else
+                               "Air-start at six-axis trim · provisional pusher estimate.")
             if prototype_forward:
                 setup_hint.text = "PT1.5 forward air start at computed six-axis trim for the selected speed and simulation CG. ±30° proposed travel; frozen forward parameters. Lift motors remain off; fixed-wing modes are available. Physical CG is unconfirmed."
             if maneuver.value == "interactive":
@@ -2120,7 +2122,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if forward_mode:
                 mode_help.text += " PT1.5 electric pusher is estimated; forward-flight results depend on the simulation CG."
             mass = manifest.get("aircraft", {}).get("mass_kg", 22)
-            mode_scope.text = (f"PT1.5 Quad-X · {mass:g} kg · four MAD lift motors · neutral pilot sticks" if 18 in mode_options else
+            displayed_lift = (displayed_aircraft.get("lift_motor") or {}).get("model")
+            mode_scope.text = (f"PT1.5 Quad-X · {mass:g} kg · four {displayed_lift or 'unrecorded'} lift motors · neutral pilot sticks" if 18 in mode_options else
                                f"PT1.5 fixed-wing · {mass:g} kg · lift motors off · neutral pilot sticks" if displayed_aircraft.get("id") == "pt15" else
                                "Fixed-wing reference aircraft · neutral pilot sticks")
             recorded_mass = displayed_aircraft.get("mass_kg")
