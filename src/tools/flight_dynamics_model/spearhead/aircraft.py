@@ -321,6 +321,8 @@ def aircraft_summary(params) -> dict[str, Any]:
         "battery_voltage_v": params.battery.voltage_v,
         **({"lift_voltages_v": params.lift_voltages_v} if params.lift_voltages_v is not None else {}),
         **({"pusher_voltage_v": params.pusher_voltage_v} if params.pusher_voltage_v is not None else {}),
+        **({"tail_increment": "-2 deg, local CFD increments (tail_incidence.py)"}
+           if params.tail_increment is not None else {}),
         "pusher_installed": params.pusher_installed,
         "pusher_max_thrust_n": params.Tmax,
         "pusher_estimate": None if params.pusher_system is None else {

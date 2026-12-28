@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .aircraft import BatterySpec, LiftSystem, PusherSystem
+from .tail_incidence import TailIncrement
 
 
 def default_aero_database_path() -> Path:
@@ -142,6 +143,8 @@ class AircraftParams:
     control_deflection_policy: str = "hold"
     # Elevator, aileron, rudder; provisional mechanical limits for extrapolation.
     control_surface_limits_deg: tuple[float, float, float] = (5., 5., 5.)
+    # Optional tail-incidence increments at the AeroDB origin (tail_incidence.TailIncrement).
+    tail_increment: TailIncrement | None = None
     # Independent constant supply for offline pusher studies. No pack sag model.
     pusher_voltage_v: float | None = None
     # Optional per-rotor terminal voltages, in the same order as lift commands.
