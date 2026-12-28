@@ -23,7 +23,8 @@ accepts a path from a browser.
 Index validity: ``stamp.json`` records, per stage, the complete set of source files (name, size,
 mtime and ctime in ns, inode) and the size of every artifact. A stage is ready only when both sets
 match exactly, so an added, removed, renamed, replaced (even same-size, same-mtime) or
-(de)compressed source, or a damaged artifact, triggers a rebuild. Builds write into a fresh
+(de)compressed source, or a damaged artifact, triggers a rebuild. The DataFlash stage also records
+``DATAFLASH_SCHEMA``; an index made by an older scanner is rebuilt (that stage only). Builds write into a fresh
 directory and replace the index in one rename; every build has its own id, which keys the caches.
 
 DataFlash units: see ``spearhead.dataflash`` (values in the FMTU base unit, converted once; the
@@ -55,6 +56,11 @@ import numpy as np
 
 # v2: DataFlash values in base units, per-log clock policy with candidate/applied lag, source-set stamps.
 INDEX_VERSION = 2
+# Version of what the DataFlash stage records, checked on its own so that a change there rebuilds
+# only that stage (the FDM stage is kept). An index without it predates schema 2.
+# 2: the scan reports an incomplete final record exactly (also one cut inside its header) and
+#    describes it (``tail``); clock rejections carry ``reason_kind``.
+DATAFLASH_SCHEMA = 2
 INDEX_DIR = Path("analysis") / f"v{INDEX_VERSION}"
 BOUNDARY_S = 5e-10                 # half of the 1 ns interval resolution
 FDM_SOURCES = ("truth.jsonl", "telemetry.jsonl", "report.json", "events.json", "manifest.json")
@@ -516,6 +522,7 @@ def build_dataflash_index(directory):
                 shutil.copy2(current / name, out / name)
         _build_dataflash(directory, out, meta, sources)
         stamp["dataflash"] = sources
+        stamp["dataflash_schema"] = DATAFLASH_SCHEMA
         stamp["dataflash_artifacts"] = _artifact_sizes(out, [f"df{log['number']}_offsets.npy" for log in meta["dataflash"]["logs"]
                                                              if log.get("status") in ("ok", "truncated")])
         _write_json(out / "meta.json", meta)
@@ -928,6 +935,8 @@ class RunAnalysis:
         if not isinstance(stamp, dict) or stamp.get("version") != INDEX_VERSION:
             return False
         needed = ["fdm"] + (["dataflash"] if stage == "dataflash" else [])
+        if stage == "dataflash" and stamp.get("dataflash_schema") != DATAFLASH_SCHEMA:
+            return False                       # made by an older scanner: rebuilt, never reused
         try:
             for name in needed:
                 if name not in stamp or stamp[name] != _source_set(directory, name):

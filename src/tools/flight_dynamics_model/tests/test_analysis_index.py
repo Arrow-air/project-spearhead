@@ -1,6 +1,7 @@
 """Index validity: complete source sets per stage, damaged artifacts, atomic rebuilds, no stale caches."""
 
 import gzip
+import json
 import os
 import shutil
 
@@ -8,6 +9,7 @@ import numpy as np
 import pytest
 
 from analysis_fixtures import write_recording
+from spearhead import dataflash
 from spearhead import recording_analysis as ra
 
 
@@ -308,3 +310,58 @@ def test_worker_progress_is_measured_bytes(tmp_path, monkeypatch):
     assert truth[0]["total"] == (directory / "truth.jsonl").stat().st_size
     assert all(0 <= s["done"] <= s["total"] for s in seen if s["total"] is not None)
     assert json.loads((tmp_path / "progress.json").read_text())["phase"] == "dataflash"
+
+
+# ------------------------------------------------------------------ previous DataFlash schema
+
+def _downgrade_to_schema_1(directory, *, header_cut):
+    """Turn a current index into exactly what the PR #39 scanner (schema 1) published for the same
+    files: no schema mark, no ``tail``, and a log cut inside a record header not marked truncated
+    (that scanner stopped without looking at the last 1-2 bytes). The recorded meta.json size is
+    updated so that only the schema differs; the sources are untouched."""
+    index = directory / ra.INDEX_DIR
+    stamp, meta = (json.loads((index / name).read_text()) for name in ("stamp.json", "meta.json"))
+    del stamp["dataflash_schema"]
+    for log in meta["dataflash"]["logs"]:
+        log.pop("tail", None)
+        if header_cut:
+            log["truncated"], log["status"] = False, "ok"
+    (index / "meta.json").write_text(json.dumps(meta))
+    stamp["fdm_artifacts"]["meta.json"] = (index / "meta.json").stat().st_size
+    (index / "stamp.json").write_text(json.dumps(stamp))
+
+
+@pytest.mark.parametrize("cut, expected", [(2, {"type": None, "bytes": 2, "length": None}), (10, "POS")])
+def test_an_index_from_the_previous_dataflash_schema_is_rebuilt_once(tmp_path, monkeypatch, cut, expected):
+    import subprocess
+    directory, _ = write_recording(tmp_path / "run")
+    log = directory / "logs" / "00000001.BIN"
+    data = log.read_bytes()
+    pos = data.rfind(b"\xa3\x95" + bytes([next(k for k, v in dataflash.scan_log(log)["types"].items() if v["name"] == "POS")]))
+    log.write_bytes(data + data[pos:pos + cut])                 # ends inside a POS record (or its header)
+    original = log.read_bytes()
+    ra.ensure_stage(directory, "dataflash")
+    _downgrade_to_schema_1(directory, header_cut=cut < 3)
+    fdm_inode = (directory / ra.INDEX_DIR / "fdm.npy").stat().st_ino
+    stale = ra.RunAnalysis(directory).catalog()["logs"][0]
+    assert stale.get("tail") is None and stale["truncated"] == (cut >= 3)        # what an old index says
+    assert ra.RunAnalysis.stage_ready(directory, "fdm") and not ra.RunAnalysis.stage_ready(directory, "dataflash")
+
+    ra.ensure_stage(directory, "dataflash")                      # upgraded: the DataFlash stage only
+    entry = ra.RunAnalysis(directory).catalog()["logs"][0]
+    assert entry["truncated"] and entry["status"] == "truncated"
+    if cut < 3:
+        assert entry["tail"] == expected
+    else:
+        assert entry["tail"]["type"] == expected and entry["tail"]["bytes"] == cut
+    assert (directory / ra.INDEX_DIR / "fdm.npy").stat().st_ino == fdm_inode    # FDM stage kept, not rebuilt
+    assert json.loads((directory / ra.INDEX_DIR / "stamp.json").read_text())["dataflash_schema"] == ra.DATAFLASH_SCHEMA
+    assert log.read_bytes() == original                           # the recording is never changed
+    build = ra.RunAnalysis(directory).build_id
+
+    spawned = []
+    real = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: spawned.append(a) or real(*a, **k))
+    ra.ensure_stage(directory, "dataflash")                      # reopening: nothing rebuilt
+    assert spawned == [] and ra.RunAnalysis(directory).build_id == build
+    assert ra.RunAnalysis.stage_ready(directory, "dataflash")
