@@ -365,3 +365,76 @@ def test_an_index_from_the_previous_dataflash_schema_is_rebuilt_once(tmp_path, m
     ra.ensure_stage(directory, "dataflash")                      # reopening: nothing rebuilt
     assert spawned == [] and ra.RunAnalysis(directory).build_id == build
     assert ra.RunAnalysis.stage_ready(directory, "dataflash")
+
+
+# --------------------------------------------------------------------- background priority
+
+def test_priority_is_lowered_when_the_system_allows_it(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(os, "nice", lambda n: calls.append(n) or n)
+    assert ra._lower_priority(10) is True and calls == [10]
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("failure", [PermissionError(1, "Operation not permitted"), "missing"])
+def test_a_refused_priority_change_leaves_indexing_at_normal_priority(tmp_path, monkeypatch, capsys, failure):
+    if failure == "missing":
+        monkeypatch.delattr(os, "nice", raising=False)            # a platform without os.nice
+    else:
+        def refuse(n):
+            raise failure
+        monkeypatch.setattr(os, "nice", refuse)
+    directory, _ = write_recording(tmp_path / "run")
+    result = tmp_path / "result"
+    ra._worker(str(directory), "fdm", str(result), None, "10")    # the worker's own entry point
+    assert result.read_text() == "ok" and ra.RunAnalysis.stage_ready(directory, "fdm")
+    err = capsys.readouterr().err
+    assert err.count(ra.PRIORITY_UNAVAILABLE) == 1 and "normal priority" in err
+
+
+def test_priority_failures_are_not_absorbed_beyond_the_expected_ones(monkeypatch, tmp_path):
+    def broken(n):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(os, "nice", broken)
+    with pytest.raises(RuntimeError):
+        ra._lower_priority(10)
+    # An indexing failure is still reported as one, with priority refused or not.
+    monkeypatch.setattr(os, "nice", lambda n: (_ for _ in ()).throw(PermissionError(1, "denied")))
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    result = tmp_path / "result"
+    ra._worker(str(empty), "fdm", str(result), None, "10")
+    assert result.read_text().startswith("error: ") and "no FDM truth record" in result.read_text()
+
+
+DENY_NICE = ("import os\n"
+             "def _deny(n):\n"
+             "    raise PermissionError(1, 'Operation not permitted')\n"
+             "os.nice = _deny\n")
+
+
+def test_the_queue_stops_asking_for_priority_after_a_refusal(tmp_path, monkeypatch):
+    """Background preparation still completes (and so do requests sharing its job); later workers
+    are started at normal priority instead of failing the same way again."""
+    import subprocess
+    import time
+    monkeypatch.setattr(ra, "_WORKER_CODE", DENY_NICE + ra._WORKER_CODE)
+    monkeypatch.setattr(ra._QUEUE, "priority_unavailable", False)
+    spawned = []
+    real = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: spawned.append(a[0]) or real(*a, **k))
+    first, _ = write_recording(tmp_path / "first")
+    second, _ = write_recording(tmp_path / "second")
+    ra.prepare_in_background(first)
+    job = ra._QUEUE.jobs[(str(first.resolve()), "fdm")]
+    deadline = time.monotonic() + 30
+    while job.process is None and not job.done.is_set() and time.monotonic() < deadline:
+        time.sleep(.01)                                            # the niced worker has started
+    ra.ensure_stage(first, "fdm")                                  # a visitor's request shares that job
+    assert ra.RunAnalysis.stage_ready(first, "fdm") and ra._QUEUE.priority_unavailable
+    ra.prepare_in_background(second)
+    deadline = time.monotonic() + 30
+    while not ra.RunAnalysis.stage_ready(second, "fdm") and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert ra.RunAnalysis.stage_ready(second, "fdm")
+    assert [argv[-1] for argv in spawned] == [str(ra.BACKGROUND_NICENESS), "0"]

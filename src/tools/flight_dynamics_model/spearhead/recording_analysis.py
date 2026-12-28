@@ -1167,6 +1167,25 @@ def build_stage(directory, stage):
 
 # ------------------------------------------------------------------------------ worker process
 
+PRIORITY_UNAVAILABLE = "Flight Deck analysis: CPU priority unavailable"
+
+
+def _lower_priority(niceness):
+    """Lower this process's CPU priority if the system allows it (best effort).
+
+    Some platforms have no ``os.nice`` and some sandboxes refuse it (EPERM). The job then runs at
+    normal priority; one line naming the reason goes to stderr, which the queue reads to stop asking
+    for later jobs. Only those two expected failures are absorbed; the build itself is untouched.
+    """
+    try:
+        os.nice(niceness)
+        return True
+    except (AttributeError, OSError) as exc:
+        print(f"{PRIORITY_UNAVAILABLE} ({type(exc).__name__}: {exc}); indexing at normal priority",
+              file=sys.stderr, flush=True)
+        return False
+
+
 def _worker(directory, stage, result_path, progress_path=None, niceness=0):
     """Worker entry. The result file holds "ok" or a visitor-safe message; details go to stderr
     (the server log), never to the page. ``progress_path`` receives the measured progress (see
@@ -1174,8 +1193,8 @@ def _worker(directory, stage, result_path, progress_path=None, niceness=0):
     import traceback
     global _PROGRESS_PATH
     _PROGRESS_PATH = progress_path
-    if niceness:
-        os.nice(int(niceness))
+    if int(niceness):
+        _lower_priority(int(niceness))
     try:
         build_stage(directory, stage)
         Path(result_path).write_text("ok")
@@ -1238,6 +1257,7 @@ class _IndexQueue:
 
     def __init__(self, timeout_s=600):
         self.timeout_s = timeout_s
+        self.priority_unavailable = False       # set once a worker reports it cannot lower its priority
         self.cond = threading.Condition()
         self.jobs = {}                          # (directory, stage) -> queued or running job
         self.running = None
@@ -1333,7 +1353,8 @@ class _IndexQueue:
                     return
                 job.process = subprocess.Popen(
                     [sys.executable, "-c", _WORKER_CODE, str(Path(__file__).resolve().parent), job.directory, job.stage,
-                     result_path, job.progress_path, str(BACKGROUND_NICENESS if job.background else 0)],
+                     result_path, job.progress_path,
+                     str(BACKGROUND_NICENESS if job.background and not self.priority_unavailable else 0)],
                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             process = job.process
             try:
@@ -1351,6 +1372,8 @@ class _IndexQueue:
                     os.unlink(path)
                 except OSError:
                     pass
+        if PRIORITY_UNAVAILABLE.encode() in stderr:
+            self.priority_unavailable = True    # logged once; later background jobs do not ask again
         if stderr:
             print(f"Flight Deck analysis worker ({job.stage}, {Path(job.directory).name}):\n"
                   + stderr.decode(errors="replace")[-4000:], file=sys.stderr, flush=True)
