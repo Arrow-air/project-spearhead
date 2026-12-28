@@ -643,3 +643,23 @@ def test_narrow_header_keeps_the_views_and_moves_secondary_pages_into_a_menu():
     assert 'aria-label="More pages" aria-haspopup="menu" aria-expanded="false"' in shell
     # The menu holds exactly the secondary routes, which hosted (public) mode does not have.
     assert "if not _public else []" in shell and "for label, target, active in routes:" in shell
+
+
+def test_pt15_profile_matches_the_visual_reference_and_loads_its_own_lift_curve():
+    """The merged #35 hardware: every component matches, and Fly reads thrust from the MAD curve."""
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    from spearhead.gui.fly_view import _lift_curve
+    from spearhead.propulsion import load_static_performance
+    params = load_aircraft_config("pt15")
+    summary = aircraft_summary(params)
+    assert hardware_summary(summary)["status"] == "match"
+    curve, voltage = _lift_curve(summary)
+    direct = load_static_performance(params.lift_system.performance_path)
+    assert voltage == params.battery.voltage_v
+    for throttle in (.3, .5, .8, 1.):
+        assert curve.lookup(voltage, throttle) == direct.lookup(voltage, throttle)
+    old = _lift_curve({**summary, "lift_performance_path": "/old/server/kde5215xf_220_cf215_dp.csv"})[0]
+    assert old.lookup(voltage, .5)["thrust_n"] != curve.lookup(voltage, .5)["thrust_n"]   # a recording keeps its own curve
+    for missing in ({}, {"battery_voltage_v": 44.4}, {**summary, "lift_performance_path": None},
+                    {**summary, "lift_performance_path": "/old/server/unknown_motor.csv"}):
+        assert _lift_curve(missing) == (None, None)

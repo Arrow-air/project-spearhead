@@ -182,6 +182,10 @@ when WebGL 2 or the model is unavailable. The footer states whether the 3D model
 reference hardware matches the hardware the run simulates (motor maker, family and KV, propeller
 diameter and pitch), differs, contradicts itself or is not fully recorded.
 
+Aircraft name, mass, motors and propellers come from the selected profile in Plan and from the
+recording's own manifest in Fly, Engineering and Analyze. A recording keeps the hardware it flew
+with; what it does not state reads "not recorded" and is never filled in from the current profile.
+
 **Flight instruments** beside the aircraft (FDM truth): artificial horizon with roll and pitch,
 true airspeed (the recorded air-relative speed, never groundspeed), altitude, heading and climb
 rate, each with a trend of the last 10 s of received or recorded data (gaps where data are

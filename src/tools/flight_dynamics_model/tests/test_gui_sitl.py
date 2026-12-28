@@ -688,6 +688,59 @@ def test_planning_and_starting_runs_use_the_configured_aircraft():
     assert aircraft_for_view({"run_id": "r", "active": False, "manifest": None}, models, "pt15") == ({}, "unknown")
 
 
+# --- hardware descriptions follow the selected or recorded profile (follow-up to #35) ---
+
+def _summary(name, **options):
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    return aircraft_summary(load_aircraft_config(name, **options))
+
+
+def _historical():
+    """A PT1.5 recording from before the 21 November hardware change."""
+    return {**_summary("pt15"), "label": "PT1.5 KDE + pusher (estimate)", "mass_kg": 21.,
+            "lift_motor": {"model": "KDE5215XF-220", "kv_rpm_per_v": 220}}
+
+
+def test_vehicle_scope_names_the_hardware_of_its_own_metadata():
+    from spearhead.gui.sitl_page import vehicle_scope
+    current = _summary("pt15")
+    assert vehicle_scope(current, vtol=True) == (f"PT1.5 Quad-X · {current['mass_kg']:g} kg · four {current['lift_motor']['model']} "
+                                                 "lift motors · neutral pilot sticks")
+    assert vehicle_scope(_historical(), vtol=True) == "PT1.5 Quad-X · 21 kg · four KDE5215XF-220 lift motors · neutral pilot sticks"
+    assert vehicle_scope(_summary("pt1_as_built"), vtol=True).startswith("PT1 Quad-X · 17.9 kg · four KDE5215XF-220")
+    assert vehicle_scope(current, vtol=False) == "PT1.5 fixed-wing · 22 kg · lift motors off · neutral pilot sticks"
+    assert vehicle_scope(_summary("reference_design"), vtol=False) == "Fixed-wing reference aircraft · neutral pilot sticks"
+
+
+@pytest.mark.parametrize("aircraft,name", [
+    ({}, None), ({"id": "pt15"}, "PT1.5"), ({"label": "Test article"}, "Test article"),
+    ({"id": "pt15", "mass_kg": "21", "lift_motor": "KDE5215XF-220"}, "PT1.5"),      # wrong types
+    ({"id": ["pt15"], "label": 3, "mass_kg": float("nan"), "lift_motor": {"model": None}}, None),
+    ({"id": "pt15", "mass_kg": True, "lift_motor": {}}, "PT1.5"),
+])
+def test_missing_or_malformed_hardware_is_reported_as_not_recorded(aircraft, name):
+    from spearhead.gui.sitl_page import aircraft_name, vehicle_scope
+    current = _summary("pt15")
+    assert aircraft_name(aircraft) == name
+    for vtol in (True, False):
+        text = vehicle_scope(aircraft, vtol=vtol)
+        assert "mass not recorded" in text and current["lift_motor"]["model"] not in text and "22 kg" not in text
+        assert ("Aircraft not recorded" in text) == (name is None)
+        assert ("PT1.5" in text) == (name == "PT1.5")
+    assert "lift motors not recorded" in vehicle_scope(aircraft, vtol=True)
+
+
+def test_hover_hint_names_the_selected_pusher_option():
+    from spearhead.aircraft import pusher_options
+    from spearhead.gui.sitl_page import hover_hint
+    for option in pusher_options("pt15"):
+        summary = _summary("pt15", pusher=option)
+        text = hover_hint(summary)
+        for part in (summary["lift_motor"], summary["pusher_estimate"]["motor"], summary["pusher_estimate"]["propeller"]):
+            assert part["model"] in text
+    assert "no pusher installed" in hover_hint(_summary("pt1_as_built"))
+
+
 def test_recording_without_usable_aircraft_metadata_cannot_break_the_page(tmp_path):
     from spearhead.gui.fly_view import propulsion_readout, pusher_details
     from spearhead.recording_analysis import _recording_info
@@ -702,3 +755,14 @@ def test_recording_without_usable_aircraft_metadata_cannot_break_the_page(tmp_pa
         assert pusher_details(view)["output_limit_pct"] is None
     (tmp_path / "0/manifest.json").write_text("[]")
     assert sitl_session.recording_label("run", tmp_path / "0") == "run · aircraft not recorded"
+
+
+def test_no_hardware_model_or_mass_is_written_into_the_page_modules():
+    """Model names and masses belong to the profiles; the 3D reference in fly_view is the one exception."""
+    import re
+    import spearhead.gui as gui
+    fixed = re.compile(r"\bKDE|\bMAD\b|HOBBYWING|Hobbywing|FLUXER|\bAPC\b|\bAMPX\b|\b\d+(?:\.\d+)? kg\b")
+    for name in ("sitl_page.py", "sitl_session.py", "flight_setup.py", "plan_view.py", "analyze_view.py", "analyze_view.js",
+                 "fly_viewer.js", "fly_tables.js", "fly_instruments.js"):
+        lines = (Path(gui.__file__).parent / name).read_text().splitlines()
+        assert [line.strip() for line in lines if fixed.search(line.split("  # ")[0]) and not line.lstrip().startswith(("#", "//"))] == [], name

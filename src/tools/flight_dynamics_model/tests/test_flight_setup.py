@@ -302,3 +302,9 @@ def test_hover_hold_is_available_at_every_hover_altitude(point, altitude):
 def test_hover_hold_stops_20_m_above_its_start():
     from spearhead.sitl.quad import hover_hold_ceiling
     assert [hover_hold_ceiling(a) for a in (6, 20, 35, 80, 110)] == [40., 40., 55., 100., 120.]
+
+
+def test_aircraft_selector_states_the_profile_mass():
+    from spearhead.aircraft import load_aircraft_config
+    from spearhead.gui.flight_setup import AIRCRAFT
+    assert AIRCRAFT == {"pt15": f"PT1.5 · {load_aircraft_config('pt15').mass:g} kg"}

@@ -208,6 +208,42 @@ def aircraft_for_view(view, current_models, selected):
     return {}, "unknown"
 
 
+AIRCRAFT_NAMES = {"pt15": "PT1.5", "pt1_as_built": "PT1", "reference_design": "Reference"}
+
+
+def aircraft_name(aircraft):
+    """Short name of the aircraft in this metadata, or ``None`` when it does not identify one."""
+    known = AIRCRAFT_NAMES.get(aircraft.get("id")) if isinstance(aircraft.get("id"), str) else None
+    label = aircraft.get("label")
+    return known or (label if isinstance(label, str) and label.strip() else None)
+
+
+def vehicle_scope(aircraft, *, vtol):
+    """One line naming the aircraft of the shown flight, from its own metadata only.
+
+    A missing name, mass or lift motor is reported as not recorded; nothing is assumed.
+    """
+    if not vtol and aircraft.get("id") == "reference_design":
+        return "Fixed-wing reference aircraft · neutral pilot sticks"
+    name, kind = aircraft_name(aircraft), "Quad-X" if vtol else "fixed-wing"
+    mass = aircraft.get("mass_kg")
+    known_mass = not isinstance(mass, bool) and isinstance(mass, (int, float)) and math.isfinite(mass)
+    motor = plan_view.part_model(aircraft.get("lift_motor"))
+    lift = ((f"four {motor} lift motors" if motor else "lift motors not recorded") if vtol else
+            "lift motors off" if aircraft.get("id") == "pt15" else None)
+    return " · ".join(x for x in (f"{name} {kind}" if name else f"Aircraft not recorded · {kind}",
+                                  f"{mass:g} kg" if known_mass else "mass not recorded", lift, "neutral pilot sticks") if x)
+
+
+def hover_hint(summary):
+    """Setup note for an air-start hover: the propulsion of the selected profile and pusher option."""
+    panel = plan_view.aircraft_panel(summary)
+    pusher = panel["pusher"]
+    return (f"Air-start hover · {panel['lift']['motor'] or 'unnamed'} lift · "
+            + ("no pusher installed." if not pusher["installed"] else
+               f"{pusher['motor'] or 'unnamed'} pusher with {pusher['propeller'] or 'an unnamed propeller'} (estimate)."))
+
+
 def session_state(view, *, launching=False, queued=False, spectating=False, seen_active=False):
     """Header label and tone for the session lifecycle.
 
@@ -2037,9 +2073,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             speed.min = 0 if hover_setup else 22
             speed.max = 26 if prototype_forward else 30
             duration.min = MIN_DURATION.get(maneuver.value, 15)
-            # Hardware names come from the selected profile, so historical and alternative profiles read correctly.
-            lift_model = (current_models[aircraft.value].get("lift_motor") or {}).get("model")
-            setup_hint.text = (f"Air-start hover · {lift_model or 'profile'} lift · selected pusher motor with the 20×12 propeller estimate." if hover_setup else
+            setup_hint.text = (hover_hint(plan_model()) if hover_setup else
                                "Air-start at six-axis trim · provisional pusher estimate.")
             if prototype_forward:
                 setup_hint.text = "PT1.5 forward air start at computed six-axis trim for the selected speed and simulation CG. ±30° proposed travel; frozen forward parameters. Lift motors remain off; fixed-wing modes are available. Physical CG is unconfirmed."
@@ -2060,7 +2094,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 setup_hint.text = ("PT1.5 diagnostic · 10 s hover → FBWA → 5 s pusher ramp. "
                                    "CG uses body axes: x forward, y right, z down; source moments at (0,0,0). "
                                    "The base export is numerically restored to its source origin before transfer to CG. Earlier transition passes used the old reference handling. "
-                                   "The default CG is 10 mm forward; z remains a provisional 150 mm below the origin. Corrected-model transition acceptance is recorded separately. Physical CG remains unconfirmed. "
+                                   f"The selected CG is x {1000*TRANSITION_CG_X[cg_case.value]:+g} mm, z {1000*TRANSITION_CG_Z:+g} mm: a target, not a measurement. Corrected-model transition acceptance is recorded separately. Physical CG remains unconfirmed. "
                                    "Frozen parameters; trim is recomputed for the selected CG.")
             if maneuver.value in MIN_DURATION:
                 setup_hint.text += f" This maneuver sequence needs at least {MIN_DURATION[maneuver.value]} s."
@@ -2076,14 +2110,18 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if not isinstance(manifest.get("aircraft", {}), dict):
                 manifest = {**manifest, "aircraft": {}}   # unreadable aircraft metadata is missing metadata
             displayed_aircraft, aircraft_source = aircraft_for_view(view, current_models, aircraft.value)
+            if aircraft_source in ("selected", "planned"):
+                # The profile with the chosen pusher option, not the profile's default one.
+                option = (view.get("flight_setup") or {}).get("pusher") if aircraft_source == "planned" else pusher.value
+                displayed_aircraft = plan_models.get((displayed_aircraft.get("id"), option)) or displayed_aircraft
             firmware_text, model_text = recording_versions(manifest)
-            aircraft_readout.text = f"{firmware_text} · October AeroDB · Provisional simulation"
+            aircraft_readout.text = f"{firmware_text} · Provisional simulation"
             if model_text:
                 aircraft_readout.text += f" · Model {model_text}"
             if manifest:
-                aircraft_readout.text += " · Displaying " + (displayed_aircraft.get("label", "recorded aircraft")
+                aircraft_readout.text += " · Displaying " + (str(displayed_aircraft.get("label") or aircraft_name(displayed_aircraft) or "aircraft not recorded")
                                                              if aircraft_source == "recorded" else "aircraft not recorded")
-            aircraft_readout.text += " · " + displayed_aircraft.get("aero_database_version", "version unknown")
+            aircraft_readout.text += f" · AeroDB {displayed_aircraft.get('aero_database_version') or 'not recorded'}"
             cg = displayed_aircraft["cg_body_xyz_m"] if "cg_body_xyz_m" in displayed_aircraft else None
             if not manifest and forward_choices:
                 cg = [TRANSITION_CG_X[cg_case.value], 0, TRANSITION_CG_Z]
@@ -2120,17 +2158,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             mode_help.text = MODE_HELP.get(mode_select.value, "Choose a flight mode.")
             forward_mode = 18 in mode_options and (mode_select.value in PLANE_MODES or mode_select.value == 25)
             if forward_mode:
-                mode_help.text += " PT1.5 electric pusher is estimated; forward-flight results depend on the simulation CG."
-            mass = manifest.get("aircraft", {}).get("mass_kg", 22)
-            displayed_lift = (displayed_aircraft.get("lift_motor") or {}).get("model")
-            mode_scope.text = (f"PT1.5 Quad-X · {mass:g} kg · four {displayed_lift or 'unrecorded'} lift motors · neutral pilot sticks" if 18 in mode_options else
-                               f"PT1.5 fixed-wing · {mass:g} kg · lift motors off · neutral pilot sticks" if displayed_aircraft.get("id") == "pt15" else
-                               "Fixed-wing reference aircraft · neutral pilot sticks")
-            recorded_mass = displayed_aircraft.get("mass_kg")
-            if isinstance(recorded_mass, bool) or not isinstance(recorded_mass, (int, float)) or not math.isfinite(recorded_mass):
-                # No mass of the current configuration for a run that did not record one.
-                mode_scope.text = mode_scope.text.replace(f" · {mass:g} kg", " · mass not recorded")
-            mode_limits.text = ("PT1.5 pusher: simulation estimate; physical motor and thrust-line placement are not finalized. CG and inertia remain unconfirmed. Servo travel is proposed at ±30°, with uncalibrated linkage. Earlier forward-CG passes used ±20° travel. "
+                mode_help.text += " The electric pusher is estimated; forward-flight results depend on the simulation CG."
+            mode_scope.text = vehicle_scope(displayed_aircraft, vtol=18 in mode_options)
+            mode_limits.text = ("Pusher: simulation estimate, not bench validated. CG and inertia remain unconfirmed. Servo travel is proposed at ±30°, with uncalibrated linkage. Earlier forward-CG passes used ±20° travel. "
                                 "No ground contact or mission upload. AUTOLAND is unavailable for QuadPlane." if 18 in mode_options else
                                 "Air-start simulation: no runway/contact model, mission upload or guided-target entry.")
             if 18 not in mode_options and displayed_aircraft.get("id") == "pt15":
@@ -2201,8 +2231,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             readiness_panel.set_visibility(bool(view.get("run_id") or active) and (bool(activity) or view_mode[0] == "engineering"))
             flight_panel.classes(remove="fd-result-neutral fd-result-success fd-result-error fd-result-warning", add=f"fd-result-{tone}")
             flight_name.text = maneuver.options.get(maneuver.value, "") if isinstance(maneuver.options, dict) else ""
-            aircraft_tag.text = ("Unknown aircraft" if aircraft_source == "unknown" else
-                                 displayed_aircraft.get("label", "PT1.5").split(" ")[0] if displayed_aircraft.get("id") == "pt15" else "Reference")
+            aircraft_tag.text = aircraft_name(displayed_aircraft) or "Unknown aircraft"
             # Own live flights are labelled in the 3D view; the bar names only other scopes.
             display_scope.text = ("WATCHING · READ-ONLY" if spectating else "SAVED RECORDING" if historical
                                   else "" if active else "FLIGHT STATUS")

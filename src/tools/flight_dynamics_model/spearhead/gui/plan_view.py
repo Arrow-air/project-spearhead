@@ -74,7 +74,8 @@ def cg_case(key):
 
 # ------------------------------------------------------------------ aircraft
 
-def _model(part):
+def part_model(part):
+    """The model name of one component, or ``None`` when the metadata does not name it."""
     return part.get("model") if isinstance(part, dict) and isinstance(part.get("model"), str) else None
 
 
@@ -104,12 +105,12 @@ def aircraft_panel(summary):
         "voltage_note": ("Nominal pack voltage of the model. It feeds both the lift curve and the pusher "
                          "estimate; the PT1.5 build carries a separate pusher battery, which the model "
                          "does not represent separately."),
-        "lift": {"count": len(LIFT_MOTORS), "motor": _model(summary.get("lift_motor")),
-                 "esc": _model(summary.get("lift_esc")), "propeller": _model(summary.get("lift_propeller")),
+        "lift": {"count": len(LIFT_MOTORS), "motor": part_model(summary.get("lift_motor")),
+                 "esc": part_model(summary.get("lift_esc")), "propeller": part_model(summary.get("lift_propeller")),
                  "size": _size(summary.get("lift_propeller"))},
         "pusher": {"installed": summary.get("pusher_installed") is not False,
-                   "motor": _model(pusher.get("motor")), "esc": _model(pusher.get("esc")),
-                   "propeller": _model(pusher.get("propeller")), "size": _size(pusher.get("propeller")),
+                   "motor": part_model(pusher.get("motor")), "esc": part_model(pusher.get("esc")),
+                   "propeller": part_model(pusher.get("propeller")), "size": _size(pusher.get("propeller")),
                    "option": pusher.get("option"), "label": pusher.get("label"),
                    "output_limit_pct": round(100*limit, 2) if _finite(limit) else None,
                    "current_limit_a": pusher.get("sustainable_current_a") if _finite(pusher.get("sustainable_current_a")) else None,
