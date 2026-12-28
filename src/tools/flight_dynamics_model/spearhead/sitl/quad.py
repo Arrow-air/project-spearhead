@@ -78,6 +78,13 @@ def ground_home_matches(message):
             and abs(message.get("altitude", 0)-GROUND_HOME[2]*1000) < 10)
 
 
+def hover_hold_ceiling(start_altitude):
+    """Altitude at which the automated hover hold stops as diverged: 20 m above its start,
+    at least 40 m (the original 20 m test's limit) and at most the 120 m of the other
+    hover runs. The acceptance check itself is the 2 m altitude hold."""
+    return min(120., max(40., start_altitude+20.))
+
+
 def analyse_hover(path, initial_altitude, duration):
     # Keep only relevant physics fields; raw sensor records remain on disk.
     rows = []
@@ -172,6 +179,7 @@ def run(args):
     telemetry, observed, events = {}, {}, []
     link = process = None
     armed_at = release_at = None
+    hold_ceiling = hover_hold_ceiling(-manifest["initial_state"][2])
     forward_confirmed_at = None
     version = arm_ack = controls_ready = False
     home_requested = home_confirmed = False
@@ -332,7 +340,7 @@ def run(args):
                         event("release", pwm=list(session.last_frame.pwm), lift_force_n=force.tolist(), lift_moment_nm=moment.tolist())
                     if release_at is not None:
                         x = physics.state.copy()
-                        if np.max(abs(np.rad2deg(x[6:8]))) > (60 if interactive or transition else 20) or not 5 < -x[2] < (120 if interactive or transition or plan else 40):
+                        if np.max(abs(np.rad2deg(x[6:8]))) > (60 if interactive or transition else 20) or not 5 < -x[2] < (120 if interactive or transition or plan else hold_ceiling):
                             raise RuntimeError("QuadPlane diagnostic envelope exceeded (attitude or altitude; ground contact is not modelled)")
                         if transition and np.linalg.norm(x[3:6]) > 30:
                             raise RuntimeError("Transition diagnostic exceeded the 30 m/s test-speed limit")

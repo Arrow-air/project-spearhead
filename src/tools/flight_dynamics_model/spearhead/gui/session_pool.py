@@ -132,6 +132,11 @@ class FlightPool:
         # Plot JSON shared by the pages of each flight; two versions per flight slot.
         from .fast_figure import FigureCache
         self.figure_cache = FigureCache(size=2*max(1, max_flights) + 2)
+        # Flight starts wait (in the queue) while the numerical kernels are prepared,
+        # and are refused if preparation failed; see warm_up_in_background.
+        self.preparing_text = None
+        self.refusal_text = None
+        self.kernels = {"state": "not prepared"}
         self._stop_event = threading.Event()
         self._prune_request = threading.Event()
         self._thread = self._prune_thread = None
@@ -190,6 +195,8 @@ class FlightPool:
         """Start now if a slot is free, otherwise join the queue (QueuedError)."""
         setup.validate()
         with self.lock:
+            if self.refusal_text is not None:
+                raise RuntimeError(self.refusal_text)
             self._release_finished()
             if session.active():
                 raise RuntimeError("A SITL run is already active")
@@ -197,7 +204,7 @@ class FlightPool:
                 session.queued_setup = setup
                 raise QueuedError(self.queue_text(session))
             free = [i for i, owner in enumerate(self.slots) if owner is None]
-            if free and not self.queue:
+            if free and not self.queue and self.preparing_text is None:
                 return self._launch(session, setup, free[0])
             session.queued_setup = setup
             self.queue.append(session.owner)
@@ -214,6 +221,8 @@ class FlightPool:
             return self.queue.index(session.owner)+1 if session.owner in self.queue else None
 
     def queue_text(self, session):
+        if self.preparing_text is not None:
+            return self.preparing_text
         position = self.queue_position(session)
         busy = "The simulator is" if self.max_flights == 1 else f"All {self.max_flights} simulators are"
         return (f"{busy} busy. You are number {position} in the queue; your flight starts "
@@ -239,7 +248,17 @@ class FlightPool:
             self._release_finished()
             self.queue = [o for o in self.queue
                           if o in self.sessions and now-self.sessions[o].last_seen <= self.queue_timeout_s]
-            while self.queue:
+            if self.refusal_text is not None:
+                for owner in self.queue:
+                    queued = self.sessions[owner]
+                    queued.queued_setup = None
+                    report = getattr(queued.manager, "report_error", None)
+                    if report is not None:
+                        report(self.refusal_text)
+                    else:
+                        queued.manager.error = self.refusal_text
+                self.queue = []
+            while self.queue and self.preparing_text is None:
                 free = [i for i, owner in enumerate(self.slots) if owner is None]
                 if not free:
                     break
@@ -432,9 +451,72 @@ class FlightPool:
         except OSError:
             writable = False
         free = shutil.disk_usage(self.root).free if self.root.exists() else None
-        return {"ok": writable, "recordings_writable": writable,
+        return {"ok": writable and self.refusal_text is None, "recordings_writable": writable,
                 "free_gb": None if free is None else round(free/1e9, 1),
-                "running_flights": running, "max_flights": self.max_flights, "queued": queued}
+                "running_flights": running, "max_flights": self.max_flights, "queued": queued,
+                "kernels": dict(self.kernels)}
+
+    # Kernel preparation -------------------------------------------------
+    def warm_up_in_background(self, command, *, env=None, cwd=None, timeout_s=600.0, required=False):
+        """Run ``command`` (python -m spearhead.sitl.warmup) while flight starts wait.
+
+        Visitors who press Start meanwhile join the queue with a "preparing" message;
+        their flights start when it finishes. If it fails and ``required`` is set
+        (SPEARHEAD_JIT=required), flights are refused and /healthz reports not ok, so
+        the server is never presented as working at a fraction of its speed; otherwise
+        flights start anyway (with interpreted kernels if those are what work).
+        """
+        import json
+        import subprocess
+        with self.lock:
+            self.preparing_text = ("The simulator is preparing its numerical models. "
+                                   "Your flight starts automatically in a moment. Keep this page open.")
+            self.kernels = {"state": "preparing", "started": time.time()}
+        log("kernel warm-up started")
+
+        def run():
+            started = self.clock()
+            summary, lines = None, []
+            try:
+                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                           env=env, cwd=cwd)
+                timer = threading.Timer(timeout_s, process.kill)
+                timer.start()
+                try:
+                    for line in process.stdout:
+                        lines.append(line.rstrip())
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        if entry.get("warmup") in ("done", "failed"):
+                            summary = entry
+                    code = process.wait()
+                finally:
+                    timer.cancel()
+            except Exception as exc:  # could not even start the process
+                code, summary = None, {"warmup": "failed", "error": repr(exc)}
+            seconds = round(self.clock()-started, 1)
+            ok = code == 0 and summary is not None and summary.get("ok")
+            state = {"state": "ready" if ok else "failed", "seconds": seconds,
+                     **{key: summary.get(key) for key in ("mode", "reason", "error", "kernels_used", "compiled",
+                                                          "loaded_from_cache", "compiled_in_second_pass")
+                        if summary and key in summary}}
+            with self.lock:
+                self.kernels = state
+                self.preparing_text = None
+                if not ok and required:
+                    self.refusal_text = ("The simulator could not prepare its numerical models and is not "
+                                         "accepting flights. Please try again later.")
+            if ok:
+                log(f"kernel warm-up done in {seconds} s: {state.get('mode')} ({state.get('reason')}), "
+                    f"{state.get('compiled')} compiled, {state.get('loaded_from_cache')} from cache")
+            else:
+                tail = " | ".join(lines[-5:])
+                log(f"kernel warm-up FAILED after {seconds} s (exit {code}): {tail}" +
+                    ("; flights refused (SPEARHEAD_JIT=required)" if required else "; flights allowed"))
+
+        threading.Thread(target=run, name="kernel-warmup", daemon=True).start()
 
     # Views --------------------------------------------------------------
     def spectated(self, session):

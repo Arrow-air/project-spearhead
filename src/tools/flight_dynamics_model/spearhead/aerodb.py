@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
-from ._fastmath import cross3
+from ._fastmath import cross3, clip_scalar
 from ._paths import frozen_lookup, resolved_path
 from .params import AeroDBReference
 
@@ -242,8 +242,8 @@ class AeroDatabase:
         alpha_query = float(alpha_deg)
         beta_query = float(beta_deg)
         if clamp:
-            alpha_query = np.clip(alpha_query, *self.alpha_bounds_deg)
-            beta_query = np.clip(beta_query, *self.beta_bounds_deg)
+            alpha_query = clip_scalar(alpha_query, *self.alpha_bounds_deg)
+            beta_query = clip_scalar(beta_query, *self.beta_bounds_deg)
         if self._fast is not None:
             return self._coefficients_fast(float(alpha_query), float(beta_query), alpha_deg, beta_deg)
         point = np.array([[alpha_query, beta_query]])
@@ -371,6 +371,21 @@ def _load_aerodynamic_database_checked(path, reference):
     return _CACHE[key]
 
 
+def _dimensional_loads(coefficients, qbar, reference, shift_to_cg=True, cg_body_xyz=None):
+    """dimensional_body_force_moment as float lists, with numpy's elementwise arithmetic."""
+    scale = qbar * reference.S
+    force = [scale * coefficients["cfx"], scale * coefficients["cfy"], scale * coefficients["cfz"]]
+    moment = [scale * (reference.b * coefficients["cmx"]), scale * (reference.c * coefficients["cmy"]),
+              scale * (reference.b * coefficients["cmz"])]
+    if shift_to_cg:
+        center = np.asarray(reference.moment_center_body_xyz, dtype=float).tolist()
+        cg = [0.0, 0.0, 0.0] if cg_body_xyz is None else np.asarray(cg_body_xyz, dtype=float).tolist()
+        r0, r1, r2 = (a - b for a, b in zip(center, cg))
+        f0, f1, f2 = force
+        moment = [moment[0] + (r1*f2 - r2*f1), moment[1] + (r2*f0 - r0*f2), moment[2] + (r0*f1 - r1*f0)]
+    return force, moment
+
+
 def dimensional_body_force_moment(
     coefficients: dict[str, float],
     qbar: float,
@@ -385,21 +400,5 @@ def dimensional_body_force_moment(
     M_CG = M_ref + cross(r_ref_to_cg, F_body), where r_ref_to_cg is
     reference.moment_center_body_xyz - cg_body_xyz in body axes.
     """
-    force_b = qbar * reference.S * np.array(
-        [coefficients["cfx"], coefficients["cfy"], coefficients["cfz"]]
-    )
-    moment_b = qbar * reference.S * np.array(
-        [
-            reference.b * coefficients["cmx"],
-            reference.c * coefficients["cmy"],
-            reference.b * coefficients["cmz"],
-        ]
-    )
-
-    if shift_to_cg:
-        if cg_body_xyz is None:
-            cg_body_xyz = np.zeros(3)
-        r_new_to_old = reference.moment_center_body_xyz - np.asarray(cg_body_xyz, dtype=float)
-        moment_b = moment_b + cross3(r_new_to_old, force_b)
-
-    return force_b, moment_b
+    force, moment = _dimensional_loads(coefficients, qbar, reference, shift_to_cg, cg_body_xyz)
+    return np.array(force), np.array(moment)

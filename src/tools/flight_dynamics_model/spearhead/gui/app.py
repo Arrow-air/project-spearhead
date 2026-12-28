@@ -1800,6 +1800,16 @@ def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool 
                                   recordings_max_bytes=None if recordings_max_gb is None else int(1e9*recordings_max_gb),
                                   min_free_bytes=None if min_free_gb is None else int(1e9*min_free_gb))
     create_app()
+    if public and _flight_pool is not None:
+        # Compile (or load) the numerical kernels before the first visitor's flight;
+        # flight starts wait in the queue meanwhile. See spearhead/sitl/warmup.py.
+        import sys
+        from .. import _jit
+        from ..sitl.backend import CONFIG_ROOT
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1",
+               "PYTHONPATH": str(CONFIG_ROOT.parent) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+        _flight_pool.warm_up_in_background([sitl_python or sys.executable, "-m", "spearhead.sitl.warmup"],
+                                           env=env, cwd=CONFIG_ROOT.parent, required=_jit.REQUESTED == "required")
     # CPU-bound helpers (CG card, log comparison) run in worker processes. Forked
     # workers inherit the server's open browser connections, which then never
     # close: a browser reusing one waits forever (a reload or new page hangs).
@@ -1808,7 +1818,6 @@ def run_gui(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, reload: bool 
     run.process_pool_start_method = "spawn"
     options = {}
     if public:
-        import os
         import secrets
         # Signs the browser-id cookie that keeps a visitor's session across reloads.
         options["storage_secret"] = os.environ.get("FLIGHT_DECK_STORAGE_SECRET") or secrets.token_hex(32)

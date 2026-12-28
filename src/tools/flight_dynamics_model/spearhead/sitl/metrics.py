@@ -1,9 +1,8 @@
 """Acceptance metrics from complete hold-free physics records, in degrees."""
 
-import json
-from pathlib import Path
-
 import numpy as np
+
+from .truth_log import free_records
 
 
 STEPS = [(10+18*i, axis, amplitude) for i, (axis, amplitude) in enumerate(
@@ -44,15 +43,32 @@ def step_response(t, values, target, amplitude):
             "passed": settling is not None and settling < 5 and overshoot < 30}
 
 
-def analyse_truth(path, initial, scenario, duration, perturbation=None):
-    rows = [json.loads(line) for line in Path(path).open()]
-    free = [r for r in rows if not r["hold"]]
-    if not free:
+class FreeFlight:
+    """The fields of the hold-free frames that the acceptance metrics use."""
+
+    def __init__(self, path, *, elevator=False):
+        self.time, self.state, self.pwm, self.alpha, self.beta = [], [], [], [], []
+        self.outside_coverage, self.extrapolated, self.elevator = [], [], []
+        for r in free_records(path):
+            self.time.append(r["time_s"])
+            self.state.append(r["state"])
+            self.pwm.append(r["pwm"][:4])
+            self.alpha.append(r["alpha_deg"])
+            self.beta.append(r["beta_deg"])
+            self.outside_coverage.append(r["control_coverage_exceeded"])
+            self.extrapolated.append(bool((r.get("control_coverage") or {}).get("extrapolated_surfaces")))
+            if elevator:
+                self.elevator.append(r["control"]["de"])
+
+
+def analyse_truth(path, initial, scenario, duration, perturbation=None, *, flight=None):
+    free = FreeFlight(path) if flight is None else flight
+    if not free.time:
         raise ValueError("No hold-free physics frames")
-    t = np.array([r["time_s"] for r in free])
+    t = np.array(free.time)
     t -= t[0]
-    state = np.array([r["state"] for r in free])
-    pwm = np.array([r["pwm"][:4] for r in free])
+    state = np.array(free.state)
+    pwm = np.array(free.pwm)
     attitude = np.rad2deg(state[:, 6:8])
     target = np.rad2deg(initial[6:8]) if scenario == "manual" else np.array([0., np.trunc(np.rad2deg(initial[7])*100)/100])
     target_series = np.tile(target, (len(t), 1))
@@ -93,7 +109,7 @@ def analyse_truth(path, initial, scenario, duration, perturbation=None):
     return {"passed": bool(t[-1] >= duration-.05 and max(rms) < .5 and max(run_lengths) < 1
                             and all(step["passed"] for step in steps)
                             and all(value is not None and value < 5 for value in recovery)),
-            "free_flight_s": float(t[-1]), "physics_frames": len(free),
+            "free_flight_s": float(t[-1]), "physics_frames": len(free.time),
             "target_attitude_deg": target.tolist(), "attitude_rms_error_deg": rms.tolist(),
             "attitude_peak_error_deg": np.max(abs(error), axis=0).tolist(),
             "final_state": state[-1].tolist(), "speed_range_m_s": [float(min(speed)), float(max(speed))],
@@ -101,23 +117,22 @@ def analyse_truth(path, initial, scenario, duration, perturbation=None):
             "max_altitude_deviation_m": float(np.max(abs(state[:, 2]-state[0, 2]))),
             "max_altitude_deviation_from_air_start_m": float(np.max(abs(state[:, 2]-initial[2]))),
             "saturation_fraction": float(np.mean(saturated)), "max_saturation_s": max(run_lengths),
-            "alpha_range_deg": [min(r["alpha_deg"] for r in free), max(r["alpha_deg"] for r in free)],
-            "beta_range_deg": [min(r["beta_deg"] for r in free), max(r["beta_deg"] for r in free)],
-            "outside_control_coverage_fraction": float(np.mean([r["control_coverage_exceeded"] for r in free])),
-            "extrapolated_deflection_fraction": float(np.mean([bool((r.get("control_coverage") or {}).get("extrapolated_surfaces")) for r in free])),
+            "alpha_range_deg": [min(free.alpha), max(free.alpha)],
+            "beta_range_deg": [min(free.beta), max(free.beta)],
+            "outside_control_coverage_fraction": float(np.mean(free.outside_coverage)),
+            "extrapolated_deflection_fraction": float(np.mean(free.extrapolated)),
             "disturbance_recovery_s": recovery, "steps": steps}
 
 
 def analyse_elevator_truth(path, initial, trim, duration, *, surface_limit_deg=5.):
     """Separate input-demonstration checks, not nominal FBWA tracking criteria."""
-    report = analyse_truth(path, initial, "manual", duration)
-    rows = [json.loads(line) for line in Path(path).open()]
-    free = [r for r in rows if not r["hold"]]
-    t = np.array([r["time_s"] for r in free])
+    free = FreeFlight(path, elevator=True)  # one pass for both sets of metrics
+    report = analyse_truth(path, initial, "manual", duration, flight=free)
+    t = np.array(free.time)
     t -= t[0]
-    elevator = np.rad2deg([r["control"]["de"] for r in free])
+    elevator = np.rad2deg(free.elevator)
     baseline = float(np.rad2deg(trim.de))
-    pitch = np.rad2deg([r["state"][7] for r in free])
+    pitch = np.rad2deg([s[7] for s in free.state])
     pulses = []
     for start, end, delta in ELEVATOR_PULSES:
         # RC updates at 20 Hz; assess the interior, excluding command latency.

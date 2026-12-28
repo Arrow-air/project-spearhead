@@ -1,0 +1,4 @@
+# Optional: compiles the model's numerical kernels (spearhead/_jit.py) for faster
+# simulation. Pre-built wheels exist for Linux, macOS and Windows; no compiler needed.
+# Without it the same kernels run in the interpreter with identical results.
+numba>=0.61

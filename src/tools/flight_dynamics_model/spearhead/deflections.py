@@ -51,7 +51,7 @@ class DeflectionDatabase:
     case_count: int
 
     def increments_at(self, alpha_deg: float, beta_deg: float, control, *,
-                      deflection_policy="hold", limits_deg=(5., 5., 5.), velocity_m_s=None):
+                      deflection_policy="hold", limits_deg=(5., 5., 5.), velocity_m_s=None, include_coverage=True):
         if deflection_policy not in ("hold", "linear"):
             raise ValueError("Deflection policy must be hold or linear")
         if len(limits_deg) != 3 or not np.isfinite(limits_deg).all() or not all(0 < v <= 45 for v in limits_deg):
@@ -80,6 +80,8 @@ class DeflectionDatabase:
             total += increment
             if outside:
                 held.append(name)
+        if not include_coverage:
+            return dict(zip(BODY_COEFFICIENT_COLUMNS, total.tolist())), None
         beta_held = bool(active) and abs(beta_deg - self.beta_deg) > 1e-9
         return dict(zip(BODY_COEFFICIENT_COLUMNS, total.tolist())), {
             "held_surfaces": held,

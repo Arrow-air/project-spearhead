@@ -133,7 +133,7 @@ class FlightSetup:
         if not minimum <= self.duration_s <= 600:
             raise ValueError(f"This maneuver requires {minimum}–600 seconds of free flight")
         hover = not self.is_forward
-        if not ((3 if ground else 6) <= self.altitude_m <= (30 if ground else 35 if hover and self.maneuver == "hold" else 1000 if not hover else 110)):
+        if not ((3 if ground else 6) <= self.altitude_m <= (30 if ground else 110 if hover else 1000)):
             raise ValueError("Initial altitude is outside this runner's diagnostic envelope")
         if hover and self.speed_m_s != 0:
             raise ValueError("This PT1.5 hover runner starts at zero airspeed; forward starts need a separately validated trim setup")

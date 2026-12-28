@@ -5,6 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .truth_log import free_records
+
 
 TRANSITION_PARAMETER_SET = "first_transition_2026_10_09"
 
@@ -90,22 +92,19 @@ def confirmed_forward_samples(times, telemetry_path, max_age_s=2.):
 
 def analyse_transition(path, release_at, duration, initial_altitude, final_mode, idle_lift_pwm=1185,
                        *, telemetry_path=None):
-    rows = []
-    with Path(path).open() as stream:
-        for line in stream:
-            row = json.loads(line)
-            if not row["hold"]:
-                rows.append(row)
-    if not rows or release_at is None:
+    times, x, pwm, speed = [], [], [], []
+    for r in free_records(path):
+        times.append(r["time_s"]); x.append(r["state"]); pwm.append(r["pwm"])
+        # Air-relative speed when recorded (wind runs); inertial speed for older recordings.
+        speed.append(r["true_airspeed_m_s"] if r.get("true_airspeed_m_s") is not None else float(np.linalg.norm(r["state"][3:6])))
+    if not times or release_at is None:
         return {"passed": False, "transition_completed": False,
                 "reason": "No released physics frames"}
-    times = np.array([r["time_s"] for r in rows])
+    times = np.array(times)
     t = times - release_at
-    x = np.array([r["state"] for r in rows])
-    pwm = np.array([r["pwm"] for r in rows])
-    # Air-relative speed when recorded (wind runs); inertial speed for older recordings.
-    speed = np.array([r["true_airspeed_m_s"] if r.get("true_airspeed_m_s") is not None else float(np.linalg.norm(r["state"][3:6]))
-                      for r in rows])
+    x = np.array(x)
+    pwm = np.array(pwm)
+    speed = np.array(speed)
     altitude = -x[:, 2]
     tilt = np.rad2deg(x[:, 6:8])
     confirmed, evidence = confirmed_forward_samples(

@@ -115,6 +115,13 @@ docker run --rm -p 8080:8080 -e MAX_FLIGHTS=2 flight-deck
 | `RECORDINGS_MAX_GB` | 5 | Beyond this total, the oldest visitor recordings are deleted |
 | `MIN_FREE_GB` | 2 | No new flight starts while the recordings disk has less free space |
 | `FLIGHT_DECK_STORAGE_SECRET` | random per start | Signs the visitor cookie; set it so visitors keep their session across restarts |
+| `SPEARHEAD_JIT` | `required` in the image | Compiled numerical kernels (Numba) are required: if they cannot be prepared the server does not start, and if the startup warm-up fails it refuses flights. `auto` (the default outside the image) falls back to the interpreter; `0` always interprets. See [real-time performance](realtime_performance.md#execution-policy-kernel-cache-and-hosted-use) |
+| `NUMBA_CACHE_DIR` | `/var/cache/spearhead` in the image | Compiled kernels, in a directory per source and dependency version; inside the container, not on the recordings volume |
+
+At startup the server compiles the kernels for the host CPU in the background (about 10 s
+with an empty cache, a few seconds after a restart); flights started meanwhile wait in the
+queue and `/healthz` reports the state under `kernels`. Before deploying a new image,
+validate it as described in [Validating a hosted image](preview_validation.md).
 
 `MAX_FLIGHT_MINUTES`, `KEEP_RECORDINGS_HOURS`, `RECORDINGS_MAX_GB` and `MIN_FREE_GB` take a
 positive number or `off`; zero, negative and non-numeric values stop the server at start. The

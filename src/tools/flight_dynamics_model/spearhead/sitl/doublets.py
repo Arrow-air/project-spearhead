@@ -1,9 +1,10 @@
 """Finite physical-input doublets, with firmware-controlled recovery."""
 
-import json
 from pathlib import Path
 
 import numpy as np
+
+from .truth_log import free_records
 
 DOUBLETS = {
     "pitch_doublet": {"surface": "de", "channel": "elevator", "axis": 1, "amplitude": 3., "pulse_s": .75, "unit": "deg"},
@@ -43,13 +44,15 @@ def doublet_mode(plan, elapsed):
 
 def analyse_doublet(path, initial, plan, duration, release_at, *, telemetry_path=None):
     from .transition import confirmed_mode_samples
-    rows = [json.loads(line) for line in Path(path).open() if line.strip()]
-    rows = [row for row in rows if not row["hold"]]
-    if not rows or release_at is None:
+    times, states, actual, outside = [], [], [], []
+    for r in free_records(path, skip_blank_lines=True):
+        times.append(r["time_s"]); states.append(r["state"])
+        actual.append(r["control"][plan["surface"]]); outside.append(r.get("control_coverage_exceeded", False))
+    if not times or release_at is None:
         return {"passed": False, "test_kind": "control_doublet", "reason": "No free-flight doublet data", "doublet_plan": plan}
-    times = np.array([r["time_s"] for r in rows]); t = times-release_at
-    states = np.array([r["state"] for r in rows])
-    actual = np.array([r["control"][plan["surface"]] for r in rows])
+    times = np.array(times); t = times-release_at
+    states = np.array(states)
+    actual = np.array(actual)
     if plan["unit"] == "deg":
         actual = np.rad2deg(actual)
     delta = actual-plan["trim_value"]
@@ -80,5 +83,5 @@ def analyse_doublet(path, initial, plan, duration, release_at, *, telemetry_path
             "peak_attitude_change_deg": np.max(abs(attitude), axis=0).tolist(),
             "peak_rate_deg_s": np.max(abs(rates), axis=0).tolist(), "speed_range_m_s": [float(speed.min()), float(speed.max())],
             "max_altitude_deviation_m": float(np.max(abs(-states[:, 2]+initial[2]))), "returned_near_trim": recovery,
-            "outside_control_coverage_fraction": float(np.mean([r.get("control_coverage_exceeded", False) for r in rows])),
+            "outside_control_coverage_fraction": float(np.mean(outside)),
             "interpretation": "Input experiment checks; recovery is reported separately. Yaw heading need not return. MANUAL excitation followed by frozen FBWA recovery."}

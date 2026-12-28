@@ -6,7 +6,8 @@ from scipy.optimize import least_squares
 
 from ..controls import Control
 from ..dynamics import dynamics
-from ..force_moment import compute_force_moment_breakdown
+from ..force_moment import compute_force_moment_breakdown, force_moment_totals
+from ..propulsion import LiftLoads
 from ..rotations import euler_body_to_ned
 from . import SITL_HOME, ardupilot_isa_density
 
@@ -62,13 +63,14 @@ def full_trim(params, speed=28., altitude=100.):
     raise ValueError("No full six-axis trim within configured surface travel and common measured alpha range")
 
 
-def sensor_state(t, x, params, control, *, hold=False, ground=None, battery=None, wind_ned=None):
+def sensor_state(t, x, params, control, *, hold=False, ground=None, battery=None, wind_ned=None, lift_loads=None):
     rotation = euler_body_to_ned(*x[6:9])
     if hold:
         accel = -rotation.T @ np.array([0., 0., params.g])
     else:
-        loads = compute_force_moment_breakdown(t, x, params, control, wind_ned=wind_ned)
-        accel = (loads["total"]["force_b"] - loads["gravity"]["force_b"]) / params.mass
+        force, _, gravity = force_moment_totals(t, x, params, control, wind_ned=wind_ned, lift_loads=lift_loads,
+                                                rotation=rotation)
+        accel = np.array([(f - g) / params.mass for f, g in zip(force, gravity)])
         if ground is not None:
             accel += ground.loads(x)[0] / params.mass
     sample = {"timestamp": t, "imu": {"gyro": x[9:12].tolist(), "accel_body": accel.tolist()},
@@ -116,19 +118,37 @@ class Physics:
         # Wind starts at release so the stationary pitot calibration sees still air.
         self.wind = None if wind is None or wind.calm else wind
         self.release_time = None
+        self._last_lift = None
 
     def wind_ned(self, t):
         if self.wind is None or self.release_time is None:
             return None
         return self.wind.ned(t - self.release_time)
 
-    def derivative(self, t, x, control):
-        result = dynamics(t, x, self.params, control, wind_ned=self.wind_ned(t))
+    def derivative(self, t, x, control, lift_loads=None):
+        result = dynamics(t, x, self.params, control, wind_ned=self.wind_ned(t), lift_loads=lift_loads)
         if self.ground is not None:
             force, moment, _ = self.ground.loads(x)
             result[3:6] += force/self.params.mass
             result[9:12] += np.linalg.solve(self.params.inertia, moment)
         return result
+
+    def _frame_lift_loads(self, control):
+        """LiftLoads for this frame, or the previous frame's if its inputs were bit-identical.
+
+        Lift loads are a pure function of the lift commands and the parameters, so equal
+        inputs give the same result; in forward flight the commands stay at zero for
+        thousands of frames. The key holds the exact bits (float.hex keeps -0.0 apart from
+        0.0) and the parameter object itself; the cache belongs to this flight only.
+        """
+        motors = control.lift_motor_throttles
+        key = (float(control.lift_throttle).hex(), None if motors is None else tuple(float(v).hex() for v in motors))
+        last = self._last_lift
+        if last is not None and last[0] is self.params and last[1] == key:
+            return last[2]
+        loads = LiftLoads.evaluate(control, self.params)
+        self._last_lift = (self.params, key, loads)
+        return loads
 
     def advance(self, dt, control):
         if not math.isfinite(dt) or not 0 < dt <= 1:
@@ -140,6 +160,10 @@ class Physics:
             spinning = control.lift_throttle > 0 or any(v > 0 for v in (control.lift_motor_throttles or ()))
             if self.ground is None or spinning:
                 self.release_time = self.time
+        # The firmware's commands are held for the whole frame, so the lift rotor loads
+        # are evaluated once and reused by every RK4 stage, the sensor loads and the
+        # battery current (see LiftLoads for why, and what would invalidate it).
+        lift = None if self.hold and self.battery is None else self._frame_lift_loads(control)
         if self.hold:
             x[:3] += (euler_body_to_ned(*x[6:9]) @ x[3:6]) * dt
         else:
@@ -147,10 +171,10 @@ class Physics:
             h = dt / n
             for i in range(n):
                 t = self.time + i*h
-                k1 = self.derivative(t, x, control)
-                k2 = self.derivative(t+h/2, x+h*k1/2, control)
-                k3 = self.derivative(t+h/2, x+h*k2/2, control)
-                k4 = self.derivative(t+h, x+h*k3, control)
+                k1 = self.derivative(t, x, control, lift)
+                k2 = self.derivative(t+h/2, x+h*k1/2, control, lift)
+                k3 = self.derivative(t+h/2, x+h*k2/2, control, lift)
+                k4 = self.derivative(t+h, x+h*k3, control, lift)
                 x += h*(k1+2*k2+2*k3+k4)/6
                 if not np.isfinite(x).all() or abs(x[7]) >= math.radians(85) or x[2] >= (0 if self.ground is None else .05):
                     raise ValueError("Physics diverged, reached ground, or approached Euler singularity")
@@ -158,8 +182,8 @@ class Physics:
         reading = None
         if self.battery is not None:
             # Lift commands are held over the frame, so the frame current is constant.
-            current = self.battery.pack_current(control, self.params)
+            current = self.battery.pack_current(control, self.params, lift)
             self.battery.consume(current, dt)
             reading = self.battery.reading(current)
         return sensor_state(self.time, x, self.params, control, hold=self.hold, ground=self.ground,
-                            battery=reading, wind_ned=self.wind_ned(self.time))
+                            battery=reading, wind_ned=self.wind_ned(self.time), lift_loads=lift)

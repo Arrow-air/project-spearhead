@@ -69,6 +69,11 @@ On the first run the script:
    builds the SITL executable and checks its identity (`.sitl/arduplane-4.7.3`);
 3. starts the Flight Deck on the first free port from 8080 and prints the address.
 
+Optional, for faster simulation: `.sitl/venv/bin/python -m pip install -r requirements-jit.txt`
+installs Numba (pre-built wheels, no compiler needed), which compiles the model's numerical
+kernels; results are identical with and without it (see
+[Real-time performance](realtime_performance.md)). On Windows use the same command inside WSL2.
+
 Open the printed address, normally **http://127.0.0.1:8080/**, in a browser. On Windows, open it
 in a Windows browser; WSL2 forwards `localhost` to Ubuntu.
 
