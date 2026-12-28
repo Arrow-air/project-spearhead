@@ -596,9 +596,12 @@ def new_run_id():
 def recording_label(run_id, directory):
     """Mark recordings made before the 14 October drawing geometry (rotor x +0.675 / -0.750 m)."""
     try:
-        aircraft = json.loads((Path(directory) / "manifest.json").read_text()).get("aircraft") or {}
+        manifest = json.loads((Path(directory) / "manifest.json").read_text())
     except (OSError, ValueError):
         return run_id
+    aircraft = manifest.get("aircraft") if isinstance(manifest, dict) else None
+    if not isinstance(aircraft, dict) or not aircraft.get("id"):
+        return run_id + " · aircraft not recorded"
     positions = aircraft.get("lift_positions_body_m")
     if aircraft.get("id") in ("pt15", "pt1_as_built") and positions and abs(positions[0][0] - .675) < 1e-6:
         return run_id

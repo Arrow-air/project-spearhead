@@ -195,6 +195,12 @@ def _lift_channels(manifest):
     return numbers if len(numbers) == 4 and all(isinstance(n, int) for n in numbers) else None
 
 
+def recorded_aircraft(manifest):
+    """The aircraft metadata of a manifest; ``{}`` when it is missing or not a mapping."""
+    aircraft = (manifest or {}).get("aircraft")
+    return aircraft if isinstance(aircraft, dict) else {}
+
+
 def _lift_curve(aircraft):
     """The run's static lift curve and nominal voltage, if this server holds that file."""
     from ..propulsion import load_static_performance
@@ -218,7 +224,7 @@ def propulsion_readout(view):
     """Text for the propulsion and controls strip, from one truth row and its manifest."""
     row = view.get("truth") or {}
     manifest = view.get("manifest") or {}
-    aircraft = manifest.get("aircraft") or {}
+    aircraft = recorded_aircraft(manifest)
     control = row.get("control") or {}
     commanded = row.get("commanded_control") or control
     pwm = row.get("pwm") or []
@@ -309,7 +315,7 @@ def pusher_details(view):
     effective duty is not recorded and is shown as unavailable.
     """
     row = view.get("truth") or {}
-    aircraft = (view.get("manifest") or {}).get("aircraft") or {}
+    aircraft = recorded_aircraft(view.get("manifest"))
     estimate = aircraft.get("pusher_estimate") if isinstance(aircraft.get("pusher_estimate"), dict) else {}
     control = row.get("control") or {}
     requested = (row.get("commanded_control") or control).get("throttle")
@@ -353,7 +359,7 @@ def surface_rows(view):
     """
     row = view.get("truth") or {}
     control = row.get("control") or {}
-    aircraft = (view.get("manifest") or {}).get("aircraft") or {}
+    aircraft = recorded_aircraft(view.get("manifest"))
     measured = (((row.get("control_coverage") or {}).get("coverage"))
                 or ((aircraft.get("control_data") or {}).get("coverage")) or {})
     flags = row.get("control_coverage") or {}

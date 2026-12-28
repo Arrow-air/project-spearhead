@@ -269,7 +269,7 @@ def recording_outcome(directory):
 
 def _recording_info(directory, outcome):
     manifest = _read_json(Path(directory) / "manifest.json") or {}
-    aircraft = manifest.get("aircraft") or {}
+    aircraft = manifest.get("aircraft") if isinstance(manifest.get("aircraft"), dict) else {}
     config = manifest.get("config") or {}
     return {"aircraft": aircraft.get("label") or aircraft.get("id"), "scenario": config.get("scenario") or outcome.get("test_kind"),
             "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz")}

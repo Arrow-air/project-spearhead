@@ -686,3 +686,19 @@ def test_planning_and_starting_runs_use_the_configured_aircraft():
     assert aircraft_for_view({**starting, "flight_setup": None}, models, "pt15") == (models["pt15"], "planned")
     # A finished run without any manifest has no hardware to show.
     assert aircraft_for_view({"run_id": "r", "active": False, "manifest": None}, models, "pt15") == ({}, "unknown")
+
+
+def test_recording_without_usable_aircraft_metadata_cannot_break_the_page(tmp_path):
+    from spearhead.gui.fly_view import propulsion_readout, pusher_details
+    from spearhead.recording_analysis import _recording_info
+    for index, aircraft in enumerate((None, "pt15", [], {})):
+        run = tmp_path / str(index)
+        run.mkdir()
+        (run / "manifest.json").write_text(json.dumps({"config": {}, "aircraft": aircraft}))
+        assert sitl_session.recording_label("run", run) == "run · aircraft not recorded"
+        assert _recording_info(run, {})["aircraft"] is None
+        view = {"manifest": {"aircraft": aircraft}, "truth": truth()}
+        propulsion_readout(view)
+        assert pusher_details(view)["output_limit_pct"] is None
+    (tmp_path / "0/manifest.json").write_text("[]")
+    assert sitl_session.recording_label("run", tmp_path / "0") == "run · aircraft not recorded"
