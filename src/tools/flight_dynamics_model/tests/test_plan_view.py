@@ -274,20 +274,27 @@ def test_plan_check_separates_blocking_warnings_assumptions_and_info(monkeypatch
     assert invalid["level"] == "invalid" and invalid["blocking"] == ["Duration must be at least 60 s"]
 
 
-def test_thin_air_below_the_firmware_minimum_airspeed_is_announced():
+def test_a_start_the_firmware_cannot_complete_is_refused_before_launch():
     thin = dict(atmosphere="custom", elevation_m=3000., airfield_temperature_c=45., altitude_m=80)
-    back = dict(initial_point="trim22", speed_m_s=22, maneuver="back_transition", **thin)
-    assert any("AIRSPEED_MIN of 18" in text and "is 17." in text for text in plan_view.plan_check(setup(**back))["warnings"])
-    assert plan_view.plan_check(setup(**{**back, "initial_point": "trim24", "speed_m_s": 24}))["warnings"] == []
-    assert plan_view.plan_check(setup(**{**back, "maneuver": "hold"}))["warnings"] == []
+    back = setup(initial_point="trim22", speed_m_s=22, maneuver="back_transition", **thin)
+    check = plan_view.plan_check(back)
+    assert check["level"] == "invalid"
+    assert "17.4 m/s equivalent" in check["blocking"][0] and "at least 22.9 m/s" in check["blocking"][0]
+    # The suggested speed is accepted, and nothing else that flies at 22 m/s is refused.
+    assert plan_view.plan_check(replace(back, initial_point="custom_trim", speed_m_s=22.9))["level"] != "invalid"
+    for other in ("hold", "interactive", "pitch_doublet"):
+        assert plan_view.plan_check(replace(back, maneuver=other))["level"] != "invalid"
+    assert plan_view.plan_check(setup(initial_point="trim22", speed_m_s=22, altitude_m=80, maneuver="back_transition"))["level"] != "invalid"
+    # A recording of such a flight still opens with its own setup.
+    assert back.validate() is back
 
 
 def test_every_note_of_a_plan_appears_once():
     check = plan_view.plan_check(setup(atmosphere="custom", elevation_m=3000., airfield_temperature_c=45., altitude_m=80,
-                                       initial_point="trim22", speed_m_s=22, maneuver="back_transition",
+                                       initial_point="trim24", speed_m_s=24, maneuver="back_transition",
                                        failure="lift_rr_out", failure_time_s=12))
     notes = [text for group in ("warnings", "assumptions", "info") for text in check[group]]
-    assert len(notes) == len(set(notes)) == 6
+    assert len(notes) == len(set(notes)) == 5
     assert sum("standard temperature" in text for text in notes) == 1
 
 

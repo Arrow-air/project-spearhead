@@ -8,7 +8,7 @@ import yaml
 
 from ..aircraft import (AIRCRAFT_CONFIGS, DEFAULT_AIRCRAFT, PT15_PROFILES, load_aircraft_config, pusher_options,
                         selected_pusher_option)
-from ..atmosphere import CUSTOM, DEFAULT_PRESET, PRESETS, Atmosphere
+from ..atmosphere import CUSTOM, DEFAULT_PRESET, PRESETS, Atmosphere, equivalent_airspeed
 from ..sitl.backend import CONFIG_ROOT
 from ..sitl import failures as failure_model
 
@@ -214,6 +214,27 @@ class FlightSetup:
             raise ValueError("Select Custom hover to edit the initial altitude")
         if self.initial_point.startswith("trim") and self.speed_m_s != int(self.initial_point[4:]):
             raise ValueError("Select Custom forward trim to edit the initial airspeed")
+        return self
+
+    def validate_for_launch(self):
+        """``validate`` plus what the firmware cannot start from. Opening a recorded setup does not need it.
+
+        Forward → hover arms in a Q mode, so before release the firmware must first complete its own
+        transition to forward flight. ArduPlane leaves that state (``SLT_Transition::update``,
+        AIRSPEED_WAIT) only above AIRSPEED_MIN, an equivalent airspeed, and the aircraft is held at the
+        chosen speed. At or below it the start-up can only time out. Other forward starts arm in a
+        fixed-wing mode without this step.
+        """
+        self.validate()
+        if self.maneuver == "back_transition" and self.air is not None:
+            from ..sitl.transition import transition_parameters
+            minimum = transition_parameters(self.transition_parameters)["AIRSPEED_MIN"]
+            unit = equivalent_airspeed(1., self.air.density(self.altitude_m))
+            if self.speed_m_s*unit <= minimum:
+                raise ValueError(
+                    f"Forward → hover cannot start here: {self.speed_m_s:g} m/s true airspeed is {self.speed_m_s*unit:.1f} m/s "
+                    f"equivalent airspeed in this air, and the firmware needs more than {minimum:g} m/s (AIRSPEED_MIN) to finish its "
+                    f"forward start-up. Choose Custom forward trim with at least {math.floor(10*minimum/unit+1)/10:.1f} m/s, or denser air.")
         return self
 
     @property

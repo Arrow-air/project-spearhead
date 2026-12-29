@@ -89,7 +89,9 @@ The CFD reference density of the AeroDB (1.092 kg/m³) is not the flight density
 19.8 m/s at 35 °C. Aerodynamics never use the groundspeed.
 
 The firmware parameters are the same at every altitude, as on the aircraft. A given
-`AIRSPEED_MIN` therefore means a higher true airspeed in thin air. The acceptance limits have not
+`AIRSPEED_MIN` therefore means a higher true airspeed in thin air. Forward → hover needs more than
+18 m/s EAS to finish the firmware's start-up, so the Flight Deck refuses a slower start before launch and
+names the lowest true airspeed that works (22.9 m/s at 3000 m and 45 °C). The acceptance limits have not
 been changed.
 
 ## What the firmware knows

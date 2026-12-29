@@ -201,7 +201,7 @@ class FlightPool:
 
     def request_start(self, session, setup):
         """Start now if a slot is free, otherwise join the queue (QueuedError)."""
-        setup.validate()
+        setup.validate_for_launch()
         with self.lock:
             if self.refusal_text is not None:
                 raise RuntimeError(self.refusal_text)

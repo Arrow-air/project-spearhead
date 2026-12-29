@@ -1316,7 +1316,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                number(wind_speed, "the wind"), number(wind_from, "the wind direction"), number(gust, "the gust"),
                                failure.value if failure_on.value else "none",
                                number(failure_time, "the failure time") if failure_on.value else (failure_time.value or 0), pusher.value,
-                               *air_fields()).validate()
+                               *air_fields()).validate_for_launch()
 
         draft_before_queue = [None]  # this tab's own draft while the session's queued plan is shown
         awaiting_queue = [False]  # queued from this page: open Fly when that flight starts

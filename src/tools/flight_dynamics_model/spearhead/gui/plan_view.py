@@ -335,6 +335,10 @@ def plan_check(setup_or_error):
         return {"level": "invalid", "title": "Invalid configuration", "blocking": [str(setup_or_error)],
                 "warnings": [], "assumptions": [], "info": []}
     setup = setup_or_error
+    try:
+        setup.validate_for_launch()
+    except ValueError as exc:
+        return plan_check(exc)
     warnings, assumptions, info = [], [], []
     for event in planned_events(setup)["events"]:
         if event["kind"] == "gust" and event["within"] == "outside":
@@ -344,14 +348,6 @@ def plan_check(setup_or_error):
     case = cg_case(setup.cg_case)
     if case["elevator_limited"]:
         warnings.append(f"{case['name']} CG: elevator authority is limited at this CG.")
-    if setup.air is not None and setup.maneuver == "back_transition":
-        from ..sitl.transition import transition_parameters
-        eas = equivalent_airspeed(setup.speed_m_s, setup.air.density(setup.altitude_m))
-        minimum = transition_parameters(setup.transition_parameters)["AIRSPEED_MIN"]
-        if eas < minimum:
-            warnings.append(f"In this air {setup.speed_m_s:g} m/s true airspeed is {eas:.1f} m/s equivalent airspeed, below the "
-                            f"firmware's AIRSPEED_MIN of {minimum:g} m/s. The firmware does not complete its forward "
-                            "startup there, so this test ends before release. Start faster.")
     if setup.failure != "none":
         info.append(f"{FAILURES[setup.failure]} is scheduled at {setup.failure_time_s:g} s; the firmware is not told.")
     assumptions.append("CG, mass and inertia are simulation estimates, not measurements.")

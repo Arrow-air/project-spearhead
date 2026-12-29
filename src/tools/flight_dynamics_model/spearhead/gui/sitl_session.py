@@ -280,14 +280,14 @@ class SITLManager:
     def start_configured(self, setup):
         if not isinstance(setup, FlightSetup):
             raise ValueError("Choose a valid flight setup")
-        setup.validate()
+        setup.validate_for_launch()
         return self.start(setup.scenario, setup=setup)
 
     def start(self, scenario, *, setup=None):
         if scenario not in SCENARIOS:
             raise ValueError("Choose a supported SITL scenario")
         if setup is not None:
-            setup.validate()
+            setup.validate_for_launch()
             if scenario != setup.scenario:
                 raise ValueError("Flight setup and runner scenario must agree")
         if os.name != "posix":
