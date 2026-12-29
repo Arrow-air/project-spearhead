@@ -55,7 +55,7 @@ Two passes need care; both reports now say so.
 **Full length.** Two 600 s FBWA holds (Ankara ISA and 35 °C) and a 600 s hover passed. FBWA holds
 attitude, not height: the aircraft drifted up by 8–10 m.
 
-**Tests.** 1444 passed with compiled kernels, 1439 with `SPEARHEAD_JIT=0`, 1432 without Numba. In hosted
+**Tests.** 1470 passed with compiled kernels, 1465 with `SPEARHEAD_JIT=0`, 1458 without Numba. In hosted
 mode two visitors flew at once in different air and wind while a third waited; each flight kept its own.
 Three recordings of the earlier aircraft open and read "air not recorded" and "Not assessed".
 
@@ -122,6 +122,11 @@ independently with certainty. Repeats are no longer answered, and the same pause
 undisturbed flight (0.26 m lost). Ten extra answers (50 ms) changed no outcome in this scenario. Each report states
 its [simulation timing](sitl_integration.md#simulation-timing). Slow answers (10 ms each, half real-time speed) and
 pauses of 5 to 41 s on either side are verified, as they should be.
+
+**Offsets of the firmware clock.** A script that wakes up 6 ms late gives an offset of one or two frames for 53 s,
+although the servo outputs show the firmware in step in every second that can be decided (31 of 61). One superfluous
+answer gives a similar offset, and there the outputs are one frame late. The offset alone does not tell the two apart
+([simulation timing](sitl_integration.md#simulation-timing)).
 
 **Still unknown.** Take-off mass (24 kg is an estimate), CG as flown, the wooden propeller, the nose-up
 moment under loaded lift rotors, aileron and rudder effects away from 25 m/s, tail increments outside

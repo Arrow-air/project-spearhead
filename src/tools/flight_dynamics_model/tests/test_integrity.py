@@ -1,6 +1,7 @@
 """Simulation timing: a stand-in firmware that repeats and waits like ArduPilot's SIM_JSON, and the assessment."""
 
 import json
+import math
 import socket
 import struct
 import threading
@@ -177,13 +178,13 @@ def test_a_flight_in_step_is_verified_at_any_speed():
 def test_stale_sensor_data_is_judged_against_one_controller_period(frames, loop, state):
     result = flown(delay_frames=lambda t: frames if t >= 60 else 0).assess(40, 100, loop_rate_hz=loop)
     finding, = result["findings"]
-    assert (result["state"], finding["kind"], finding["start_s"], finding["delay_s"]) == (state, "sensor_delay", 20, frames*FRAME)
+    assert (result["state"], finding["kind"], finding["start_s"], finding["delay_s"]) == (state, "clock_offset", 20, frames*FRAME)
 
 
 def test_a_request_ahead_confirms_a_delay_and_counts_alone_without_a_measurement():
     m = flown(delay_frames=lambda t: 1 if t >= 60 else 0)
     m.request_ahead(60.)
-    assert [f["kind"] for f in m.assess(40, 100, loop_rate_hz=100)["findings"]] == ["sensor_delay"]
+    assert [f["kind"] for f in m.assess(40, 100, loop_rate_hz=100)["findings"]] == ["clock_offset"]
     assert m.assess(40, 100, loop_rate_hz=100)["state"] == WARNINGS and m.notice(40, loop_rate_hz=100) is None
     alone = flown()
     alone.request_ahead(60.)
@@ -293,6 +294,19 @@ def test_a_seen_fault_outweighs_missing_evidence_and_that_outweighs_a_warning():
     assert "Not assessed" in text and "30 to 60 s" in text and "no stick command" in text
 
 
+def test_an_offset_is_an_observation_unless_a_request_ahead_confirms_it():
+    m = flown(delay_frames=lambda t: 37 if t >= 60 else 0)
+    observed = {"integrity": m.assess(40, 100)}
+    m = flown(delay_frames=lambda t: 37 if t >= 60 else 0)
+    m.request_ahead(60.)
+    confirmed = {"integrity": m.assess(40, 100)}
+    for report, sensor_data in ((observed, False), (confirmed, True)):
+        assert report["integrity"]["state"] == COMPROMISED
+        for text in (integrity.timing_text(report), integrity.qualification(report)):
+            assert ("worked with sensor data" in text) == sensor_data and (integrity.UNEXPLAINED in text) != sensor_data
+            assert text.count(integrity.UNEXPLAINED) <= 1
+
+
 def test_a_short_delay_is_recognized_by_the_request_ahead():
     """Times after release and simulation times must not be mixed."""
     m = flown(delay_frames=lambda t: 37 if 60 <= t < 62 else 0)
@@ -300,7 +314,135 @@ def test_a_short_delay_is_recognized_by_the_request_ahead():
     assert m.assess(40, 100)["state"] == COMPROMISED
 
 
-def test_memory_stays_bounded_and_untraceable_evidence_is_not_verified():
+def clocked(late, *, end=600., release=10., loop=None, ahead=(), sticks=lambda t: True, step=20):
+    """A flight with ``late(second)`` frames of offset in each second of simulated time, and requests ahead at ``ahead``."""
+    m, ahead = Monitor(200), sorted(ahead)
+    for i in range(step//2, round((release+end)*200)+1, step//2):
+        t = i*FRAME
+        if m.released_at is None and t > release:
+            m.exchanged(t, t, release+FRAME, True)                               # the first free frame
+        m.exchanged(t, t, t, t > release)
+        while ahead and ahead[0] <= t:
+            m.request_ahead(ahead.pop(0))
+        frames = late(math.floor(t))
+        if frames is not None:
+            m.telemetry({"time_boot_ms": 5*(i-1-frames)}, t)
+        if sticks(t):
+            m.command(t)
+    return m, m.assess(release, release+end, loop_rate_hz=loop)
+
+
+def offsets(result):
+    return result["evidence"]["clock_offsets"]
+
+
+@pytest.mark.parametrize("events", [39, 40, 41, 100, 299])
+@pytest.mark.parametrize("frames, loop", [(1, 50), (3, 100), (9, 50)])
+def test_separate_offsets_stay_separate_however_many_there_are(events, frames, loop):
+    late = {10+2*k for k in range(events)}
+    result = clocked(lambda second: frames*(second in late), loop=loop)[1]
+    assert result["state"] == VERIFIED and result["findings"] == []
+    o = offsets(result)
+    assert (o["intervals"], o["windows"], o["persistent_intervals"]) == (events, events, 0)
+    assert o["longest_interval_s"] <= 1 and o["largest_frames"] == frames
+    assert len(o["listed"]) == min(events, integrity.MAX_LISTED) and o["truncated"] == (events > integrity.MAX_LISTED)
+
+
+def test_the_review_case_no_offset_is_invented_from_248_to_599_seconds():
+    late = {10+second for second in (*range(0, 78, 2), 248, 599)}
+    for frames, loop in ((1, 50), (3, 100)):                                    # it read as warnings and as compromised
+        result = clocked(lambda second: frames*(second in late), loop=loop)[1]
+        assert result["state"] == VERIFIED and offsets(result)["intervals"] == 41
+
+
+def test_what_happened_before_release_changes_nothing():
+    late = {*range(12, 84, 2), 596, 609}
+    def flight(held):
+        result = clocked(lambda second: 1*(second in late or second in held))[1]
+        assert offsets(result).pop("before_release")["windows"] == len(held)
+        return {key: result[key] for key in ("state", "findings", "finding_count")}, offsets(result), result["evidence"]["coverage"]
+    assert flight(()) == flight((1, 3, 5)) == flight((*range(1, 10),)) and flight(())[0]["state"] == VERIFIED
+    # An offset that goes on after the release counts from the release.
+    assert clocked(lambda second: 1*(second < 12), end=60.)[1]["state"] == VERIFIED
+    assert clocked(lambda second: 1*(second < 13), end=60.)[1]["findings"][0]["start_s"] == 0
+
+
+def test_more_than_600_events():
+    late = {10+2*k for k in range(700)}
+    m, result = clocked(lambda second: 1*(second in late), end=1500.)
+    assert result["state"] == VERIFIED and offsets(result)["intervals"] == 700 == len(m.offsets)
+    ahead = clocked(lambda second: 0, end=1500., ahead=[11+2*k for k in range(700)])[1]
+    assert ahead["state"] == COMPROMISED and ahead["finding_count"][COMPROMISED] == 700
+    assert ahead["evidence"]["requests_ahead"] == {"count": 700, "intervals": 700}
+    assert len(ahead["findings"]) == integrity.MAX_LISTED and ahead["findings_truncated"]
+    assert "And 697 more." in integrity.qualification({"integrity": ahead})
+
+
+def test_an_early_fault_survives_any_number_of_later_events():
+    late = {**{second: 37 for second in range(20, 26)}, **{second: 1 for second in range(30, 600, 2)}}
+    result = clocked(lambda second: late.get(second, 0))[1]
+    assert result["state"] == COMPROMISED and [f["start_s"] for f in result["findings"]] == [10]
+    assert offsets(result)["listed"][0]["frames"] == 37 and offsets(result)["longest_interval_s"] == pytest.approx(6)
+    # A late fault does as well, although the lists are full by then.
+    warnings = clocked(lambda second: 37*(second >= 600) or 1*(second % 4 != 0))[1]
+    assert warnings["state"] == COMPROMISED and warnings["findings"][0]["level"] == COMPROMISED and warnings["findings_truncated"]
+    assert "185 ms" in integrity.timing_text({"integrity": warnings})
+
+
+def test_a_peak_inside_a_longer_offset_is_not_taken_for_all_of_it():
+    """One frame for 5 s with a single second of three: the larger offset did not last."""
+    late = {20: 1, 21: 1, 22: 3, 23: 1, 24: 1}
+    finding, = clocked(lambda second: late.get(second, 0), end=60., loop=100)[1]["findings"]
+    assert (finding["level"], finding["frames"], finding["largest_frames"]) == (WARNINGS, 1, 3) and "at most 15 ms" in finding["text"]
+    late = {20: 1, 21: 3, 22: 4, 23: 3, 24: 1}                                  # 15 ms or more for 3 s
+    finding, = clocked(lambda second: late.get(second, 0), end=60., loop=100)[1]["findings"]
+    assert (finding["level"], finding["frames"], finding["largest_frames"]) == (COMPROMISED, 3, 4)
+
+
+def test_the_first_and_the_last_second_count_as_far_as_they_were_observed():
+    # Release at 10.6 s: 0.4 s, 1 s and 1 s are not three seconds. One second more is enough.
+    assert clocked(lambda second: 1*(second < 13), release=10.6, end=60.)[1]["state"] == VERIFIED
+    assert clocked(lambda second: 1*(second < 14), release=10.6, end=60.)[1]["state"] == WARNINGS
+    # The same at the end: 1 s, 1 s and 0.3 s, as after Stop.
+    short = clocked(lambda second: 1*(second >= 18), end=10.3, step=4)[1]
+    assert short["state"] == VERIFIED and offsets(short)["windows"] == 3
+    assert offsets(short)["longest_interval_s"] == pytest.approx(2.3, abs=.06)
+    assert clocked(lambda second: 1*(second >= 17), end=10.3, step=4)[1]["state"] == WARNINGS
+
+
+def test_an_unseen_second_neither_joins_nor_hides():
+    late = {20: 1, 21: 1, 22: None, 23: 1, 24: 1}
+    result = clocked(lambda second: late.get(second, 0), end=60.)[1]
+    assert offsets(result)["intervals"] == 2 and offsets(result)["persistent_intervals"] == 0
+
+
+def test_the_live_warning_and_the_report_agree():
+    def live(late, loop, ahead=()):
+        m, warned, ahead = Monitor(200), None, list(ahead)
+        for i in range(10, 200*200+1, 10):
+            t = i*FRAME
+            m.exchanged(t, t, t, t > 10)
+            while ahead and ahead[0] <= t:
+                m.request_ahead(ahead.pop(0))
+            m.telemetry({"time_boot_ms": 5*(i-1-late(math.floor(t)))}, t)
+            m.command(t)
+            warned = m.notice(10., loop_rate_hz=loop) or warned
+        return warned is not None, m.assess(10., 200., loop_rate_hz=loop)["state"] == COMPROMISED
+    assert live(lambda second: 3*(second % 2), 100) == (False, False)
+    assert live(lambda second: 3*(second > 150), 100) == (True, True)
+    assert live(lambda second: 1*(second > 50), 100, ahead=[51., 90.]) == (False, False)
+    assert live(lambda second: 0, 100, ahead=[60.]) == (True, True)
+
+
+def test_a_request_ahead_of_the_first_released_frame_counts():
+    m = Monitor(200)
+    m.request_ahead(9.9, False)
+    m.request_ahead(10.005, True)                                                # comes just before exchanged() of that frame
+    assert m.ahead == [[10.005, 10.005, 1]]
+
+
+def test_many_stick_gaps_are_all_followed():
+    """The number of gaps no longer ends the assessment."""
     m = Monitor(200)
     for i in range(200*400):
         t = i*FRAME
@@ -309,10 +451,15 @@ def test_memory_stays_bounded_and_untraceable_evidence_is_not_verified():
             m.telemetry({"time_boot_ms": 5*(i-1)}, t)
         if i % 10 == 0 and t % 2 < 1:                                           # 1 s of silence every 2 s
             m.command(t)
-    assert len(m.sticks.spans) == integrity.MAX_ITEMS and len(m.clock.spans) == 1
     result = m.assess(10, 400)
-    assert result["state"] == NOT_ASSESSED and "too often" in result["reason"]
-    assert all(f["level"] == WARNINGS for f in result["findings"])               # no invented loss to the end
+    assert result["state"] == WARNINGS and result["finding_count"] == {COMPROMISED: 0, WARNINGS: 195}
+    assert result["evidence"]["coverage"]["stick_command_gaps"] == 195 and len(result["findings"]) == integrity.MAX_LISTED
+
+
+def test_the_worst_case_of_a_600_second_flight_stays_small():
+    m, result = clocked(lambda second: 1, ahead=[10.1+1.1*k for k in range(540)], sticks=lambda t: round(t/FRAME) % 60 == 0)
+    assert len(m.offsets) <= 602 and len(m.ahead) <= 600 and len(m.sticks.spans) <= 2100
+    assert len(json.dumps(result)) < 40000
 
 
 def test_an_interrupted_preparation_does_not_use_up_the_memory():
@@ -336,14 +483,14 @@ def test_verified_needs_evidence():
 def test_one_live_notice_only_after_release():
     m = flown(delay_frames=lambda t: 37 if t > 20 else 0)
     assert m.notice(None) is None
-    assert "185 ms old" in m.notice(40) and m.notice(40) is None
+    assert "185 ms late" in m.notice(40) and m.notice(40) is None
     assert flown().notice(40) is None
 
 
 # ------------------------------------------------------------------ what the visitor reads
 
 def report(state, passed=True):
-    finding = {"level": state, "kind": "sensor_delay", "start_s": 5, "end_s": 60, "text": "The firmware worked with sensor data up to 185 ms old from 5 to 60 s."}
+    finding = {"level": state, "kind": "clock_offset", "start_s": 5, "end_s": 60, "text": "The firmware worked with sensor data up to 185 ms old from 5 to 60 s."}
     record = {"state": state, "label": integrity.LABELS[state], "reason": None, "findings": [] if state == VERIFIED else [finding],
               "evidence": {"coverage": {}}}
     return {"test_kind": "back_transition", "passed": passed, "free_duration_s": 60, "longest_hover_s": 20, "release_at_s": 40., "integrity": record}

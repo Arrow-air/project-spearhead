@@ -211,13 +211,22 @@ never changes, and from speed.
 | State | Meaning |
 |---|---|
 | Verified | The firmware clock and the stick commands were followed from release to the end of the flight and showed none of the faults below |
-| Timing warnings | Sensor data late by no more than one controller period (1/`SCHED_LOOP_RATE`), or no stick command for more than 0.25 s, half of the shortest scripted pulse |
-| Timing compromised | Sensor data late by more than one controller period, or by an unknown amount; or no stick command for `RC_OVERRIDE_TIME` (3 s), after which the firmware drops the input. The outcome is not reliable |
+| Timing warnings | The firmware clock was observed late for 3 s without a break, by no more than one controller period (1/`SCHED_LOOP_RATE`), or no stick command for more than 0.25 s, half of the shortest scripted pulse |
+| Timing compromised | The same by more than one controller period; or the firmware asked for a frame before the previous answer and the delay is that large or unknown; or no stick command for `RC_OVERRIDE_TIME` (3 s), after which the firmware drops the input. The outcome is not reliable |
 | Not assessed | Not enough evidence: the firmware clock was not followed for more than 1.5 s, the flight is too short, the aircraft was never released, or the recording is older than this check |
 
-- **Sensor delay** comes from the firmware's own clock. In step, a MAVLink message arrives one frame (5 ms)
-  after its `time_boot_ms`. Each answer the firmware takes too early adds 5 ms for good. The check uses the
-  smallest difference of every simulated second, so the reading delay of single messages does not count.
+- **Clock offset.** In step, a MAVLink message is read one frame (5 ms) after its `time_boot_ms`. Each answer the
+  firmware takes too early adds 5 ms for good. The check takes the smallest difference of every simulated second
+  and counts whole frames beyond the first.
+- **What an offset does not show.** The reading time is taken when the script gets to the message. A script that
+  waits for the processor reads a frame late while the firmware is in step, and on a busy computer this can last
+  for seconds. So an offset is worded as an observation. Only a request ahead of its answer, counted separately,
+  confirms late sensor data. The stamp itself is exact to 2 ms and cannot add a whole frame. To settle a
+  recording, compare the outputs in `SERVO_OUTPUT_RAW` (stamped with the firmware clock) with the outputs that
+  each frame of `truth.jsonl` used: in step they appear one frame after the stamp, whatever the reading delay.
+- **Separate offsets are never joined.** One second in step ends an interval. `evidence.clock_offsets` has the exact
+  number of intervals, affected seconds, the longest one and the largest offset. Reports list at most 40 entries
+  of a kind and say when they list fewer than there are; the state always comes from all of them.
 - **Coverage** counts from release to the end the runner recorded: the planned end, the landing, Stop or a failure.
   Gaps at the start, inside and at the end count alike. What happened before release proves nothing about the
   flight. A missing firmware clock is no evidence of a fault, so it leads to Not assessed. Missing stick commands

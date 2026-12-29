@@ -7,14 +7,22 @@ ways to lose that:
 - **Stale answers.** After about a second without an answer the firmware sends the same packet again. If that
   repeat is answered as well, the firmware takes the second answer for its next frame. From then on every
   answer is one frame old: a permanent, invisible delay in all control loops. ``backend.serve`` therefore
-  never answers a repeat that its answer already covers. The firmware clock shows any such delay directly: in
-  step, a MAVLink message stamped by the firmware arrives one frame after its stamp.
+  never answers a repeat that its answer already covers. The firmware clock shows any such delay: in step, a
+  MAVLink message stamped by the firmware is read one frame after its stamp, and every stale answer adds a frame.
 - **A late script.** The runner's stick commands travel over MAVLink, outside the frame exchange. If the runner
   is starved, the firmware flies on with old sticks, and after ``RC_OVERRIDE_TIME`` without any.
 
 Verified needs both kinds of evidence over the whole released flight, from release to its end. Evidence from
 before release never counts. A stretch without the firmware clock proves no fault, but leaves the flight not
 assessed; a stretch without stick commands is itself a fault of the script.
+
+The clock offset alone does not name its cause. The reading time is taken when the runner gets to the message, so
+a runner that waits for the processor reads late by a frame or more while the firmware is in step. The smallest
+offset of a second removes occasional waiting only. A request ahead of its answer, seen by the other thread,
+confirms late sensor data; without it a lasting offset is reported as an observation.
+
+What decides the state is kept exactly: one entry per second with an offset, one per pause in the evidence. Their
+number is bounded by the simulated time. Limits apply only to what a report lists, never to what is judged.
 
 Real-time factor and pauses are reported as performance only: a synchronized flight at half speed is valid.
 """
@@ -43,11 +51,14 @@ LATE_COMMAND_S = .25
 WINDOW_S = 1.
 # Fewer messages than this cannot separate a delay from the time it takes to read them (about 90 arrive per second).
 WINDOW_MESSAGES = 10
-# A stale answer never goes away by itself; a slow reader catches up. A delay this long is not a slow reader.
+# A stale answer never goes away by itself, a slow reader usually catches up. An offset this long is reported.
 PERSISTENT_S = 3.
+# The telemetry streams come at 10 Hz: a window seen up to this close to its edge is seen to its edge.
+EDGE_S = .25
 # Longest stretch without a usable clock window: one lost second is tolerated, two in a row are not.
 CLOCK_GAP_S = 1.5
-MAX_ITEMS = 40
+# Entries that a report lists. Counts, extremes and the state always come from all of them.
+MAX_LISTED = 40
 EDGES_MS = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000)
 
 
@@ -71,40 +82,26 @@ class Spread:
                 "edges_ms": list(EDGES_MS), "histogram": self.bins}
 
 
-def _extend(intervals, start, end, value, gap):
-    """Append to a bounded interval list, joining neighbours; the list keeps its first and its latest items."""
-    if intervals and start-intervals[-1][1] <= gap:
-        intervals[-1][1], intervals[-1][2] = end, max(intervals[-1][2], value)
-    elif len(intervals) < MAX_ITEMS:
-        intervals.append([start, end, value])
-    else:
-        intervals[-1][1], intervals[-1][2] = end, max(intervals[-1][2], value)
-
-
 class Coverage:
-    """The stretches of simulated time with evidence: joined across pauses up to ``gap_s``, bounded in number."""
+    """The stretches of released time with evidence, joined across pauses up to ``gap_s``.
+
+    At most one stretch per ``gap_s`` of simulated time. Of the preparation only the last one is kept: it says
+    how old the evidence was at release.
+    """
 
     def __init__(self, gap_s):
-        self.gap_s, self.spans, self.full_at = gap_s, [], None
+        self.gap_s, self.spans = gap_s, []
 
-    def add(self, start, end, released_at=None):
-        if self.full_at is not None:
-            return
-        if self.spans and start-self.spans[-1][1] <= self.gap_s+1e-9:
+    def add(self, start, end, released):
+        if not released:
+            self.spans = [[start, end]]
+        elif self.spans and start-self.spans[-1][1] <= self.gap_s+1e-9:
             self.spans[-1][1] = max(self.spans[-1][1], end)
-            return
-        if len(self.spans) >= MAX_ITEMS:
-            # Of the preparation only the last stretch stays: a gap can reach across the release.
-            earlier = self.spans if released_at is None else [span for span in self.spans if span[1] < released_at]
-            self.spans = earlier[-1:]+self.spans[len(earlier):]
-        if len(self.spans) >= MAX_ITEMS:
-            self.full_at = start   # from here on nothing is followed, and nothing is claimed
         else:
             self.spans.append([start, end])
 
     def gaps(self, start, end):
         """(from, to) of every longer pause that reaches into start-end; one can begin before ``start``."""
-        end = end if self.full_at is None else min(end, self.full_at)
         found, last = [], start
         for first, final in [*self.spans, [end, end]]:
             first = min(first, end)
@@ -123,18 +120,19 @@ class Monitor:
         self.frames = self.released_frames = 0
         self.released_at = self.last_at = None
         self.repeats_covered = self.repeats_answered = 0
-        self.ahead = []                       # a new request before the previous answer was sent
-        self.pauses = []                      # answers or requests later than the firmware's repeat time
+        self.ahead = []                       # [start, end, count]: new requests before the previous answer was sent
+        self.pauses, self.pause_count = [], 0   # answers or requests later than the firmware's repeat time
         self.answer, self.request = Spread(), Spread()
         self._sent = None
         # Runner thread. Clock windows and commands of the released flight are counted apart.
         self.clock_messages = self.clock_windows = self.commands = 0
-        self.delays = []                      # [start, end, largest delay in frames]
+        self.offsets = []                     # (start, end, frames, offset): released windows, one frame late or more
+        self.held_windows = self.held_offsets = 0
         self.largest_delay_s = None
         self.clock, self.sticks = Coverage(CLOCK_GAP_S), Coverage(LATE_COMMAND_S)
         self._window = self._minimum = self._first = self._latest = None
         self._messages = 0
-        self._noticed = False
+        self._noticed, self._judged = False, None
 
     # ---- backend thread
     def exchanged(self, received, sent, at, released):
@@ -148,12 +146,21 @@ class Monitor:
             if self._sent is not None:
                 self.request.add(received-self._sent, at)
         for side, duration in (("flight dynamics", sent-received), ("firmware", 0. if self._sent is None else received-self._sent)):
-            if duration > 1. and len(self.pauses) < MAX_ITEMS:
-                self.pauses.append((at, side, duration))
+            if duration > 1. and released:
+                self.pause_count += 1
+                if len(self.pauses) < MAX_LISTED:
+                    self.pauses.append((at, side, duration))
         self._sent = sent
 
-    def request_ahead(self, at):
-        _extend(self.ahead, at, at, 1, WINDOW_S)
+    def request_ahead(self, at, released=None):
+        """The firmware asked for the next frame before this one was answered. Before release it is not kept."""
+        if not (self.released_at is not None if released is None else released):
+            return
+        if self.ahead and at-self.ahead[-1][1] <= WINDOW_S:
+            self.ahead[-1][1] = at
+            self.ahead[-1][2] += 1
+        else:
+            self.ahead.append([at, at, 1])
 
     # ---- runner thread
     def telemetry(self, message, at):
@@ -178,18 +185,20 @@ class Monitor:
         if self._window is None or self._messages < WINDOW_MESSAGES:
             return
         released, second = self._window
-        if released:
-            self.clock_windows += 1
-            self.largest_delay_s = self._minimum if self.largest_delay_s is None else max(self.largest_delay_s, self._minimum)
-        self.clock.add(self._first, self._latest, self.released_at)
         frames = self.delay_frames(self._minimum)
+        self.clock.add(self._first, self._latest, released)
+        if not released:
+            self.held_windows += 1
+            self.held_offsets += frames > 0
+            return
+        self.clock_windows += 1
+        self.largest_delay_s = self._minimum if self.largest_delay_s is None else max(self.largest_delay_s, self._minimum)
         if frames:
-            start, end = second*WINDOW_S, (second+1)*WINDOW_S
-            if released:
-                start = max(start, self.released_at)
-            elif self.released_at is not None:
-                end = min(end, self.released_at)
-            _extend(self.delays, start, end, frames, WINDOW_S/2)
+            # The observed part of the second, not the whole of it: a flight starts and ends inside one.
+            start = second*WINDOW_S if self._first-second*WINDOW_S <= EDGE_S else self._first
+            end = (second+1)*WINDOW_S if (second+1)*WINDOW_S-self._latest <= EDGE_S else self._latest
+            # ``released_at`` ends the first free frame; the flight begins with that frame.
+            self.offsets.append((max(start, self.released_at-self.frame_s), end, frames, self._minimum))
 
     def delay_frames(self, delay_s):
         """Whole frames beyond the one of a flight in step; a stamp cut to whole milliseconds adds under one more."""
@@ -198,22 +207,82 @@ class Monitor:
     def command(self, at):
         """The runner sent stick commands at this simulation time."""
         self.commands += self.released_at is not None and at >= self.released_at
-        self.sticks.add(at, at, self.released_at)
+        self.sticks.add(at, at, self.released_at is not None and at >= self.released_at)
 
-    def _stale(self, start, end):
-        """A delay in the firmware, not in the reader: the firmware asked ahead, or the delay stays."""
-        return any(b >= start-WINDOW_S and a <= end for a, b, _ in self.ahead) or end-start >= PERSISTENT_S-1e-6
+    def _offset_intervals(self, end_at):
+        """Uninterrupted runs of windows with an offset. Any window in step, or not seen, ends a run."""
+        runs = []
+        for start, end, frames, offset in self.offsets:
+            if start >= end_at:
+                break
+            window = (start, min(end, end_at), frames, offset)
+            if runs and start-runs[-1][-1][1] <= WINDOW_S/2:
+                runs[-1].append(window)
+            else:
+                runs.append([window])
+        return runs
+
+    @staticmethod
+    def _sustained(run):
+        """The largest offset in frames that a run held for ``PERSISTENT_S``; a short peak inside it does not count."""
+        for level in sorted({window[2] for window in run}, reverse=True):
+            since = None
+            for start, end, frames, _ in run:
+                since = None if frames < level else start if since is None else since
+                if since is not None and end-since >= PERSISTENT_S-1e-6:
+                    return level
+        return 0
+
+    def _clock_findings(self, release_at, end_at, loop_rate_hz):
+        """(runs, findings) from the firmware clock and the requests ahead. The live warning uses the same judgement."""
+        runs, findings, explained = [], [], []
+        since = lambda a, b: (max(0., a-release_at), min(b, end_at)-release_at)
+        ahead = [(a, b) for a, b, _ in list(self.ahead) if a < end_at]
+        for run in self._offset_intervals(end_at):
+            first, final, peak = run[0][0], run[-1][1], max(window[2] for window in run)
+            confirmed = any(b >= first-WINDOW_S and a <= final for a, b in ahead)
+            sustained = self._sustained(run)
+            runs.append({"start_s": first-release_at, "end_s": final-release_at, "windows": len(run), "frames": peak,
+                         "sustained_frames": sustained, "persistent": final-first >= PERSISTENT_S-1e-6, "confirmed": confirmed})
+            judged, (start, end) = peak if confirmed else sustained, since(first, final)
+            late, top = 1000*judged*self.frame_s, 1000*peak*self.frame_s
+            if not judged:
+                if peak*self.frame_s > COMMAND_PERIOD_S:
+                    findings.append({"level": WARNINGS, "kind": "late_script", "start_s": start, "end_s": end, "delay_s": peak*self.frame_s,
+                                     "text": f"The test script read firmware data up to {top:.0f} ms late from {start:.0f} to {end:.0f} s."})
+                continue
+            explained.append((first, final))
+            level = COMPROMISED if self._compromising(judged*self.frame_s, loop_rate_hz) else WARNINGS
+            if confirmed:
+                text = f"The firmware worked with sensor data up to {late:.0f} ms old from {start:.0f} to {end:.0f} s."
+            else:
+                text = (f"The firmware clock was observed {late:.0f} ms late" + (f", at most {top:.0f} ms," if peak > judged else "") +
+                        f" from {start:.0f} to {end:.0f} s.")
+            findings.append({"level": level, "kind": "clock_offset", "start_s": start, "end_s": end, "frames": judged,
+                             "largest_frames": peak, "delay_s": judged*self.frame_s, "confirmed": confirmed, "text": text})
+        for a, b in ahead:
+            # The clock measures the delay; without a measurement over that time its size is unknown.
+            if not any(first-WINDOW_S <= b and a <= final+WINDOW_S for first, final in explained):
+                start, end = since(a, b)
+                findings.append({"level": COMPROMISED, "kind": "out_of_step", "start_s": start, "end_s": end,
+                                 "text": f"The firmware ran ahead of the flight dynamics near {start:.1f} s."})
+        return runs, findings
 
     def notice(self, release_at, *, loop_rate_hz=None):
         """A short live warning the first time the released flight's timing is compromised, else ``None``."""
-        if self._noticed or release_at is None:
+        seen = self.clock_windows, len(self.sticks.spans)
+        if self._noticed or release_at is None or seen == self._judged or not self.sticks.spans:
             return None
-        delayed = [d for d in self.delays if d[1] > release_at and self._stale(d[0], d[1])
-                   and self._compromising(d[2]*self.frame_s, loop_rate_hz)]
-        lost = [b-a for a, b in self.sticks.gaps(release_at, self.sticks.spans[-1][1])
-                if b-a > RC_OVERRIDE_TIME_S] if self.sticks.spans else []
-        if delayed:
-            text = f"Simulation timing: the firmware works with sensor data {1000*delayed[-1][2]*self.frame_s:.0f} ms old."
+        self._judged = seen
+        faults = []
+        if self.clock_windows:
+            # Up to the last complete window, and only requests ahead whose surroundings the clock has covered.
+            covered = self.clock.spans[-1][1]
+            faults = [f for f in self._clock_findings(release_at, covered, loop_rate_hz)[1] if f["level"] == COMPROMISED
+                      and (f["kind"] != "out_of_step" or f["start_s"]+release_at <= covered-2*WINDOW_S)]
+        lost = [b-a for a, b in self.sticks.gaps(release_at, self.sticks.spans[-1][1]) if b-a > RC_OVERRIDE_TIME_S]
+        if faults:
+            text = f"Simulation timing: {faults[-1]['text']}"
         elif lost:
             text = f"Simulation timing: no stick command reached the firmware for {lost[-1]:.1f} s."
         else:
@@ -236,26 +305,9 @@ class Monitor:
         self._close_window()
         self._window = None
         end_at = self.last_at if end_at is None else end_at
-        window = lambda items: [(a, b, value) for a, b, value in items if b > release_at and a < end_at]
         since = lambda a, b: (max(0., a-release_at), min(b, end_at)-release_at)
         controller = 1/(loop_rate_hz or DEFAULT_LOOP_RATE_HZ)
-        findings = []
-        for a, b, frames in window(self.delays):
-            late, (start, end) = frames*self.frame_s, since(a, b)
-            if not self._stale(a, b):
-                if late > COMMAND_PERIOD_S:
-                    findings.append({"level": WARNINGS, "kind": "late_script", "start_s": start, "end_s": end, "delay_s": late,
-                                     "text": f"The test script read firmware data up to {1000*late:.0f} ms late from {start:.0f} to {end:.0f} s."})
-                continue
-            level = COMPROMISED if self._compromising(late, loop_rate_hz) else WARNINGS
-            findings.append({"level": level, "kind": "sensor_delay", "start_s": start, "end_s": end, "frames": frames, "delay_s": late,
-                             "text": f"The firmware worked with sensor data up to {1000*late:.0f} ms old from {start:.0f} to {end:.0f} s."})
-        for a, b, _ in window(self.ahead):
-            start, end = since(a, b)
-            # The clock measures the delay; without a measurement over that time its size is unknown.
-            if not any(f["kind"] == "sensor_delay" and f["start_s"]-WINDOW_S <= end and start <= f["end_s"]+WINDOW_S for f in findings):
-                findings.append({"level": COMPROMISED, "kind": "out_of_step", "start_s": start, "end_s": end,
-                                 "text": f"The firmware ran ahead of the flight dynamics near {start:.1f} s."})
+        runs, findings = self._clock_findings(release_at, end_at, loop_rate_hz)
         silent = self.sticks.gaps(release_at, end_at)
         for a, b in silent:
             gap, (start, end) = b-a, since(a, b)
@@ -274,24 +326,35 @@ class Monitor:
                 f"from {a-release_at:.0f} to {b-release_at:.0f} s" for a, b in unseen[:3])+(" and later." if len(unseen) > 3 else "."))
         if not self.commands and not silent:
             reasons.append("No stick command was recorded during the flight.")
-        cut = [c.full_at for c in (self.clock, self.sticks) if c.full_at is not None and c.full_at < end_at]
-        if cut:
-            reasons.append(f"The evidence was interrupted too often to follow after {max(0., min(cut)-release_at):.0f} s.")
         # A fault that was seen stays, whatever else is missing. Missing evidence outweighs a warning.
         state = (COMPROMISED if any(f["level"] == COMPROMISED for f in findings) else NOT_ASSESSED if reasons else
                  WARNINGS if findings else VERIFIED)
+        # Only the lists are shortened here; the worst entries stay, in the order of time.
+        count = {level: sum(f["level"] == level for f in findings) for level in (COMPROMISED, WARNINGS)}
+        listed = sorted(findings, key=lambda f: (f["level"] != COMPROMISED, f["start_s"]))[:MAX_LISTED]
+        shown = sorted(sorted(runs, key=lambda r: (-r["persistent"], -r["frames"], -r["windows"]))[:MAX_LISTED], key=lambda r: r["start_s"])
+        offsets = {"windows": sum(r["windows"] for r in runs), "intervals": len(runs),
+                   "persistent_intervals": sum(r["persistent"] for r in runs),
+                   "longest_interval_s": max((r["end_s"]-r["start_s"] for r in runs), default=0.),
+                   "largest_frames": max((r["frames"] for r in runs), default=0),
+                   "listed": shown, "truncated": len(runs) > len(shown),
+                   "before_release": {"windows": self.held_offsets, "of_windows": self.held_windows}}
+        ahead = [a for a in self.ahead if a[0] < end_at]
         pauses = [{"at_s": at-release_at, "side": side, "wall_s": wall} for at, side, wall in self.pauses if release_at <= at < end_at]
         flight_s = end_at-release_at
-        return {"state": state, "label": LABELS[state], "reason": " ".join(reasons) or None, "findings": findings,
+        return {"state": state, "label": LABELS[state], "reason": " ".join(reasons) or None, "findings": listed,
+                "finding_count": count, "findings_truncated": len(findings) > len(listed),
                 "evidence": {"frame_period_s": self.frame_s, "frames": self.frames, "released_frames": self.released_frames,
                              "controller_period_s": controller, "firmware_clock_windows": self.clock_windows,
                              "firmware_clock_messages": self.clock_messages, "stick_commands": self.commands,
-                             "largest_clock_offset_s": self.largest_delay_s,
+                             "largest_clock_offset_s": self.largest_delay_s, "clock_offsets": offsets,
+                             "requests_ahead": {"count": sum(a[2] for a in ahead), "intervals": len(ahead)},
                              "coverage": {"flight_s": flight_s,
-                                          "firmware_clock_missing_s": [[a-release_at, b-release_at] for a, b in unseen],
-                                          "stick_commands_missing_s": [list(since(a, b)) for a, b in silent]},
+                                          "firmware_clock_missing_s": [[a-release_at, b-release_at] for a, b in unseen[:MAX_LISTED]],
+                                          "stick_commands_missing_s": [list(since(a, b)) for a, b in silent[:MAX_LISTED]],
+                                          "stick_command_gaps": len(silent), "firmware_clock_gaps": len(unseen)},
                              "repeated_requests_covered": self.repeats_covered, "repeated_requests_answered": self.repeats_answered},
-                "performance": {"pauses": pauses, "answer_time": self.answer.as_dict(release_at),
+                "performance": {"pauses": pauses, "pause_count": self.pause_count, "answer_time": self.answer.as_dict(release_at),
                                 "request_time": self.request.as_dict(release_at)}}
 
 
@@ -305,18 +368,31 @@ def not_assessed(reason):
     return {"state": NOT_ASSESSED, "label": LABELS[NOT_ASSESSED], "reason": reason, "findings": []}
 
 
+UNEXPLAINED = "Late reading by the script and late sensor data look the same here."
+
+
+def _texts(record, *levels):
+    """The first three findings of these levels, how many more there are, and what a clock offset leaves open."""
+    findings = [f for f in record.get("findings") or [] if f.get("level") in levels]
+    texts = [str(f.get("text")) for f in findings]
+    count = record.get("finding_count")
+    more = (sum(count.get(level, 0) for level in levels) if isinstance(count, dict) else len(texts))-3
+    unexplained = any(f.get("kind") == "clock_offset" and not f.get("confirmed", True) for f in findings)
+    return texts[:3]+([f"And {more} more."] if more > 0 else [])+([UNEXPLAINED] if unexplained else [])
+
+
 def qualification(report):
     """What a compromised assessment adds to an outcome, else ``None``. It never replaces the outcome."""
     record = recorded(report)
     if record["state"] != COMPROMISED:
         return None
-    return "This flight's result is not reliable. "+" ".join(f["text"] for f in record["findings"] if f["level"] == COMPROMISED)
+    return "This flight's result is not reliable. "+" ".join(_texts(record, COMPROMISED))
 
 
 def timing_text(report):
     """One line with the state and, unless verified, why and when."""
     record = recorded(report)
-    reasons = ([str(record["reason"])] if record.get("reason") else [])+[str(f.get("text")) for f in record.get("findings") or []][:3]
+    reasons = ([str(record["reason"])] if record.get("reason") else [])+_texts(record, COMPROMISED, WARNINGS)
     return "Simulation timing: "+" ".join([record["label"].removeprefix("Timing ").capitalize()+".", *reasons])
 
 

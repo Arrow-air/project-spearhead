@@ -382,7 +382,7 @@ def _serve(sock, session, output, stop, *, timeout_s=10., duration_s=None, relea
             while waiting.poll(0):
                 following, other = sock.recvfrom(256, socket.MSG_PEEK)
                 if other != peer or following != packet:
-                    session.integrity.request_ahead(session.physics.time)
+                    session.integrity.request_ahead(session.physics.time, session.physics.release_time is not None)
                     break
                 sock.recvfrom(256)
                 session.integrity.repeats_covered += 1
