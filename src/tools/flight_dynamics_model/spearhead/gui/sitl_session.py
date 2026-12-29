@@ -16,7 +16,7 @@ import uuid
 import yaml
 
 from ..aircraft import DEFAULT_AIRCRAFT, PT15_PROFILES
-from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE
+from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE, integrity
 from ..sitl.backend import CONFIG_ROOT, verify_firmware
 from ..sitl.ground_control import MODE_NAMES, session_modes
 from ..sitl.lifecycle import SIMULATION_ENDED
@@ -84,9 +84,11 @@ class RunObserver:
         self.truth_tail = JsonlTail(self.directory / "truth.jsonl")
         self.telemetry_tail = JsonlTail(self.directory / "telemetry.jsonl")
         self.control_tail = JsonlTail(self.directory / "control-events.jsonl")
+        self.integrity_tail = JsonlTail(self.directory / integrity.EVENTS)
         self.notifications = deque(maxlen=200)
         self.status_texts = StatusTexts(self.notifications)
         self.last_command = None
+        self.timing_compromised = False
         self.last_heartbeat_wall = None
         self.history = deque(maxlen=history_limit)
         self.estimates = deque(maxlen=history_limit)
@@ -188,6 +190,10 @@ class RunObserver:
                                        "severity": 4 if row["status"] in ("rejected", "timeout") else 6,
                                        "level": "Warning" if row["status"] in ("rejected", "timeout") else "Info",
                                        "text": row["text"]})
+        for row in self.integrity_tail.read():
+            self.timing_compromised = True
+            self.notifications.append({"time_s": row["time_s"], "source": "Flight Deck", "severity": 4,
+                                       "level": "Warning", "text": row["text"]})
         report = self.directory / "report.json"
         if report.exists():
             try:
@@ -238,6 +244,7 @@ class RunObserver:
                          "notifications": sorted(self.notifications, key=lambda r: r["time_s"]),
                          "flight_setup": self.flight_setup,
                          "command": self.last_command,
+                         "timing_compromised": self.timing_compromised or integrity.qualification(self.report) is not None,
                          "health": firmware_health({} if stale_mavlink else self.messages, t, live=active),
                          "ekf_flags": ekf.get("flags"), "error": error, "rows_seen": self.rows_seen,
                          # Planned end reached; age_s is the wall time since this page's server saw it.

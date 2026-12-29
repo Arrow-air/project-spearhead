@@ -29,6 +29,7 @@
 .fa-tab.fa-tab { border: 0; border-radius: 0; background: none; border-bottom: 2px solid transparent; padding: 10px 2px; margin-right: 14px; }
 .fa-tab.fa-on { color: var(--fd-accent); border-bottom-color: var(--fd-accent); background: #12262b; padding: 10px 4px; }
 .fa-source { margin-left: auto; color: #b7c8d8; font-size: 12px; }
+.fa-source[data-status="qualified"] { color: #f4cc87; }
 .fa-source[data-status="failed"], .fa-source[data-status="not_passed"] { color: #ffb2a8; }
 .fa-empty { margin: 40px 0; color: #a9bccd; font-size: 15px; }
 .fa-message { margin: 14px 0 0; padding: 10px 14px; border: 1px solid #3c5061; border-radius: 8px; background: #12212e; color: #dbe7f3; }
@@ -72,6 +73,7 @@
 .fa-event:hover { color: var(--fd-accent) !important; }
 .fa-outcome { font-weight: 600; font-size: 14px !important; color: #dbe7f3 !important; }
 .fa-passed, .fa-completed { color: #5de3ae !important; }
+.fa-qualified { color: #f4cc87 !important; }
 .fa-failed, .fa-not_passed { color: #ff9a8e !important; }
 .fa-stopped, .fa-incomplete, .fa-unavailable { color: #ffd38a !important; }
 .fa-ok { color: #a9c7b8 !important; }

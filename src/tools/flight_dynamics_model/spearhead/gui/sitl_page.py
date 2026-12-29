@@ -19,6 +19,7 @@ from .flight_setup import (AIRCRAFT, ATMOSPHERES, POINTS, MANEUVERS, MIN_DURATIO
 from ..aircraft import DEFAULT_AIRCRAFT, PT15_PROFILES, aircraft_summary, load_aircraft_config, pusher_options
 from ..sitl.ground_control import QUADPLANE_MODES, PLANE_MODES, MODE_HELP, MODE_NAMES, session_modes
 from ..sitl.doublets import DOUBLETS, doublet_delta
+from ..sitl.integrity import qualification, timing_text
 from ..sitl.hover_doublets import HOVER_DOUBLETS
 from .flight_setup import HOVER_DOUBLET_LABELS
 from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts, settle_view,
@@ -130,6 +131,15 @@ def flight_warnings(result):
 
 def flight_story(view):
     """Plain-language context from recorded state, never a second test verdict."""
+    title, detail, tone, step = _flight_story(view)
+    if not view.get("active") and not view.get("error") and view.get("status") != "STOPPED" and view.get("report"):
+        doubt = qualification(view["report"])
+        if doubt:
+            return title+" · timing compromised", f"{doubt} {detail}", "error" if tone == "error" else "warning", step
+    return title, detail, tone, step
+
+
+def _flight_story(view):
     result = view.get("report") or {}
     if view.get("error"):
         return "Flight needs attention", "The simulator reported an error. Read the message below before starting again.", "error", 2
@@ -296,7 +306,8 @@ def session_state(view, *, launching=False, queued=False, spectating=False, seen
     if view.get("run_id") is None:
         return "READY", "idle"
     verdict = {"PASSED": " · PASSED", "FAILED": " · NOT PASSED", "STOPPED": " · STOPPED", "COMPLETED": ""}.get(status, "")
-    return ("FINISHED" if seen_active else "RECORDED") + verdict, "idle"
+    label = ("FINISHED" if seen_active else "RECORDED") + verdict
+    return (label + " · TIMING COMPROMISED", "warn") if qualification(view.get("report")) else (label, "idle")
 
 
 def flight_plan_text(setup):
@@ -1167,6 +1178,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         ui.label("Understanding this flight").classes("fd-section-title")
                         overview_context = ui.label("").classes("text-sm fd-body-text")
                         report = ui.label("").classes("text-sm")
+                        timing = ui.label("").classes("text-sm")
                         with ui.element("div").classes("fd-result-metrics w-full") as metrics_panel:
                             metric_readouts = {}
                             metric_labels = {}
@@ -2495,6 +2507,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     report.text = (f"{view['status']} · " + (f"FDM target tracking · Roll / pitch RMS {rms[0]:.4f}° / {rms[1]:.4f}°" if rms else result.get("error", "Run ended")))
             else:
                 report.text = ""
+            put(timing, timing_text(result) if result is not None else "")
             # Display updates only; no physics or MAVLink calls from a browser timer.
             if view_mode[0] == "plots" and plots:
                 fresh = refreshed_figures(manager, figure_cache, view, last_plot[0])

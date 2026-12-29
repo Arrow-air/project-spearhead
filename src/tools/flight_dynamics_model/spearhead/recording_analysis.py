@@ -223,6 +223,12 @@ def _read_json(path):
         return None
 
 
+def integrity_outcome(report):
+    """The runner's timing assessment for the page: state, one line, and whether the result is unreliable."""
+    from .sitl.integrity import qualification, recorded, timing_text
+    return {"state": recorded(report)["state"], "text": timing_text(report), "qualification": qualification(report)}
+
+
 def recording_outcome(directory):
     """The recorded outcome, never inferred from flags or recomputed thresholds.
 
@@ -238,7 +244,8 @@ def recording_outcome(directory):
     if not isinstance(report, dict):
         status = "stopped" if stopped else "unavailable"
         return {"status": status, "label": "Stopped · no report" if stopped else "Report unavailable",
-                "passed": None, "checks": {}, "errors": [], "warnings": [], "timeline": [], "acceptance": None, "ended": ended}
+                "passed": None, "checks": {}, "errors": [], "warnings": [], "timeline": [], "acceptance": None, "ended": ended,
+                "integrity": integrity_outcome(None)}
     passed = report.get("passed")
     errors = [str(e) for e in report.get("errors") or []]
     events = _read_json(directory / "events.json")
@@ -263,9 +270,12 @@ def recording_outcome(directory):
         status, label = "not_passed", "Not passed"
     else:
         status, label = "incomplete", "Incomplete · no verdict"
+    integrity = integrity_outcome(report)
+    if integrity["state"] == "timing_compromised":
+        label += " · timing compromised"
     return {"status": status, "label": label, "passed": passed if isinstance(passed, bool) else None,
             "checks": checks, "errors": errors, "acceptance": report.get("acceptance"),
-            "warnings": warnings, "timeline": timeline,
+            "warnings": warnings, "timeline": timeline, "integrity": integrity,
             "test_kind": report.get("test_kind"), "ended": ended,
             "release_at_s": report.get("release_at_s") if _finite(report.get("release_at_s")) else None}
 
@@ -304,7 +314,18 @@ def _recording_info(directory, outcome):
     aircraft = manifest.get("aircraft") if isinstance(manifest.get("aircraft"), dict) else {}
     config = manifest.get("config") or {}
     return {"aircraft": aircraft.get("label") or aircraft.get("id"), "scenario": config.get("scenario") or outcome.get("test_kind"),
-            "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz"), "air": _recorded_air(manifest)}
+            "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz"), "air": _recorded_air(manifest),
+            "wind": _recorded_wind(manifest)}
+
+
+def _recorded_wind(manifest):
+    """The set wind in words with its onset; a recording without one had the wind step in at release."""
+    wind = manifest.get("wind")
+    if not isinstance(wind, dict) or not _finite(wind.get("speed_m_s")):
+        return None
+    onset = "from the start" if wind.get("onset") == "air_start" else "stepping in at release"
+    parts = [f"{wind['speed_m_s']:g} m/s from {wind.get('from_deg', 0):g}° {onset}"] if wind["speed_m_s"] else []
+    return "Wind "+" + ".join([*parts, *(["gust"] if wind.get("gusts") else [])]) if parts or wind.get("gusts") else None
 
 
 def _recorded_air(manifest):

@@ -24,6 +24,9 @@ const PRESETS = {
 const MAX_PER_PLOT = 6;
 const MAX_SIGNALS = 24;
 
+function sourceStatus(outcome) {
+  return outcome.passed && outcome.integrity?.state === "timing_compromised" ? "qualified" : outcome.status || "";
+}
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -402,10 +405,10 @@ export default {
       const rec = o.recording || {};
       this.meta.textContent = `${rec.aircraft || "Aircraft not recorded"}  ·  SITL recording  /  ${fmt(w1 - w0, 1)} s  /  ${o.samples} samples`
         + (finite(o.sample_interval_s) ? `  ·  ${fmt(1 / o.sample_interval_s, 0)} Hz FDM` : "")
-        + `  ·  ${rec.air || "air not recorded"}`;
+        + `  ·  ${rec.air || "air not recorded"}` + (rec.wind ? `  ·  ${rec.wind}` : "");
       const out = o.outcome || {};
       this.source.textContent = `FDM truth${o.dataflash_logs ? " + DataFlash" : " only"}  ·  ${out.label || "—"}`;
-      this.source.dataset.status = out.status || "";
+      this.source.dataset.status = sourceStatus(out);
       this.ov.slider.min = w0; this.ov.slider.max = w1; this.ov.slider.step = o.sample_interval_s || .01;
       this.renderMetrics(); this.renderChecks(); this.renderModes(); this.markGroups();
       this.ov.origin.textContent = `Time origin: t = 0 at ${fmt(o.t0_s, 3)} s simulation time (${o.time_origin}). `
@@ -424,7 +427,7 @@ export default {
       if (o.summary) {
         const rec = o.summary.recording || {}, out = o.summary.outcome || {};
         this.source.textContent = `${rec.aircraft || "Aircraft not recorded"}  ·  ${out.label || "—"}`;
-        this.source.dataset.status = out.status || "";
+        this.source.dataset.status = sourceStatus(out);
         if (first) this.renderChecks(out);
       }
       if (first || o.status?.state !== "running") this.status(text);       // phase changes, not every percent
@@ -447,7 +450,9 @@ export default {
       const out = outcome || this.s.overview.outcome || {};
       const box = this.ov.checks;
       box.replaceChildren(el("h2", "", "Recorded outcome"));
-      const badge = el("p", `fa-outcome fa-${out.status}`, out.label || "—"); box.appendChild(badge);
+      const timing = out.integrity || {}, compromised = timing.state === "timing_compromised";
+      const badge = el("p", `fa-outcome fa-${compromised && out.passed ? "qualified" : out.status}`, out.label || "—"); box.appendChild(badge);
+      if (timing.qualification) box.appendChild(el("p", "fa-warn", "! " + timing.qualification));
       const checks = Object.entries(out.checks || {});
       if (!checks.length) box.appendChild(el("p", "", "No individual check flags in this report."));
       for (const [k, v] of checks) box.appendChild(el("p", v ? "fa-ok" : "fa-bad", (v ? "✓ " : "✕ ") + k.replaceAll("_", " ")));
@@ -457,6 +462,7 @@ export default {
       }
       for (const e of out.errors || []) box.appendChild(el("p", "fa-bad", e));
       for (const w of out.warnings || []) box.appendChild(el("p", "fa-warn", "! " + w));
+      if (timing.text && !compromised) box.appendChild(el("p", timing.state === "timing_warnings" ? "fa-warn" : "fa-note", timing.text));
       if ((out.timeline || []).length) {
         const more = el("details", "fa-note"); more.append(el("summary", "", "Event timeline"));
         for (const row of out.timeline) more.appendChild(el("p", "", `${fmt(row.time_s, 2)} s · ${row.event}`));
@@ -913,5 +919,5 @@ export default {
   },
 };
 
-export { rangeOf, placeSignal, presetPanes, canOverlay, linkedToFdm, availablePresets, niceTicks, fmt, PRESETS, MAX_SIGNALS,
+export { sourceStatus, rangeOf, placeSignal, presetPanes, canOverlay, linkedToFdm, availablePresets, niceTicks, fmt, PRESETS, MAX_SIGNALS,
          preparingText, logNote, clockNote };
