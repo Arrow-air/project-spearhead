@@ -3,9 +3,11 @@
 from dataclasses import asdict, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import subprocess
 import threading
@@ -16,6 +18,7 @@ import yaml
 
 from . import DATASET, FIRMWARE_COMMIT, FIRMWARE_TAG, FIRMWARE_VERSION, sitl_home
 from .actuators import ActuatorMap, Channel
+from .integrity import Monitor
 from .physics import Physics, full_trim
 from .protocol import ServoFrame, encode_sensor
 from ..aircraft import PT15_PROFILES, aircraft_summary, load_aircraft_config
@@ -232,6 +235,7 @@ class Session:
         self.last_record = None
         self.release_requested = threading.Event()
         self.pending_air_start = None
+        self.integrity = Monitor(getattr(physics, "rate_hz", 200))
 
     def air_start(self, state):
         """Queue a logged bootstrap teleport, permitted only before release."""
@@ -327,6 +331,10 @@ class Session:
         return reply
 
 
+# The firmware waits longer than this for an answer before it repeats a packet (SIM_JSON.cpp).
+FIRMWARE_WAIT_S = 1.
+
+
 def serve(sock, session, output, stop, *, timeout_s=10., duration_s=None, release_file=None):
     """Run the lockstep loop; model data files are loaded once for the whole flight."""
     from .._paths import frozen_data_files
@@ -339,6 +347,9 @@ def _serve(sock, session, output, stop, *, timeout_s=10., duration_s=None, relea
     """Return on duration/stop; fail explicitly on invalid traffic or silence."""
     sock.settimeout(.2)
     last_rx = time.monotonic()
+    waiting = select.poll()
+    waiting.register(sock.fileno(), select.POLLIN)
+    answered = -math.inf
     with Path(output).open("x") as log:
         while not stop.is_set():
             try:
@@ -347,15 +358,37 @@ def _serve(sock, session, output, stop, *, timeout_s=10., duration_s=None, relea
                 if time.monotonic() - last_rx > timeout_s:
                     raise TimeoutError("No valid SITL control packet within timeout")
                 continue
+            received = time.monotonic()
             before = session.accepted
             if release_file is not None and Path(release_file).is_file():
                 if Path(release_file).read_text().strip() != "release":
                     raise ValueError("Release file must contain the explicit word 'release'")
                 session.release()
             reply = session.process(packet, peer)
+            if session.accepted == before:
+                # A repeat of the frame that was just answered. The firmware sends it after waiting over a
+                # second. Read soon after the answer, it was sent before the answer arrived; followed by
+                # another packet, it is out of date. Answering either would leave the firmware one frame
+                # behind for good. Only a repeat after a new full wait means that the answer was lost.
+                if received-answered > FIRMWARE_WAIT_S and not waiting.poll(0):
+                    sock.sendto(reply, peer)
+                    answered = time.monotonic()
+                    session.integrity.repeats_answered += 1
+                else:
+                    session.integrity.repeats_covered += 1
+                last_rx = time.monotonic()
+                continue
+            # Repeats that queued up during a slow frame are covered by the one answer sent now.
+            while waiting.poll(0):
+                following, other = sock.recvfrom(256, socket.MSG_PEEK)
+                if other != peer or following != packet:
+                    session.integrity.request_ahead(session.physics.time)
+                    break
+                sock.recvfrom(256)
+                session.integrity.repeats_covered += 1
             sock.sendto(reply, peer)
-            last_rx = time.monotonic()
-            if session.accepted != before:
-                log.write(json.dumps(session.last_record, allow_nan=False) + "\n")
+            last_rx = answered = time.monotonic()
+            session.integrity.exchanged(received, last_rx, session.physics.time, not session.physics.hold)
+            log.write(json.dumps(session.last_record, allow_nan=False) + "\n")
             if duration_s is not None and session.physics.time >= duration_s:
                 return

@@ -14,6 +14,7 @@ from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_fir
 from .__main__ import telemetry_record
 from .flight import parameters_match
 from .flight_record import add_flight_record
+from .integrity import warn_integrity
 from .lifecycle import handle_stop_signals, stop_firmware
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home, sitl_home_argument
 from .quad import quad_parameters, ground_home_matches
@@ -168,6 +169,7 @@ def run(args):
                     now = physics.time
                     if msg is not None and msg.get_type() != "BAD_DATA":
                         kind = msg.get_type(); telemetry[kind] = msg.to_dict()
+                        session.integrity.telemetry(telemetry[kind], physics.time)
                         tlog.write(json.dumps({"fdm_time_s": now, **telemetry_record(msg.to_dict())})+"\n")
                         if kind == "HEARTBEAT":
                             link.target_system, link.target_component = msg.get_srcSystem(), msg.get_srcComponent()
@@ -204,6 +206,10 @@ def run(args):
                         elif kind == "EKF_STATUS_REPORT" and takeoff_at is not None:
                             if msg.flags & 63 != 63 or msg.flags & (1024|32768):
                                 raise RuntimeError("EKF lost navigation validity during ground flight")
+                    notice = session.integrity.notice(physics.release_time, loop_rate_hz=params.get("SCHED_LOOP_RATE"))
+                    if notice:
+                        warn_integrity(output, now, notice)
+                        event("simulation_integrity", text=notice)
                     if "HEARTBEAT" not in telemetry:
                         continue
                     if now > 22 and not home_requested:
@@ -231,6 +237,7 @@ def run(args):
                     if now-last_rc >= .05:
                         link.mav.rc_channels_override_send(link.target_system,link.target_component,
                                                            1500,1500,1500 if takeoff_at is not None else 1000,1500,1500,1500,1500,1500)
+                        session.integrity.command(physics.time)
                         last_rc = now
                     if takeoff_at is not None:
                         state = physics.state.copy()
@@ -255,6 +262,7 @@ def run(args):
             report.update(firmware_shutdown=shutdown, normal_arm=arm_ack, mission_accepted=mission.accepted, firmware_disarmed=disarmed,
                           observed_parameters=observed, ground_home_confirmed=home_confirmed,
                           flight_start_s=takeoff_at, wall_s=time.monotonic()-started, simulated_s=physics.time,
+                          integrity=session.integrity.assess(physics.release_time, loop_rate_hz=params.get("SCHED_LOOP_RATE")),
                           errors=errors, final_mode=telemetry.get("HEARTBEAT",{}).get("custom_mode"))
             if physics.failure is not None:
                 add_flight_record(report, output, physics.release_time, events=events, failure=manifest["failure"])

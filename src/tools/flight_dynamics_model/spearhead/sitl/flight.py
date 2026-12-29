@@ -21,6 +21,7 @@ from .ground_control import ModeCommands
 from .doublets import DOUBLETS, doublet_plan, doublet_delta, doublet_mode, analyse_doublet
 from .back_transition import back_transition_command, analyse_back_transition, forward_release_ready, HOVER_MODE
 from .flight_record import add_flight_record
+from .integrity import warn_integrity
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
 
@@ -233,7 +234,7 @@ def run(args):
     stop, failures = threading.Event(), []
     process = link = None
     events, telemetry, telemetry_times = [], {}, {}
-    version, armed_at, release_at, air_started_at = None, None, None, None
+    version = armed_at = release_at = air_started_at = ended_at = None
     airspeed_calibrated = False
     home_requested = home_confirmed = False
     arm_ack = False
@@ -310,7 +311,8 @@ def run(args):
                         kind = msg.get_type()
                         telemetry[kind] = msg.to_dict()
                         telemetry_times[kind] = physics.time
-                        tlog.write(json.dumps({"fdm_time_s": physics.time,
+                        session.integrity.telemetry(telemetry[kind], telemetry_times[kind])
+                        tlog.write(json.dumps({"fdm_time_s": telemetry_times[kind],
                                                **telemetry_record(msg.to_dict())}) + "\n")
                         if kind == "HEARTBEAT":
                             link.target_system, link.target_component = msg.get_srcSystem(), msg.get_srcComponent()
@@ -354,6 +356,10 @@ def run(args):
                     if "HEARTBEAT" not in telemetry:
                         continue
                     now = physics.time
+                    notice = session.integrity.notice(release_at, loop_rate_hz=params.get("SCHED_LOOP_RATE"))
+                    if notice:
+                        warn_integrity(output, now, notice)
+                        event("simulation_integrity", text=notice)
                     if interactive:
                         mode_commands.update(link, None if msg is None else msg.to_dict(),
                                              ready=release_at is not None)
@@ -461,6 +467,7 @@ def run(args):
                                                                    params[f"SERVO{channel.number}_TRIM"], delta)
                     if now-last_rc >= .05:
                         link.mav.rc_channels_override_send(link.target_system, link.target_component, *rc)
+                        session.integrity.command(physics.time)
                         if tuple(rc) != last_rc_values:
                             event("pilot_command", rc_pwm=rc.copy())
                             last_rc_values = tuple(rc)
@@ -472,6 +479,7 @@ def run(args):
                         if back_transition and (not 5 < -x[2] < 120 or physics.true_airspeed() > 30):
                             raise RuntimeError("Forward-to-hover diagnostic altitude/airspeed envelope exceeded")
                         if now-release_at >= args.duration:
+                            ended_at = now
                             break
                 else:
                     raise TimeoutError("Flight wall-clock deadline exceeded")
@@ -510,6 +518,7 @@ def run(args):
             if link is not None:
                 link.close()
             report["wall_s"] = time.monotonic()-started
+            report["integrity"] = session.integrity.assess(release_at, ended_at, loop_rate_hz=params.get("SCHED_LOOP_RATE"))
             report["simulated_s"] = physics.time
             if is_doublet or back_transition:
                 analysis = (analyse_doublet(output / "truth.jsonl", initial, plan, args.duration, release_at) if is_doublet else

@@ -23,6 +23,7 @@ from ..propulsion import lift_curve, lift_propulsion
 from .flight_record import add_flight_record
 from .fbwa_command import CRUISE_RAMP_S, CRUISE_TAS_M_S, FIXED_THROTTLE, PostTransition, cruise_target
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
+from .integrity import warn_integrity
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, home_altitude_matches, sitl_home, sitl_home_argument
@@ -193,7 +194,7 @@ def run(args):
     link = process = None
     armed_at = release_at = None
     hold_ceiling = hover_hold_ceiling(-manifest["initial_state"][2])
-    forward_confirmed_at = None
+    forward_confirmed_at = ended_at = None
     post = PostTransition(cruise) if transition and cruise is not None else None
     lift_idle_pwm = int(np.ceil(params["Q_M_PWM_MIN"]+params["Q_M_SPIN_ARM"]*(params["Q_M_PWM_MAX"]-params["Q_M_PWM_MIN"])))+1
     version = arm_ack = controls_ready = False
@@ -260,7 +261,9 @@ def run(args):
                     msg = link.recv_match(blocking=True, timeout=.02)
                     if msg is not None and msg.get_type() != "BAD_DATA":
                         kind = msg.get_type(); telemetry[kind] = msg.to_dict()
-                        tlog.write(json.dumps({"fdm_time_s": physics.time, **telemetry_record(msg.to_dict())})+"\n")
+                        arrived = physics.time
+                        session.integrity.telemetry(telemetry[kind], arrived)
+                        tlog.write(json.dumps({"fdm_time_s": arrived, **telemetry_record(msg.to_dict())})+"\n")
                         if kind == "HEARTBEAT":
                             link.target_system, link.target_component = msg.get_srcSystem(), msg.get_srcComponent()
                             link.mav.heartbeat_send(6,8,0,0,4)
@@ -308,6 +311,10 @@ def run(args):
                     if "HEARTBEAT" not in telemetry:
                         continue
                     now = physics.time
+                    notice = session.integrity.notice(release_at, loop_rate_hz=params["SCHED_LOOP_RATE"])
+                    if notice:
+                        warn_integrity(output, now, notice)
+                        event("simulation_integrity", text=notice)
                     if now > 22 and not home_requested:
                         link.mav.command_int_send(link.target_system, link.target_component, 0, 179, 0, 0,
                                                   0,0,0,0,round(ground_home[0]*1e7),round(ground_home[1]*1e7),ground_home[2])
@@ -352,6 +359,7 @@ def run(args):
                         _, rc = hover_doublet_command(plan, now-release_at, telemetry["HEARTBEAT"]["custom_mode"])
                     if now-last_rc >= .05:
                         link.mav.rc_channels_override_send(link.target_system,link.target_component,*rc); last_rc = now
+                        session.integrity.command(physics.time)
                     if armed_at is not None and release_at is None and now-armed_at >= 4:
                         if not arm_ack or not home_confirmed or telemetry["HEARTBEAT"]["custom_mode"] != 17 or telemetry.get("EKF_STATUS_REPORT",{}).get("flags",0)&63 != 63:
                             continue
@@ -370,6 +378,7 @@ def run(args):
                         if transition and physics.true_airspeed() > 30:
                             raise RuntimeError("Transition diagnostic exceeded the 30 m/s true-airspeed limit")
                         if now-release_at >= args.duration:
+                            ended_at = now
                             break
                 else:
                     raise TimeoutError("Quad hover wall-clock deadline exceeded")
@@ -392,7 +401,8 @@ def run(args):
             if link is not None: link.close()
             report.update(firmware_shutdown=shutdown, normal_arm=arm_ack, ground_home_confirmed=home_confirmed, observed_parameters=observed, release_at_s=release_at,
                           final_mode=telemetry.get("HEARTBEAT",{}).get("custom_mode"), errors=errors,
-                          wall_s=time.monotonic()-started, simulated_s=physics.time)
+                          wall_s=time.monotonic()-started, simulated_s=physics.time,
+                          integrity=session.integrity.assess(release_at, ended_at, loop_rate_hz=params["SCHED_LOOP_RATE"]))
             if plan:
                 report.update(analyse_hover_doublet(output / "truth.jsonl", release_at, args.duration, manifest["initial_state"], plan))
                 if report.get("error") or errors:
