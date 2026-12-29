@@ -37,6 +37,8 @@ positive pitch raises the nose and +90 deg yaw points the nose east (+X).
 
 from __future__ import annotations
 
+from functools import lru_cache
+import hashlib
 import math
 from pathlib import Path
 
@@ -64,7 +66,7 @@ CAMERA_TARGET_GLB = (0.0, -0.02, 0.28)
 VISUAL_REFERENCE = (
     "3D model: preliminary visual reconstruction of the PT1.5 hardware (not to scale for "
     "clearances). Lift: 4 × MAD V8013 PRO 150KV · FLUXER PRO 26×7.8 · MAD AMPX 80A V2.0 "
-    "DroneCAN. Pusher: Hobbywing Platinum FW 5230 380KV · APC 20×12 · MAD AMPX 80A V2.0 · "
+    "DroneCAN. Pusher: Hobbywing Platinum FW 5230 190KV · wooden 20×12 · MAD AMPX 80A V2.0 · "
     "separate pusher battery. Pixhawk 6C · ArduPlane. Mounts, skids, hinges, rotor heights "
     "and colours are visual estimates.")
 
@@ -209,10 +211,24 @@ def recorded_aircraft(manifest):
     return aircraft if isinstance(aircraft, dict) else {}
 
 
-def _lift_curve(aircraft):
-    """The run's static lift curve and nominal voltage, if this server holds that file."""
+def _lift_curve(aircraft, rho=None):
+    """The run's static lift curve and nominal voltage, if this server holds that file.
+
+    A run in an atmosphere names its lift model; the curve is that model at the row's recorded air
+    density. An older run names a bench curve, valid at the one density it was flown at.
+    """
     from ..propulsion import load_static_performance
     path, voltage = (aircraft or {}).get("lift_performance_path"), (aircraft or {}).get("battery_voltage_v")
+    model = (aircraft or {}).get("lift_performance_model")
+    if isinstance(model, dict) and isinstance(model.get("path"), str) and _finite(voltage) and _finite(rho):
+        from ..lift_motor import load_density_performance
+        local = PROPULSION_DATA / Path(model["path"]).name
+        try:
+            if _file_sha256(str(local), local.stat().st_mtime_ns) != model.get("sha256"):
+                return None, None   # not the data this run was flown with
+            return load_density_performance(local).at(rho), float(voltage)
+        except (OSError, ValueError):
+            return None, None
     if not isinstance(path, str) or not path.endswith(".csv") or not _finite(voltage):
         return None, None
     local = PROPULSION_DATA / Path(path).name
@@ -222,6 +238,11 @@ def _lift_curve(aircraft):
         return load_static_performance(local), float(voltage)
     except (OSError, ValueError):
         return None, None
+
+
+@lru_cache(maxsize=8)
+def _file_sha256(path, modified_ns):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def _rounded(value, digits):
@@ -240,7 +261,7 @@ def propulsion_readout(view):
     channels = _lift_channels(manifest)
     delivered = _fraction_list(control.get("lift_motor_throttles"))
     requested = _fraction_list(commanded.get("lift_motor_throttles"))
-    curve, voltage = _lift_curve(aircraft) if delivered else (None, None)
+    curve, voltage = _lift_curve(aircraft, row.get("air_density_kg_m3")) if delivered else (None, None)
     samples = None
     if curve is not None:
         try:
@@ -527,6 +548,7 @@ ENGINEERING_ITEMS = (
     ("alpha", "Angle of attack", "°", "Recorded angle of attack; hidden below 1 m/s true airspeed"),
     ("beta", "Sideslip", "°", "Recorded sideslip angle; hidden below 1 m/s true airspeed"),
     ("tas", "True airspeed", "m/s", "Recorded air-relative speed (wind removed by the FDM)"),
+    ("eas", "Equivalent airspeed", "m/s", "True airspeed × √(air density / 1.225): what the pitot pressure means to the firmware"),
     ("groundspeed", "Groundspeed", "m/s", "Horizontal earth-relative speed"),
     ("inertial", "Inertial speed", "m/s", "Magnitude of the 3-D inertial velocity; the hover acceptance speed"),
     ("roll", "Roll", "°", "FDM truth"),
@@ -545,9 +567,12 @@ ENGINEERING_ITEMS = (
     ("duty", "Pusher requested duty", "%", "Electrical duty requested from the motor model"),
     ("pusher_current", "Pusher current", "A", "Model estimate"),
     ("pusher_thrust", "Pusher thrust", "N", "Model estimate"),
+    ("density", "Air density", "kg/m³", "At the aircraft, from the flight's atmosphere"),
+    ("amsl", "Altitude above sea level", "m", "Airfield elevation + height above the airfield"),
     ("wind", "Wind", "m/s", "Steady wind and gust at the aircraft, horizontal speed and the direction it blows from"),
     ("pack", "Lift pack", "V / A", "Simulated lift battery voltage and current"),
     ("coverage", "Aero coverage", "", "Whether this sample's control inputs lie within the measured aerodynamic data"),
+    ("tail", "Tail −2° increment", "", "How the tail correction is obtained here: CFD cases cover 17–28 m/s and small angles of attack"),
 )
 
 
@@ -569,6 +594,11 @@ def engineering_values(view):
     if tas is not None and tas >= 1:
         values["alpha"], values["beta"] = _deg_text(row.get("alpha_deg"), 2), _deg_text(row.get("beta_deg"), 2)
     values["tas"] = _text(tas, 2)
+    values["eas"] = _text(row.get("equivalent_airspeed_m_s"), 2)
+    values["density"] = _text(row.get("air_density_kg_m3"), 4)
+    elevation = ((view.get("manifest") or {}).get("atmosphere") or {}).get("elevation_m")
+    if finite and _finite(elevation):
+        values["amsl"] = _text(elevation-state[2], 1)
     values["groundspeed"] = _text(speeds["groundspeed"], 2)
     values["inertial"] = _text(speeds["inertial_speed"], 2)
     fdm = None
@@ -602,6 +632,9 @@ def engineering_values(view):
     battery = (row.get("sensor") or {}).get("battery") or {}
     if _finite(battery.get("voltage")):
         values["pack"] = f"{_text(battery['voltage'], 1)} / {_text(battery.get('current'), 0)}"
+    tail = row.get("tail_increment_coverage")
+    if isinstance(tail, (list, tuple)) and len(tail) == 2 and isinstance(tail[0], str) and isinstance(tail[1], (list, tuple)):
+        values["tail"] = "held: " + ", ".join(map(str, tail[1])) if tail[0] == "held" else tail[0]
     coverage = row.get("control_coverage")
     if isinstance(coverage, dict) and "within_measured_coverage" in coverage:
         outside = sorted(set(coverage.get("extrapolated_surfaces") or ()) | set(coverage.get("held_surfaces") or ()))
@@ -619,8 +652,8 @@ VISUAL_HARDWARE = (
     ("Lift propeller", ("lift_propeller",), {"diameter_in": 26., "pitch_in": 7.8, "label": "FLUXER PRO 26×7.8"}),
     # The Platinum FW 5230 is sold as 5230 and 5230SL; both are the PT1.5 pusher motor.
     ("Pusher motor", ("pusher_estimate", "motor"),
-     {"maker": "HOBBYWING", "family": r"(?:FW)?5230(?:SL)?", "kv": 380., "label": "Hobbywing Platinum FW 5230 380KV"}),
-    ("Pusher propeller", ("pusher_estimate", "propeller"), {"diameter_in": 20., "pitch_in": 12., "label": "APC 20×12"}),
+     {"maker": "HOBBYWING", "family": r"(?:FW)?5230(?:SL)?", "kv": 190., "label": "Hobbywing Platinum FW 5230 190KV"}),
+    ("Pusher propeller", ("pusher_estimate", "propeller"), {"diameter_in": 20., "pitch_in": 12., "label": "Wooden 20×12"}),
 )
 SIZE_TOLERANCE_IN = .05
 KV_TOLERANCE = .5

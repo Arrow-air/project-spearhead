@@ -8,6 +8,7 @@ import yaml
 
 from ..aircraft import (AIRCRAFT_CONFIGS, DEFAULT_AIRCRAFT, PT15_PROFILES, load_aircraft_config, pusher_options,
                         selected_pusher_option)
+from ..atmosphere import CUSTOM, DEFAULT_PRESET, PRESETS, Atmosphere
 from ..sitl.backend import CONFIG_ROOT
 from ..sitl import failures as failure_model
 
@@ -46,15 +47,16 @@ for choices in (POINTS, MANEUVERS):   # Every PT1.5 profile flies the same point
 MIN_DURATION = {"steps": 118, "elevator": 45, "transition": 60, "back_transition": 60,
                 **{key: 45 for key in DOUBLET_LABELS}}
 # Body x from the CFD origin (wing root quarter-chord), forward positive. The 14 October
-# drawing puts the lift-rotor centroid at x = -37.5 mm; 22 m/s margins are October AeroDB
-# estimates at z = +65 mm (reference density 1.092, flown at 1.021, 22 kg) and move with any
-# aerodynamic correction.
+# drawing puts the lift-rotor centroid at x = -37.5 mm. Static margins: default aircraft (24 kg,
+# tail at -2 deg) at 22 m/s true airspeed, 100 m above Ankara in standard air, z = +65 mm
+# (cg_card.py; tests/test_flight_setup.py recomputes them). They are model estimates and move with
+# the air density, because the trim angle of attack does.
 TRANSITION_CGS = {
-    "target40": "PT1.5 target · x −40 mm (SM ≈ 5.5 %, default)",
-    "pt1_log": "PT1 logged · x −47.5 mm (SM ≈ 4 %)",
-    "aft60": "Aft · x −60 mm (SM ≈ 1.5 %)",
-    "forward25": "Forward · x −25 mm (SM ≈ 9 %)",
-    "forward0": "Forward · x 0 mm (SM ≈ 14 %, elevator-limited)",
+    "target40": "PT1.5 target · x −40 mm (SM ≈ 7.5 %, default)",
+    "pt1_log": "PT1 logged · x −47.5 mm (SM ≈ 5.7 %)",
+    "aft60": "Aft · x −60 mm (SM ≈ 3 %)",
+    "forward25": "Forward · x −25 mm (SM ≈ 11 %)",
+    "forward0": "Forward · x 0 mm (SM ≈ 17 %)",
 }
 TRANSITION_CG_X = {"target40": -.040, "pt1_log": -.0475, "aft60": -.060, "forward25": -.025, "forward0": 0.}
 # Build-up estimate of the CG height below the origin; unmeasured.
@@ -71,6 +73,9 @@ FAILURES = {
 # Pusher motor options of the PT1.5 profile the page offers.
 PUSHERS = pusher_options(DEFAULT_AIRCRAFT)
 DEFAULT_PUSHER = selected_pusher_option(DEFAULT_AIRCRAFT)
+# The first entry a visitor sees is the default. Custom takes the elevation and temperature as typed.
+ATMOSPHERES = {DEFAULT_PRESET: PRESETS[DEFAULT_PRESET].label,
+               **{key: preset.label for key, preset in PRESETS.items()}, CUSTOM: "Custom"}
 # A gust reaches its peak 1.5 s after it starts; same direction as the steady wind.
 GUST_START_S, GUST_DURATION_S = 20., 3.
 TRANSITION_PARAMETERS = {
@@ -121,10 +126,39 @@ class FlightSetup:
     failure: str = "none"
     failure_time_s: float = 20
     pusher: str | None = None   # None: the choice of the named aircraft's profile
+    # Air at the airfield: a preset or "custom". Earlier aircraft have none: they fly at the one density
+    # their profile was built for. ``altitude_m`` stays the height above the airfield.
+    atmosphere: str | None = None
+    elevation_m: float | None = None              # airfield elevation, m AMSL
+    airfield_temperature_c: float | None = None   # None: standard temperature at that elevation
 
     def __post_init__(self):
         if self.pusher is None and self.aircraft in (*AIRCRAFT, *EARLIER_AIRCRAFT):
             object.__setattr__(self, "pusher", aircraft_pushers(self.aircraft)[1])
+        if self.aircraft in AIRCRAFT and self.atmosphere is None and self.elevation_m is None:
+            object.__setattr__(self, "atmosphere", DEFAULT_PRESET)
+        if self.atmosphere in PRESETS and self.elevation_m is None and self.airfield_temperature_c is None:
+            preset = PRESETS[self.atmosphere]
+            object.__setattr__(self, "elevation_m", preset.elevation_m)
+            object.__setattr__(self, "airfield_temperature_c", preset.temperature_c)
+
+    @property
+    def air(self):
+        """The selected ``Atmosphere``, or ``None`` for an earlier aircraft."""
+        return None if self.atmosphere is None else Atmosphere(self.elevation_m, self.airfield_temperature_c)
+
+    def _validate_atmosphere(self):
+        if self.aircraft in EARLIER_AIRCRAFT:
+            if (self.atmosphere, self.elevation_m, self.airfield_temperature_c) != (None, None, None):
+                raise ValueError(f"{EARLIER_AIRCRAFT[self.aircraft]} has propulsion data for one air density and no selectable atmosphere")
+            return
+        if self.atmosphere not in ATMOSPHERES:
+            raise ValueError("Choose a supported atmosphere")
+        self.air   # Raises for an unsupported elevation or temperature; nothing is clamped.
+        if self.atmosphere in PRESETS:
+            preset = PRESETS[self.atmosphere]
+            if (self.elevation_m, self.airfield_temperature_c) != (preset.elevation_m, preset.temperature_c):
+                raise ValueError("Select Custom to edit the airfield elevation or temperature")
 
     def validate(self):
         if self.aircraft not in (*AIRCRAFT, *EARLIER_AIRCRAFT) or self.initial_point not in POINTS[self.aircraft]:
@@ -138,6 +172,7 @@ class FlightSetup:
             raise ValueError("Wind, gust and failure time must be finite numbers")
         if not (0 <= self.wind_speed_m_s <= 15 and 0 <= self.gust_m_s <= 10 and 0 <= self.wind_from_deg < 360):
             raise ValueError("Wind 0–15 m/s from 0–359°, gust 0–10 m/s")
+        self._validate_atmosphere()
         if self.failure not in FAILURES:
             raise ValueError("Choose a supported failure")
         if self.pusher not in aircraft_pushers(self.aircraft)[0]:
@@ -215,6 +250,8 @@ class FlightSetup:
                             "gusts": [{"start_s": GUST_START_S, "duration_s": GUST_DURATION_S,
                                        "speed_m_s": float(self.gust_m_s), "from_deg": float(self.wind_from_deg)}]
                             if self.gust_m_s else []}
+        if self.atmosphere is not None:
+            data["atmosphere"] = self.air.as_config()
         if self.failure != "none":
             data["failure"] = {"kind": self.failure, "start_s": float(self.failure_time_s)}
         if self.aircraft in PT15_PROFILES:

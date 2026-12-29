@@ -775,8 +775,11 @@ def test_malformed_lift_geometry_is_not_legacy_and_cannot_hide_other_recordings(
     cases.update({f"bad-{i}": (rotors, " · lift geometry not confirmed") for i, rotors in enumerate(UNCONFIRMED_ROTORS)})
     for name, (rotors, _) in cases.items():
         directory = _finished_recording(tmp_path, name)
-        (directory / "manifest.json").write_text(json.dumps({"aircraft": {"id": "pt15", "lift_positions_body_m": rotors}}))
-    _finished_recording(tmp_path, "absent")   # no rotor stations recorded at all
+        (directory / "manifest.json").write_text(json.dumps({"aircraft": {"id": "pt15_190kv", "lift_positions_body_m": rotors}}))
+    _finished_recording(tmp_path, "absent", aircraft="pt15_190kv")   # no rotor stations recorded at all
+    earlier = _finished_recording(tmp_path/"other", "november")
+    (earlier / "manifest.json").write_text(json.dumps({"aircraft": {"id": "pt15", "lift_positions_body_m": GOOD_ROTORS}}))
+    assert sitl_session.recording_label("november", earlier) == "november · earlier aircraft"
     expected = {name: name+suffix for name, (_, suffix) in cases.items()} | {"absent": "absent · lift geometry not confirmed"}
     assert {name: sitl_session.recording_label(name, tmp_path / name) for name in expected} == expected
     assert SITLManager(root=tmp_path).completed_runs() == expected

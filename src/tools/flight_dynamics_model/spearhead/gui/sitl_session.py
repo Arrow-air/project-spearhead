@@ -15,7 +15,7 @@ import uuid
 
 import yaml
 
-from ..aircraft import PT15_PROFILES
+from ..aircraft import DEFAULT_AIRCRAFT, PT15_PROFILES
 from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE
 from ..sitl.backend import CONFIG_ROOT, verify_firmware
 from ..sitl.ground_control import MODE_NAMES, session_modes
@@ -137,6 +137,8 @@ class RunObserver:
                         saved["transition_parameters"] = (self.manifest or {}).get("transition_plan", {}).get("parameter_set", "first_transition_2026_10_09")
                     if saved.get("initial_point") == "hover30":
                         saved["initial_point"] = "custom_hover"
+                    if saved.get("aircraft") == DEFAULT_AIRCRAFT and "atmosphere" not in saved:
+                        raise ValueError("Recorded without an atmosphere")   # never filled with today's default
                     self.flight_setup = FlightSetup(**saved).validate().as_dict()
             except (OSError, TypeError, ValueError):
                 pass  # Optional labels must not prevent observing/stopping a run.
@@ -627,5 +629,7 @@ def recording_label(run_id, directory):
         return run_id + " · aircraft not recorded"
     if aircraft.get("id") == "reference_design":
         return run_id + " · reference design"
+    if aircraft.get("id") in PT15_PROFILES and aircraft["id"] != DEFAULT_AIRCRAFT:
+        run_id += " · earlier aircraft"
     geometry = lift_geometry(aircraft.get("lift_positions_body_m"))
     return run_id + {"current": "", "legacy": " · legacy geometry (before 14 Oct)"}.get(geometry, " · lift geometry not confirmed")

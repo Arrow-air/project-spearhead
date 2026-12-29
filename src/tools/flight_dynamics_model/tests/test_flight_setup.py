@@ -287,7 +287,7 @@ def test_recordings_with_old_geometry_are_labelled(tmp_path):
     new = tmp_path / "new"; new.mkdir()
     old = tmp_path / "old"; old.mkdir()
     rectangle = [[.55, .55, .15], [-.85, .55, .15], [-.85, -.55, .15], [.55, -.55, .15]]
-    for name in ("pt15", "pt1_as_built"):   # the geometry the bundled profiles fly today
+    for name in ("pt15_190kv", "pt1_as_built"):   # the geometry the bundled profiles fly today
         summary = json.loads(json.dumps(aircraft_summary(load_aircraft_config(name))))
         (new / "manifest.json").write_text(json.dumps({"aircraft": summary}))
         assert recording_label("new", new) == "new"

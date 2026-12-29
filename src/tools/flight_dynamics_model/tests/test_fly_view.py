@@ -181,7 +181,7 @@ def test_hardware_comparison_uses_structured_metadata_and_never_assumes_a_match(
     # Profile names and numbers from the PT1.5 propulsion update (#35).
     update = hardware_summary({"lift_motor": {"model": "MAD V8013 PRO 150KV", "kv_rpm_per_v": 150},
                                "lift_propeller": {"model": "MAD FLUXER PRO 26x7.8 MATT", "diameter_in": 26.0, "pitch_in": 7.8},
-                               "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 380KV", "kv_rpm_per_v": 380},
+                               "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 190KV", "kv_rpm_per_v": 190},
                                                    "propeller": {"model": "APC 20x12 Sport LP20012", "diameter_in": 20.0, "pitch_in": 12.0}}})
     assert update["status"] == "match" and update["matches"]
     # A match with the visual reference says nothing about the hardware installed on the field aircraft.
@@ -203,7 +203,7 @@ def test_hardware_comparison_uses_structured_metadata_and_never_assumes_a_match(
 PT15_UPDATE = {"lift_motor": {"model": "MAD V8013 PRO 150KV", "kv_rpm_per_v": 150},
                "lift_propeller": {"model": "MAD FLUXER PRO 26x7.8 MATT", "diameter_in": 26.0, "pitch_in": 7.8},
                "pusher_installed": True,
-               "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 380KV", "kv_rpm_per_v": 380},
+               "pusher_estimate": {"motor": {"model": "HOBBYWING PLATINUM 5230SL 190KV", "kv_rpm_per_v": 190},
                                    "propeller": {"model": "APC 20x12 Sport LP20012", "diameter_in": 20.0, "pitch_in": 12.0}}}
 
 
@@ -231,10 +231,10 @@ def _with(path, part):
     (("lift_motor",), {"model": "MAD V80130 150KV", "kv_rpm_per_v": 150}, 0, "differs"),       # similar family name
     (("lift_motor",), {"model": "T-MOTOR V8013 150KV", "kv_rpm_per_v": 150}, 0, "differs"),    # other maker
     (("lift_motor",), {"model": "KDE5215XF-220", "kv_rpm_per_v": 220}, 0, "differs"),          # historic KDE
-    (("pusher_estimate", "motor"), {"model": "HOBBYWING PLATINUM FW 5230 380KV"}, 2, "match"),  # KV from text
-    (("pusher_estimate", "motor"), {"model": "Hobbywing Platinum FW5230 380KV", "kv_rpm_per_v": 380}, 2, "match"),
-    (("pusher_estimate", "motor"), {"model": "KDE5230XF-380", "kv_rpm_per_v": 380}, 2, "differs"),
-    (("pusher_estimate", "motor"), {"model": "HOBBYWING 52300 380KV", "kv_rpm_per_v": 380}, 2, "differs"),
+    (("pusher_estimate", "motor"), {"model": "HOBBYWING PLATINUM FW 5230 190KV"}, 2, "match"),  # KV from text
+    (("pusher_estimate", "motor"), {"model": "Hobbywing Platinum FW5230 190KV", "kv_rpm_per_v": 190}, 2, "match"),
+    (("pusher_estimate", "motor"), {"model": "KDE5230XF-190", "kv_rpm_per_v": 190}, 2, "differs"),
+    (("pusher_estimate", "motor"), {"model": "HOBBYWING 52300 190KV", "kv_rpm_per_v": 190}, 2, "differs"),
     (("pusher_estimate", "motor"), {"model": "MAD V8013 PRO IPE 150KV", "kv_rpm_per_v": 150}, 2, "differs"),
     (("pusher_estimate", "motor"), {"model": "HOBBYWING PLATINUM 5230SL", "kv_rpm_per_v": 300}, 2, "differs"),
     (("pusher_estimate", "propeller"), {"model": "APC 20x12 Sport", "diameter_in": 20, "pitch_in": 10}, 3, "conflict"),
@@ -254,10 +254,10 @@ def test_hardware_comparison_of_recorded_manifests():
     pt15 = aircraft_summary(load_aircraft_config("pt15", aerodynamics="tail_update_2026_10_07"))
     summary = hardware_summary(pt15)
     lift = pt15.get("lift_motor") or {}
-    if "V8013" in str(lift.get("model")):          # after the PT1.5 propulsion update (#35)
-        assert summary["status"] == "match", summary["lines"]
-    else:                                        # KDE lift profile before it
-        assert summary["status"] == "differs" and summary["components"][0]["status"] == "differs"
+    # The November profile: the lift hardware of today's aircraft, its earlier 380 KV pusher winding.
+    assert "V8013" in lift["model"] and summary["status"] == "differs"
+    assert [c["name"] for c in summary["components"] if c["status"] != "match"] == ["Pusher motor"]
+    assert hardware_summary(aircraft_summary(load_aircraft_config("pt15_190kv")))["status"] == "match"
 
 
 def test_horizon_attitude_is_degrees_with_motion_state():
@@ -645,15 +645,40 @@ def test_narrow_header_keeps_the_views_and_moves_secondary_pages_into_a_menu():
     assert "if not _public else []" in shell and "for label, target, active in routes:" in shell
 
 
-def test_pt15_profile_matches_the_visual_reference_and_loads_its_own_lift_curve():
-    """The merged #35 hardware: every component matches, and Fly reads thrust from the MAD curve."""
+def test_default_aircraft_matches_the_visual_reference():
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    summary = hardware_summary(aircraft_summary(load_aircraft_config("pt15_190kv")))
+    assert summary["status"] == "match", summary["lines"]
+
+
+def test_fly_reads_lift_at_the_recorded_density():
+    """The strip's thrust is the FDM's: the run's lift model at the density recorded with the row."""
+    from spearhead.aircraft import aircraft_summary, load_aircraft_config
+    from spearhead.controls import Control
+    from spearhead.gui.fly_view import _lift_curve
+    from spearhead.propulsion import lift_propulsion
+    params = load_aircraft_config("pt15_190kv")
+    summary = aircraft_summary(params)
+    commands = (.6, .62, .64, .66)
+    for rho in (.95, 1.0981, 1.225):
+        curve, voltage = _lift_curve(summary, rho)
+        _, _, samples = lift_propulsion(Control(0, 0, 0, 0, lift_motor_throttles=commands), params, rho)
+        assert curve.lookup_many(voltage, commands) == samples
+        shown = propulsion_readout(view(row(control={"lift_motor_throttles": list(commands), "throttle": 0.}, air_density_kg_m3=rho),
+                                        manifest={"aircraft": summary}))
+        assert sorted(item["thrust_n"] for item in shown["lift"]) == [round(s["thrust_n"], 1) for s in samples]
+    # Without a recorded density, or with other model data, nothing is estimated.
+    assert _lift_curve(summary) == (None, None)
+    assert _lift_curve({**summary, "lift_performance_model": {**summary["lift_performance_model"], "sha256": "0"}}, 1.1) == (None, None)
+
+
+def test_earlier_profiles_load_their_own_lift_curve():
     from spearhead.aircraft import aircraft_summary, load_aircraft_config
     from spearhead.gui.fly_view import _lift_curve
     from spearhead.propulsion import load_static_performance
     params = load_aircraft_config("pt15")
     summary = aircraft_summary(params)
-    assert hardware_summary(summary)["status"] == "match"
-    curve, voltage = _lift_curve(summary)
+    curve, voltage = _lift_curve(summary, 1.2)   # valid at its one density; a row density changes nothing
     direct = load_static_performance(params.lift_system.performance_path)
     assert voltage == params.battery.voltage_v
     for throttle in (.3, .5, .8, 1.):

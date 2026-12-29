@@ -401,7 +401,8 @@ export default {
       this.s.L = w0; this.s.R = w1; this.s.A = clamp(this.s.cursor, w0, w1); this.s.B = Math.min(w1, this.s.A + 10);
       const rec = o.recording || {};
       this.meta.textContent = `${rec.aircraft || "Aircraft not recorded"}  ·  SITL recording  /  ${fmt(w1 - w0, 1)} s  /  ${o.samples} samples`
-        + (finite(o.sample_interval_s) ? `  ·  ${fmt(1 / o.sample_interval_s, 0)} Hz FDM` : "");
+        + (finite(o.sample_interval_s) ? `  ·  ${fmt(1 / o.sample_interval_s, 0)} Hz FDM` : "")
+        + `  ·  ${rec.air || "air not recorded"}`;
       const out = o.outcome || {};
       this.source.textContent = `FDM truth${o.dataflash_logs ? " + DataFlash" : " only"}  ·  ${out.label || "—"}`;
       this.source.dataset.status = out.status || "";

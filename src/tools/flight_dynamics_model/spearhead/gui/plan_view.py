@@ -11,6 +11,7 @@ Maneuvers, points, limits   ``flight_setup`` and ``FlightSetup.validate``
 Failures                    ``flight_setup.FAILURES``, checked with ``FlightSetup.validate``
 Motor identity              ``fly_view.LIFT_MOTORS`` (FDM order, ArduPilot number, GLB node)
 Phase timing                the runners' command functions (see ``flight_sequence``)
+Air at the airfield         ``atmosphere.Atmosphere`` (every derived value; none here)
 Wind and gusts              ``flight_setup.GUST_START_S`` / ``GUST_DURATION_S``, ``wind``
 ==========================  =========================================================
 
@@ -24,13 +25,14 @@ import math
 import re
 from dataclasses import replace
 
-from .flight_setup import (DOUBLET_LABELS, FAILURES, GUST_DURATION_S, GUST_START_S, HOVER_DOUBLET_LABELS,
+from ..atmosphere import equivalent_airspeed
+from .flight_setup import (DOUBLET_LABELS, EARLIER_AIRCRAFT, FAILURES, GUST_DURATION_S, GUST_START_S, HOVER_DOUBLET_LABELS,
                            MIN_DURATION, TRANSITION_CG_X, TRANSITION_CG_Z, TRANSITION_CGS, TRANSITION_PARAMETERS,
                            FlightSetup, forward_start)
 from .fly_view import LIFT_LOCATIONS, LIFT_MOTORS
 
 PLAN_FORMAT = "spearhead-flight-plan"
-PLAN_FORMAT_VERSION = 1
+PLAN_FORMAT_VERSION = 2   # 2 adds the atmosphere fields; version 1 plans still load
 MAX_DURATION_S = 600
 _SM = re.compile(r"SM ≈ ([0-9]+(?:\.[0-9]+)?) %")
 
@@ -89,9 +91,8 @@ def _size(part):
 def aircraft_panel(summary):
     """What the left column shows about the simulated configuration.
 
-    Values are the model's: masses, CG and inertia are build estimates, not measurements, and
-    one nominal pack voltage feeds both the lift curve and the pusher estimate. The physical
-    PT1.5 carries a separate pusher battery; the model does not represent two packs.
+    Values are the model's: masses, CG and inertia are build estimates, not measurements. A
+    profile either gives the pusher its own supply voltage or shares the nominal lift voltage.
     """
     summary = summary or {}
     pusher = summary.get("pusher_estimate") if isinstance(summary.get("pusher_estimate"), dict) else {}
@@ -102,9 +103,14 @@ def aircraft_panel(summary):
         "label": summary.get("label"),
         "mass_kg": summary.get("mass_kg") if _finite(summary.get("mass_kg")) else None,
         "voltage_v": summary.get("battery_voltage_v") if _finite(summary.get("battery_voltage_v")) else None,
-        "voltage_note": ("Nominal pack voltage of the model. It feeds both the lift curve and the pusher "
-                         "estimate; the PT1.5 build carries a separate pusher battery, which the model "
+        "pusher_voltage_v": summary.get("pusher_voltage_v") if _finite(summary.get("pusher_voltage_v")) else None,
+        "voltage_note": ("Nominal voltage of the 12S lift pack. The pusher has its own 12S pack at the same nominal "
+                         "voltage. Thrust uses these constant voltages; sag is only reported to the firmware's battery monitor."
+                         if _finite(summary.get("pusher_voltage_v")) else
+                         "Nominal pack voltage of the model. It feeds both the lift curve and the pusher "
+                         "estimate; the PT1.5 build carries a separate pusher battery, which this profile "
                          "does not represent separately."),
+        "tail_incidence_deg": summary.get("tail_incidence_deg") if _finite(summary.get("tail_incidence_deg")) else None,
         "lift": {"count": len(LIFT_MOTORS), "motor": part_model(summary.get("lift_motor")),
                  "esc": part_model(summary.get("lift_esc")), "propeller": part_model(summary.get("lift_propeller")),
                  "size": _size(summary.get("lift_propeller"))},
@@ -122,6 +128,32 @@ def aircraft_panel(summary):
         "geometry_version": summary.get("geometry_version"),
         "description": summary.get("description"),
     }
+
+
+# ------------------------------------------------------------------ atmosphere
+
+def atmosphere_panel(air, height_m=0., *, true_airspeed=0., chord_m=None):
+    """Derived air values for the page, all computed by ``atmosphere.Atmosphere``.
+
+    ``height_m`` is where the aircraft starts (0 on the ground). The Reynolds number is a
+    diagnostic: the aerodynamic coefficients do not depend on it.
+    """
+    field, start = air.at(0.), air.at(height_m)
+    values = start.as_dict()
+    return {**values, "elevation_m": air.elevation_m, "height_m": height_m,
+            "field_temperature_c": field.temperature_k-273.15, "isa_offset_k": air.isa_offset_k,
+            "field_density_kg_m3": field.density,
+            "equivalent_airspeed_m_s": equivalent_airspeed(true_airspeed, start.density) if true_airspeed else None,
+            "reynolds": start.reynolds(true_airspeed, chord_m) if true_airspeed and chord_m else None}
+
+
+def start_height(setup):
+    """Height above the airfield at release; ``altitude_m`` is the takeoff target of a ground start."""
+    return 0. if setup.initial_point == "ground" else float(setup.altitude_m)
+
+
+def isa_offset_text(offset_k):
+    return "standard temperature" if abs(offset_k) < .05 else f"ISA {offset_k:+.1f} °C".replace("-", "−")
 
 
 def motor_markers(summary):
@@ -312,9 +344,26 @@ def plan_check(setup_or_error):
     case = cg_case(setup.cg_case)
     if case["elevator_limited"]:
         warnings.append(f"{case['name']} CG: elevator authority is limited at this CG.")
+    if setup.air is not None and setup.maneuver == "back_transition":
+        from ..sitl.transition import transition_parameters
+        eas = equivalent_airspeed(setup.speed_m_s, setup.air.density(setup.altitude_m))
+        minimum = transition_parameters(setup.transition_parameters)["AIRSPEED_MIN"]
+        if eas < minimum:
+            warnings.append(f"In this air {setup.speed_m_s:g} m/s true airspeed is {eas:.1f} m/s equivalent airspeed, below the "
+                            f"firmware's AIRSPEED_MIN of {minimum:g} m/s. The firmware does not complete its forward "
+                            "startup there, so this test ends before release. Start faster.")
     if setup.failure != "none":
         info.append(f"{FAILURES[setup.failure]} is scheduled at {setup.failure_time_s:g} s; the firmware is not told.")
     assumptions.append("CG, mass and inertia are simulation estimates, not measurements.")
+    if setup.air is not None:
+        assumptions.append("Wooden pusher propeller: no data exists for it; the map of another propeller of the same size stands in.")
+        assumptions.append("Tail at −2°: local CFD increments for 17–28 m/s, held constant outside. The model is not "
+                           "validated for hover or transition control margins.")
+        offset = setup.air.isa_offset_k
+        if abs(offset) >= .05:
+            assumptions.append(f"The firmware assumes standard temperature; this air is {isa_offset_text(offset)}. Its "
+                               "airspeed ratio and motor compensation carry that error, as on the aircraft. The simulated "
+                               "barometer does not show the height error a real one would have.")
     if setup.maneuver == "interactive":
         info.append("Interactive: pilot sticks stay neutral; request modes during the flight.")
     level = "attention" if warnings else "ready"
@@ -344,6 +393,10 @@ def plan_export(setup, summary=None, *, firmware=None):
             "min_duration_s": MIN_DURATION.get(setup.maneuver, 15), "max_duration_s": MAX_DURATION_S,
             "times": "seconds after release (ground starts: after lift spin-up)",
             "wind_from": "meteorological: direction the wind blows from, degrees clockwise from north",
+            "altitude_m": "initial height above the airfield, m AGL (ground starts: takeoff target)",
+            "speed_m_s": "initial true airspeed, m/s",
+            "atmosphere": None if setup.air is None else {**setup.air.record(),
+                                                          "initial": setup.air.at(start_height(setup)).as_dict()},
             "gust": {"start_s": GUST_START_S, "duration_s": GUST_DURATION_S, "shape": "1-cosine",
                      "added_to": "steady wind, same direction"} if setup.gust_m_s else None,
         },
@@ -356,9 +409,12 @@ def plan_export(setup, summary=None, *, firmware=None):
 
 def plan_from_export(data):
     """The ``FlightSetup`` of an exported plan (validated)."""
-    if not isinstance(data, dict) or data.get("format") != PLAN_FORMAT or data.get("format_version") != PLAN_FORMAT_VERSION:
+    if not isinstance(data, dict) or data.get("format") != PLAN_FORMAT or data.get("format_version") not in (1, PLAN_FORMAT_VERSION):
         raise ValueError("Not a Spearhead flight plan of a supported version")
-    return FlightSetup(**data["setup"]).validate()
+    setup = data["setup"]
+    if data["format_version"] == 1 and setup.get("aircraft") not in EARLIER_AIRCRAFT:
+        raise ValueError("A version 1 plan names an aircraft without a recorded atmosphere")
+    return FlightSetup(**setup).validate()
 
 
 # ------------------------------------------------------------------ viewer overlay

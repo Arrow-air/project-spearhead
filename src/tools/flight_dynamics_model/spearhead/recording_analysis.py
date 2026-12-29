@@ -55,7 +55,8 @@ from pathlib import Path
 import numpy as np
 
 # v2: DataFlash values in base units, per-log clock policy with candidate/applied lag, source-set stamps.
-INDEX_VERSION = 2
+# v3: equivalent airspeed and air density channels.
+INDEX_VERSION = 3
 # Version of what the DataFlash stage records, checked on its own so that a change there rebuilds
 # only that stage (the FDM stage is kept). An index without it predates schema 2.
 # 2: the scan reports an incomplete final record exactly (also one cut inside its header) and
@@ -108,6 +109,8 @@ FDM_CHANNELS = (
     ("Failure active", "", "FDM flag", "state", "injected failure acting on the model"),
     ("Control extrapolation", "", "FDM flag", "state", "inputs outside measured aerodynamic coverage"),
     ("Pusher over rating", "", "FDM flag", "state", "pusher current above its sustainable rating"),
+    ("EAS", "m/s", "FDM truth", "value", "equivalent airspeed at the recorded air density (empty in older recordings)"),
+    ("Air density", "kg/m³", "FDM truth", "value", "density at the aircraft (empty in older recordings)"),
 )
 FDM_NAMES = [c[0] for c in FDM_CHANNELS]
 TIME_COLUMN = len(FDM_CHANNELS)          # analysis columns, then simulation time
@@ -272,7 +275,17 @@ def _recording_info(directory, outcome):
     aircraft = manifest.get("aircraft") if isinstance(manifest.get("aircraft"), dict) else {}
     config = manifest.get("config") or {}
     return {"aircraft": aircraft.get("label") or aircraft.get("id"), "scenario": config.get("scenario") or outcome.get("test_kind"),
-            "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz")}
+            "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz"), "air": _recorded_air(manifest)}
+
+
+def _recorded_air(manifest):
+    """The airfield of a recording in words, or ``None``; nothing is assumed for older recordings."""
+    record = manifest.get("atmosphere") if isinstance(manifest.get("atmosphere"), dict) else {}
+    field = record.get("airfield") if isinstance(record.get("airfield"), dict) else {}
+    elevation, temperature = record.get("elevation_m"), field.get("temperature_c")
+    if not (_finite(elevation) and _finite(temperature)):
+        return None
+    return f"{elevation:g} m AMSL, {temperature:.1f} °C".replace("-", "−")
 
 
 def recording_summary(directory):
@@ -317,6 +330,7 @@ def _truth_values(row):
     for i, value in ((28, row.get("failure_active")), (29, row.get("control_coverage_exceeded")),
                      (30, pusher.get("above_sustainable_current"))):
         out[i] = float(value) if isinstance(value, bool) else math.nan
+    out[31], out[32] = _num(row.get("equivalent_airspeed_m_s")), _num(row.get("air_density_kg_m3"))
     return out
 
 
