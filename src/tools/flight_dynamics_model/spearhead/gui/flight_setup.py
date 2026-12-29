@@ -276,6 +276,8 @@ class FlightSetup:
                             if self.gust_m_s else []}
         if self.atmosphere is not None:
             data["atmosphere"] = self.air.as_config()
+        if self.maneuver == "transition":
+            data["post_transition"] = "trim_cruise"
         if self.failure != "none":
             data["failure"] = {"kind": self.failure, "start_s": float(self.failure_time_s)}
         if self.aircraft in PT15_PROFILES:

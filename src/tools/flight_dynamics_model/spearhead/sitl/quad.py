@@ -17,9 +17,11 @@ from .flight import parameters_match
 from .ground_control import ModeCommands, QUADPLANE_MODES
 from .transition import transition_parameters, transition_command, analyse_transition, forward_trim_parameters
 from ..aircraft import PT15_PROFILES
+from ..atmosphere import equivalent_airspeed
 from ..propulsion import lift_curve, lift_propulsion
 
 from .flight_record import add_flight_record
+from .fbwa_command import CRUISE_RAMP_S, CRUISE_TAS_M_S, FIXED_THROTTLE, PostTransition, cruise_target
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
@@ -146,6 +148,10 @@ def run(args):
         forward_params, forward_state, forward_control = forward_trim_parameters(
             physics.params, mapping, -physics.state[2], include_simulation_gains=False)
         params.update(forward_params)
+        behaviour = manifest["config"].get("post_transition", FIXED_THROTTLE)
+        cruise = None if behaviour == FIXED_THROTTLE else cruise_target(
+            params, forward_state, forward_control,
+            equivalent_airspeed(CRUISE_TAS_M_S, physics.params.density_at(-physics.state[2])))
     params.update(SERVO3_FUNCTION=70, SERVO3_MIN=mapping.pusher.minimum,
                   SERVO3_MAX=mapping.pusher.maximum, SERVO3_TRIM=mapping.pusher.minimum)
     overlay = output / "quad.parm"
@@ -169,7 +175,11 @@ def run(args):
             "hover_settle_s": 10, "forward_mode": "FBWA", "rc3_ramp_s": 5,
             "rc3_target_us": 1900, "parameter_set": parameter_set,
             "forward_gains": "frozen 9 October proposal and factory rate gains; no tuning",
-            "cg_policy": "retain configured prototype CG; no diagnostic trim relocation"})
+            "cg_policy": "retain configured prototype CG; no diagnostic trim relocation",
+            "post_transition": {"command": behaviour, **({} if cruise is None else {
+                "true_airspeed_m_s": CRUISE_TAS_M_S, "ramp_s": CRUISE_RAMP_S, "target": cruise,
+                "begins": "firmware reports Transition done, confirms FBWA and has its lift motors at armed idle",
+                "feedback": "none: open-loop sticks from the trim solved before the flight"})}})
         manifest["forward_trim"] = {"speed_m_s": 24, "state": forward_state.tolist(),
                                     "control": asdict(forward_control), "firmware_parameters": forward_params}
     curve = lift_curve(physics.params, physics.params.density_at(-physics.state[2]))
@@ -184,6 +194,8 @@ def run(args):
     armed_at = release_at = None
     hold_ceiling = hover_hold_ceiling(-manifest["initial_state"][2])
     forward_confirmed_at = None
+    post = PostTransition(cruise) if transition and cruise is not None else None
+    lift_idle_pwm = int(np.ceil(params["Q_M_PWM_MIN"]+params["Q_M_SPIN_ARM"]*(params["Q_M_PWM_MAX"]-params["Q_M_PWM_MIN"])))+1
     version = arm_ack = controls_ready = False
     home_requested = home_confirmed = False
     last_rc = last_arm = last_mode = -100.
@@ -261,6 +273,8 @@ def run(args):
                                 elif msg.custom_mode != 5:
                                     # A fresh confirmation starts a fresh ramp after mode loss.
                                     forward_confirmed_at = None
+                                    if post is not None and post.withdraw():
+                                        event("cruise_command_withdrawn", reason="FBWA lost")
                             if not version:
                                 link.mav.command_long_send(link.target_system, link.target_component, 512, 0, 148,0,0,0,0,0,0)
                             for key in critical:
@@ -286,6 +300,8 @@ def run(args):
                             arm_ack = msg.result == 0; event("arm_ack", result=msg.result)
                         elif kind == "STATUSTEXT":
                             event("firmware_message", severity=msg.severity, text=msg.text)
+                            if post is not None and release_at is not None and post.firmware_message(msg.text):
+                                event("cruise_command_withdrawn", reason="the firmware resumed its transition")
                         elif kind == "EKF_STATUS_REPORT" and release_at is not None:
                             if msg.flags & 63 != 63 or msg.flags & (1024|32768):
                                 raise RuntimeError("EKF lost navigation validity")
@@ -327,6 +343,11 @@ def run(args):
                                                   minimum=params["RC3_MIN"], maximum=params["RC3_MAX"], dead_zone=params["RC3_DZ"])
                     if transition and release_at is not None and now-release_at >= 3:
                         _, rc[2] = transition_command(now-release_at, telemetry["HEARTBEAT"]["custom_mode"], forward_confirmed_at)
+                        if post is not None:
+                            lift_idle = max(session.last_frame.pwm[4:8]) <= lift_idle_pwm
+                            rc[1], rc[2], step = post.sticks(now-release_at, rc[2], telemetry["HEARTBEAT"]["custom_mode"] == 5, lift_idle)
+                            if step:
+                                event(step, rc2_us=rc[1], rc3_us=rc[2])
                     if plan and release_at is not None and now-release_at >= 3:
                         _, rc = hover_doublet_command(plan, now-release_at, telemetry["HEARTBEAT"]["custom_mode"])
                     if now-last_rc >= .05:
@@ -377,10 +398,8 @@ def run(args):
                 if report.get("error") or errors:
                     report["passed"] = False
             if transition:
-                idle_pwm = int(np.ceil(params["Q_M_PWM_MIN"] + params["Q_M_SPIN_ARM"] *
-                                       (params["Q_M_PWM_MAX"] - params["Q_M_PWM_MIN"]))) + 1
                 analysis = analyse_transition(output / "truth.jsonl", release_at, args.duration,
-                                              -manifest["initial_state"][2], report["final_mode"], idle_pwm)
+                                              -manifest["initial_state"][2], report["final_mode"], lift_idle_pwm)
                 report.update(analysis)
                 report["firmware_transition_done"] = any(e.get("text") == "Transition done" for e in events)
                 if report.get("error") or errors:

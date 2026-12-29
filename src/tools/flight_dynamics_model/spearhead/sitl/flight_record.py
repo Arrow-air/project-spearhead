@@ -51,6 +51,9 @@ def _timeline(events, release_at, failure_at, failure_kind, intervals):
             continue
         text = {"mode_requested": f"Runner requested {MODES.get(event.get('mode'), event.get('mode'))}",
                 "forward_mode_confirmed": "Firmware confirmed FBWA",
+                "cruise_command_started": "Script starts moving to the cruise command",
+                "cruise_command_reached": "Cruise command reached",
+                "cruise_command_withdrawn": f"Cruise command withdrawn: {event.get('reason')}",
                 "firmware_message": f"Firmware: {event.get('text')}",
                 "release": "Released"}.get(name)
         if text is not None:

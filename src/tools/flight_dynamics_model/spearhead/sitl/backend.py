@@ -98,7 +98,7 @@ def load_setup(path=None):
     config = yaml.safe_load(path.read_text())
     required = {"firmware", "aircraft", "aerodynamics", "cg_body_xyz_m", "speed_m_s",
                 "altitude_m", "max_step_s", "physics_rate_hz", "channels"}
-    if not isinstance(config, dict) or not required <= set(config) or set(config)-required-{"control_deflection_policy", "flight_regime", "ground_contact", "hover_trim", "wind", "failure", "pusher", "atmosphere"}:
+    if not isinstance(config, dict) or not required <= set(config) or set(config)-required-{"control_deflection_policy", "flight_regime", "ground_contact", "hover_trim", "wind", "failure", "pusher", "atmosphere", "post_transition"}:
         raise ValueError("Invalid SITL configuration fields")
     if config["firmware"] != FIRMWARE_TAG or config["aerodynamics"] != DATASET:
         raise ValueError(f"This integration requires {FIRMWARE_TAG} and the new AeroDB")
@@ -129,6 +129,9 @@ def load_setup(path=None):
     policy = config.get("control_deflection_policy", "hold")
     if policy not in ("hold", "linear"):
         raise ValueError("Control deflection policy must be hold or linear")
+    from .fbwa_command import POST_TRANSITION
+    if config.get("post_transition", POST_TRANSITION[0]) not in POST_TRANSITION:
+        raise ValueError(f"post_transition must be one of {', '.join(POST_TRANSITION)}")
     params = replace(params, control_deflection_policy=policy,
                      control_surface_limits_deg=tuple(getattr(mapping, name).travel_deg
                                                       for name in ("elevator", "aileron", "rudder")))

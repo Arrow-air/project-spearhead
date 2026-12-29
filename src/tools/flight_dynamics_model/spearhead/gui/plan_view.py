@@ -237,7 +237,8 @@ def flight_sequence(setup):
     command functions, which the tests check directly:
 
     - hover → forward: ``transition.transition_command`` requests QHOVER before 10 s, then FBWA;
-      the pusher ramps over 5 s once FBWA is confirmed, a moment the plan cannot know.
+      the pusher ramps over 5 s once FBWA is confirmed, and ``fbwa_command.PostTransition`` moves to the
+      cruise throttle once the handover is over: moments the plan cannot know.
     - forward → hover: ``back_transition.back_transition_command`` holds FBWA until 10 s, then
       requests QLOITER.
     - hover doublets: ``hover_doublets.hover_doublet_plan`` (10 s settle, two 2 s pulses,
@@ -259,8 +260,9 @@ def flight_sequence(setup):
     start = (f"Hover · {setup.altitude_m:g} m" if hover else f"Trim · {setup.speed_m_s:g} m/s")
     if setup.maneuver == "transition":
         steps = [_step("Hover", "QHOVER", 0., 10.), _step("Transition", "FBWA requested · pusher ramp 5 s after confirmation", 10.),
-                 _step("Forward flight", "FBWA · if the handover completes")]
-        note = "Passing needs a firmware handover and 10 s of forward flight without lift support."
+                 _step("Forward flight", "FBWA · 24 m/s trim throttle over 5 s, if the handover completes")]
+        note = ("Passing needs a firmware handover and 10 s of forward flight without lift support. "
+                "The trim throttle is open loop: the aircraft may slowly climb or descend.")
     elif setup.maneuver == "back_transition":
         steps = [_step("Forward flight", "FBWA trim", 0., 10.), _step("Braking", "QLOITER requested", 10.),
                  _step("Hover", "QLOITER · if confirmed")]
