@@ -91,7 +91,9 @@ server paths, visitor identifiers or runtime state. The Flight Deck does not imp
   0.75 s, pusher up to ±10 points for 2 s (limited symmetrically by the trim headroom). Input in
   MANUAL, recovery in FBWA; at least 45 s.
 - **Hover → forward:** 10 s hover, FBWA request, then a 5 s pusher ramp that starts at confirmed
-  FBWA; at least 60 s. Losing FBWA returns the pusher to neutral.
+  FBWA. After the firmware's handover the script moves to the 24 m/s trim throttle in 5 s, open loop: no
+  height or speed is held, so a slow climb or descent remains. At least 60 s. Losing FBWA returns the
+  pusher to neutral.
 - **Forward → hover:** settle 10 s at the forward trim, then QLOITER braking and position hold;
   at least 60 s.
 - **Takeoff → hover → land:** an AUTO mission (VTOL takeoff, VTOL-mode hold, timed loiter, VTOL
@@ -129,8 +131,10 @@ change.
 **Wind and gusts.** Steady wind 0–15 m/s from a chosen direction (meteorological "from") and an
 optional 1-cosine gust up to 10 m/s in the same direction, starting 20 s after release and
 lasting 3 s. Aerodynamics, pusher inflow and the simulated pitot use the air-relative velocity.
-The field is uniform: no turbulence, shear or rotor wake. Forward starts are trimmed in still
-air and meet the wind at release.
+The field is uniform: no turbulence, shear or rotor wake. Forward starts fly
+in the steady wind from the start: trimmed relative to the air, heading unchanged, drifting with it.
+Hover and ground starts are at rest over the ground, and the wind reaches them in one step at release.
+Recordings from before this change had the step in forward starts too; Analyze names it.
 
 **Failure injection.** One failure at a chosen time after release:
 
@@ -279,6 +283,13 @@ transition or a flight with an injected failure also shows warnings: a firmware 
 the failure acted relative to the accepted interval, altitude lost afterwards and an end state outside
 the limits. The outcome then reads **Passed · with warnings**, with the event timeline below it. Older
 recordings show only what their own files state.
+
+**Simulation timing** is a separate line: Verified, Timing warnings, Timing compromised or Not assessed. It
+says whether the firmware and the flight dynamics stayed in step, not whether the aircraft flew well or the
+computer was fast. A compromised flight keeps its recorded outcome but is labelled **· timing compromised**
+in Fly and Analyze with the affected interval: do not use its result, fly it again. During the flight a
+warning appears in the alert line and in the messages. Recordings from before this check read Not assessed. See
+[SITL integration](sitl_integration.md#simulation-timing).
 
 While an index is prepared the page shows what the server is doing, from its own job state:
 waiting behind other recordings (how many, never whose), reading the flight recording or indexing

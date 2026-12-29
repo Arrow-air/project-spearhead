@@ -37,7 +37,7 @@ the last row below. The 14 others:
 
 | Case | Flights | What happened | Kind |
 |---|---|---|---|
-| FBWA hold with wind and gusts | 4 | Pitch error 0.57–0.68° RMS against 0.5°; roll within the limit; height within 2 m | Acceptance criterion, unchanged. About 71 % of the squared pitch error comes from the steady wind appearing at release, not from the gust; see below |
+| FBWA hold with wind and gusts | 4 | Pitch error 0.57–0.68° RMS against 0.5°; roll within the limit; height within 2 m | Acceptance criterion, unchanged. The cause was the start: the steady wind appeared in one step at release. Forward starts now begin in the wind; see below |
 | FBWA hold, pusher failed | 4 | Glides, loses about 55 m in the scenario; attitude error 1.0–1.3° RMS | Physically infeasible: level flight needs thrust. Same on the previous aircraft |
 | Hover, one lift motor failed | 5 | Leaves the attitude envelope within a second | Physically infeasible for a quad-X. Same on the previous aircraft |
 | Forward → hover, 3000 m/45 °C | 1 | Start-up does not hand over: 22 m/s true is 17.3 m/s equivalent, below `AIRSPEED_MIN` 18 | Firmware limit. The Flight Deck now refuses this setup before the flight |
@@ -55,31 +55,52 @@ Two passes need care; both reports now say so.
 **Full length.** Two 600 s FBWA holds (Ankara ISA and 35 °C) and a 600 s hover passed. FBWA holds
 attitude, not height: the aircraft drifted up by 8–10 m.
 
-**Tests.** 1347 passed with compiled kernels, 1342 with `SPEARHEAD_JIT=0`, 1335 without Numba. In
-hosted mode two visitors flew at once in different air while a third waited; each flight kept its own
-air. Three recordings of the earlier aircraft open and read "air not recorded".
+**Tests.** 1408 passed with compiled kernels, 1403 with `SPEARHEAD_JIT=0`, 1396 without Numba. In hosted
+mode two visitors flew at once in different air and wind while a third waited; each flight kept its own.
+Three recordings of the earlier aircraft open and read "air not recorded" and "Not assessed".
 
-**Gust hold: what fails.** Forward starts are trimmed in still air, and the 5 m/s crosswind appears in one
-step at release. Pitch error RMS over the flight:
+**Wind at the start.** The four failed holds above were trimmed in still air and met the 5 m/s crosswind in
+one step at release. A forward start now begins trimmed in the moving air
+([startup](sitl_integration.md#startup-sequence)). Pitch error RMS over 60 s at 22 m/s, criterion 0.5°:
 
-| Case, 1.021 kg/m³ | Previous aircraft | Default aircraft |
-|---|---|---|
-| Still air | 0.01° | 0.02° |
-| Gust only (+3 m/s at 20 s for 3 s) | 0.13° | 0.20° |
-| Steady crosswind only | 0.35° | **0.55°** |
-| Crosswind and gust | 0.41° | **0.65°** |
+| Case | Previous aircraft, 1.021 kg/m³ | Default aircraft, 1.021 kg/m³ | Default aircraft, Ankara ISA |
+|---|---|---|---|
+| Still air | 0.01° | 0.02° | 0.02° |
+| 5 m/s crosswind | 0.01° | 0.02° | 0.02° |
+| Crosswind and side gust (+3 m/s at 20 s for 3 s) | 0.13° | 0.21° | 0.18° |
+| The same with the wind stepping in at release (regression) | 0.41° | **0.65°** | **0.63°** |
 
-The steady wind alone fails the default aircraft. From 10 s on, wind and gust together give 0.39°. The
-difference from the previous aircraft is the tail setting: adding only the −2° tail to it gives 0.61°,
-only the mass 0.42°, only the pusher 0.41°. The sideslip moment is nearly the same (9.1 and 9.5 N m), but
-the elevator is trimmed near −4° instead of −19°, where the CFD data give it 17–20 % less effect.
+A steady wind of 5 or 10 m/s from ahead, behind or the side gives the still-air result within 0.002°, as it
+must: true airspeed starts at 22.000 m/s, sideslip at 0, and nothing moves at release.
 
-**Height gain in hover → forward.** The transition itself gains 1–2 m. The rest is a climb in FBWA, which
-holds pitch, not height, while the test script keeps 80 % throttle. At 1.021 kg/m³ the aircraft is at
-81.9 m when the lift motors stop (previous aircraft 80.2 m) and then climbs steadily at 0.64 m/s
-(0.31 m/s) at constant speed. It does not level off. At 60 s that is 103.6 m against 89.0 m. The
-higher thrust of the 190 KV pusher with its 90 % envelope accounts for +12.0 m of the difference (−0.3 m
-when its envelope is cut to the old static thrust), the tail for +3.5 m and the mass for −1.5 m.
+**Gusts along the flight path fail the criterion.** The gust above blows from the side. The same 3 m/s gust gives
+0.94° from ahead, 1.05° from behind and 0.81° from 215°, the last one with or without steady wind (previous aircraft
+0.61°). True airspeed changes by about 2 m/s and the firmware holds pitch at a fixed throttle. This is the response of
+the aircraft and its unchanged gains to the gust, not of the start. The 0.5° criterion is unchanged.
+
+**After hover → forward.** The transition itself gains 1–2 m. FBWA then holds pitch, not height. The test script
+used to leave the throttle at 90 % of the pusher channel (an earlier version of this page said 80 %, which is the
+stick position above center), so the aircraft kept climbing at 0.64 m/s and reached the 120 m limit after 85 to 102 s.
+The script now moves to the 24 m/s trim throttle in 5 s, once the firmware has finished its transition:
+
+| Flight | Height, lowest to highest | At the end | True airspeed in cruise |
+|---|---|---|---|
+| Ankara ISA, 600 s | 75.0–83.6 m | 77.6 m | 23.9–24.5 m/s |
+| Sea level ISA, 600 s | 75.1–85.1 m | 77.5 m | 23.9–24.5 m/s |
+| 3000 m/45 °C, 600 s | 79.0–84.8 m | 79.1 m | 23.9–24.5 m/s |
+| Ankara 35 °C; 2000 m ISA, 120 s | 79.5–84.4 m | 81.2; 80.4 m | 24.1–24.5 m/s |
+| Ankara ISA, 5 m/s headwind; crosswind, 120 s | 79.3–85.0 m | 80.8; 80.5 m | 24.1–24.5 m/s |
+| Ankara ISA, 5 m/s tailwind, 120 s | 53.1–88.3 m | 53.1 m | 25.0–25.8 m/s |
+| Ankara ISA, throttle left at 90 % (regression) | 78.8–120 m | stopped at 120 m | up to 28.4 m/s |
+
+- Up to the start of the cruise command the flights are the same as before (height within 2 mm).
+- The command is open loop. It holds neither height nor speed, and a flight longer than 600 s was not flown.
+- **Tailwind.** The aircraft sinks at 0.35 m/s. During the transition the firmware's estimator takes on a forward
+  accelerometer bias of −0.17 to −0.35 m/s², so its pitch reads 1.1° too high and it flies 1.1° too low. The flight
+  with the throttle left alone has the same kind of error (1.4° at 60 s). Why the estimator does this in a tailwind is not known.
+- **Pusher cut** before (8 s) or during (16 s) the transition: the firmware reports a timeout, the cruise command
+  does not start and the test fails. Cut at 45 s: the aircraft had met the criterion before; it then glides, about
+  20 m lower at 60 s, with no correction by the script. Cut at 25 s, the misleading pass described above stays the same.
 
 **Trend with density.** From −20 °C at sea level to 45 °C at 3000 m the mean hover lift command
 rises from 60 to 76 % and the peak pusher thrust in the transition falls from 82 to 52 N, so lift
@@ -90,10 +111,15 @@ motors stop at 22.5 s and 42 s. The firmware's equivalent airspeed followed the 
 computed at 25 m/s only, and the −2° tail increment is held at the edge of its speed and alpha
 range for most of the flight. A pass here does not validate those loads.
 
-**Host overload.** One forward → hover flight at 3000 m/45 °C descended to 5 m while the computer ran out
-of memory. ArduPilot had logged 37 "No JSON sensor message received, resending servos" lines. The same
-setup passed in all four flights on an idle computer. A result from a run whose `sitl.log` has these
-lines is not reliable; the Flight Deck does not flag them yet.
+**The failed high-altitude flight.** One forward → hover flight at 3000 m/45 °C descended to 5 m while the
+computer ran out of memory, with 37 "No JSON sensor message received, resending servos" lines in the firmware's
+console. The cause was not the slow computer. The simulation answered each of the 37 repeated packets, and the
+firmware took each extra answer for its next frame, so it flew on sensor data 185 ms old. Reproduced on
+purpose: a 41 s pause with the 37 repeats, and 37 extra answers without any pause, both lose 75.0 m. The same
+pause now passes with the result of an undisturbed flight (0.26 m lost), because repeats are no longer answered.
+The original recording is lost; these are new flights. Ten extra answers (50 ms) changed no outcome in this scenario.
+Each report now states its [simulation timing](sitl_integration.md#simulation-timing). Slow answers (10 ms each,
+half real-time speed) and pauses of 5 to 41 s on either side are verified, as they should be.
 
 **Still unknown.** Take-off mass (24 kg is an estimate), CG as flown, the wooden propeller, the nose-up
 moment under loaded lift rotors, aileron and rudder effects away from 25 m/s, tail increments outside

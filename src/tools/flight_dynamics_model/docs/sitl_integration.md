@@ -49,8 +49,10 @@ vibration.
 - ArduPilot JSON SITL (`--model JSON:127.0.0.1`). The firmware sends binary servo packets
   (16 or 32 channels); the FDM answers each with one newline-terminated JSON sensor frame.
 - Lockstep at 200 Hz from the sensor timestamp, never from wall time. A new frame advances the
-  physics one step; a repeated frame gets the same answer without advancing. Stale frames,
-  counter restarts, a different peer, NaN/Inf values or a 10 s silence stop the run with an
+  physics one step. After waiting over a second the firmware repeats its packet. A repeat never
+  advances the physics, and it is answered only when the answer was really lost: the firmware takes a
+  superfluous answer for its next frame and stays one frame behind for the rest of the flight. Stale
+  frames, counter restarts, a different peer, NaN/Inf values or a 10 s silence stop the run with an
   error; uint32 counter wrap is handled.
 - The advertised firmware frame rate is recorded but does not change the physics step.
 - Simulation may run slower than real time. Runners allow five times the simulated time
@@ -102,8 +104,19 @@ directly to the aerodynamic control increments.
 4. After release every actuator command comes from the firmware's PWM. There is no trim
    override or hidden force.
 
-Wind starts at release (ground starts: when the lift motors spin up), so the pitot calibration
-sees still air. Injected failures act between the firmware outputs and the physics; the firmware
+The pitot calibration always sees still air. Then the wind follows its `onset`:
+
+| `wind.onset` | Used for | Meaning |
+|---|---|---|
+| `air_start` | Airborne forward starts, from the Flight Deck | The steady wind is there from the air start, before release. Initial ground velocity = trimmed velocity through the air + wind. The heading is kept: the aircraft drifts, no crab angle is added |
+| `release` (default without the key) | Hover and ground starts; every recording and configuration without `onset` | Still air until release (ground starts: until the lift motors spin up), then the full steady wind in one step |
+
+A gust is never part of the initial condition; its time counts from release in both cases. `air_start`
+is refused for hover and ground starts. Their aircraft is at rest over the ground, so a steady wind
+still reaches them as a step; a hover trimmed in moving air would need a tilt the starts do not compute.
+`sitl_configs/regression_wind_step_at_release.yaml` keeps the step on a forward start as a scenario.
+
+Injected failures act between the firmware outputs and the physics; the firmware
 is not told.
 
 ## Runners
@@ -141,6 +154,16 @@ wait. The runner itself turns SIGINT (Stop) and SIGTERM into a normal unwind, so
 stopped and the report written either way; the Flight Deck kills whatever is left of the run's
 process group after the runner exits, so no firmware can keep a slot's ports.
 
+**After the hover → forward handover.** With `post_transition: trim_cruise` (the Flight Deck's choice) the
+script moves the sticks in 5 s from the transition command to the 24 m/s trim (`fbwa_command.py`). It starts
+when the firmware has reported "Transition done", confirms FBWA and has its lift motors at armed idle; until
+then the flight is the same as before. In FBWA the throttle is (RC3 − 1000)/1000 of the pusher channel, so
+the transition's 1900 µs is 90 %. The pitch stick is relative to `PTCH_TRIM_DEG`, which is already the 24 m/s
+trim pitch. The command is open loop: it does not see height, speed or a failure. A transition that times out
+does not start it, and a renewed transition or the loss of FBWA withdraws it. Without the key, or with
+`fixed_throttle`, the sticks stay at the transition command
+(`sitl_configs/regression_transition_fixed_throttle.yaml`).
+
 A forward-start configuration is easiest to create from the Flight Deck (the setup is saved
 next to each recording) or with `spearhead.gui.flight_setup.FlightSetup(...).config()`.
 `scripts/analyse_input_responses.py` turns hover and forward doublet runs into response
@@ -170,6 +193,7 @@ proposal); servo trims are derived from the computed physical trim. The ground s
 | `telemetry.jsonl` | MAVLink messages from the firmware |
 | `logs/*.BIN` | Firmware DataFlash log, written in 4 KiB blocks; the last partial block is lost when SITL stops (see Runners) |
 | `events.json`, `report.json` | Run events and the pass/fail analysis. Transitions and flights with a failure add `flight_record` |
+| `integrity-events.jsonl` | Only when the timing was lost: the warning shown during the flight |
 | `simulation-ended.json` | Written when the flight loop reaches its planned end (not by failed or stopped runs); the Flight Deck shows "finishing" from it |
 
 `flight_record` never changes the verdict. It holds every qualifying interval with its start and end and
@@ -177,6 +201,26 @@ whether it lies before, across or after the failure; the firmware's transition m
 failure first acted; altitude lost after it; the final state; warnings; and a timeline. Reports name the
 speed they used (`speed_source`): recordings without true airspeed are judged on inertial speed, as
 before, and that value is stored as `final_inertial_speed_m_s`, not as true airspeed.
+
+## Simulation timing
+
+`report.json` has an `integrity` record (`spearhead/sitl/integrity.py`). It says whether the firmware and the
+flight dynamics stayed in step while the aircraft was released. It is separate from the outcome, which it
+never changes, and from speed.
+
+| State | Meaning |
+|---|---|
+| Verified | The firmware clock and the stick commands were followed through the flight and showed none of the faults below |
+| Timing warnings | Sensor data late by no more than one controller period (1/`SCHED_LOOP_RATE`), or no stick command for more than 0.25 s, half of the shortest scripted pulse |
+| Timing compromised | Sensor data late by more than one controller period, or by an unknown amount; or no stick command for `RC_OVERRIDE_TIME` (3 s), after which the firmware drops the input. The outcome is not reliable |
+| Not assessed | No evidence: a recording from before this check, or an aircraft that was never released |
+
+- **Sensor delay** comes from the firmware's own clock. In step, a MAVLink message arrives one frame (5 ms)
+  after its `time_boot_ms`. Each answer the firmware takes too early adds 5 ms for good. The check uses the
+  smallest difference of every simulated second, so the reading delay of single messages does not count.
+- **Pauses and speed** are recorded under `performance` only. In lockstep a slow or paused computer slows both
+  sides: a flight at half speed is verified.
+- Packet repeats are counted under `evidence`. They are not a fault by themselves.
 
 A 45 s run is about 50 MB. Recordings stay under `.sitl/`, which Git ignores; curated figures
 and metrics for published results go into the information note that uses them.

@@ -327,6 +327,15 @@ console.log(JSON.stringify({range: v.rangeOf([{t: [0, null, 2, 9], y: [1, null, 
     assert result["fmt"][0] == "—"
 
 
+def test_a_compromised_pass_is_not_shown_as_a_plain_pass(tmp_path):
+    result = run_js(tmp_path, """
+const states = ["verified", "timing_warnings", "timing_compromised", "not_assessed"];
+console.log(JSON.stringify([...states.map((state) => v.sourceStatus({passed: true, status: "passed", integrity: {state}})),
+  v.sourceStatus({passed: false, status: "not_passed", integrity: {state: "timing_compromised"}}), v.sourceStatus({status: "stopped"}), v.sourceStatus({})]));
+""")
+    assert result == ["passed", "passed", "qualified", "passed", "not_passed", "stopped", ""]
+
+
 def test_overlay_rules_and_presets_never_substitute(tmp_path):
     result = run_js(tmp_path, """
 const F = (unit, base = "fdm", overlay = "confirmed") => ({unit, time_base: base, overlay});

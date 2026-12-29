@@ -349,7 +349,8 @@ calculates them separately.
 ## Other models
 
 - **Wind** (`spearhead/wind.py`): uniform steady wind plus 1-cosine gusts, meteorological "from"
-  direction, up to 20 m/s. No turbulence, shear or rotor wake.
+  direction, up to 20 m/s. No turbulence, shear or rotor wake. Forward starts are trimmed relative to
+  the moving air; see [startup](sitl_integration.md#startup-sequence).
 - **Landing gear** (`spearhead/sitl/ground.py`): four compliant feet at ±0.40 m x, ±0.35 m y,
   0.30 m below the CG; 20 000 N/m, 650 N·s/m vertical and 100 N·s/m tangential damping, friction
   0.5. Assumed, not measured.
