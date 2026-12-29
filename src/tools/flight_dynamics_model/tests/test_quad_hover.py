@@ -31,11 +31,11 @@ def test_prototype_proposed_travel_reaches_physical_limits_without_changing_moto
 def test_hover_setup_balances_actual_four_motor_wrench_with_pusher_off():
     physics, mapping, manifest = load_setup(CONFIG_ROOT / "quad_hover.yaml")
     control = Control(**manifest["trim_control"])
-    assert physics.params.aircraft_id == "pt15" and physics.params.pusher_installed
+    assert physics.params.aircraft_id == "pt15_190kv" and physics.params.pusher_installed
     assert control.throttle == 0
     assert [channel.number for channel in mapping.lift] == [5, 8, 6, 7]
-    assert physics.params.mass == 22.0
-    assert control.lift_throttle == pytest.approx(.644371606263417)
+    assert physics.params.mass == 24.0
+    assert control.lift_throttle == pytest.approx(.6736606510969568)
     np.testing.assert_allclose(dynamics(0, physics.state, physics.params, control), 0, atol=1e-12)
     assert manifest["config"]["flight_regime"] == "hover"
 

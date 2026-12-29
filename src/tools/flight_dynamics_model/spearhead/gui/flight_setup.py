@@ -1,11 +1,13 @@
 """Validated, independent choices for an ArduPilot flight session."""
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import math
 
 import yaml
 
-from ..aircraft import AIRCRAFT_CONFIGS, pusher_options, selected_pusher_option
+from ..aircraft import (AIRCRAFT_CONFIGS, DEFAULT_AIRCRAFT, PT15_PROFILES, load_aircraft_config, pusher_options,
+                        selected_pusher_option)
 from ..sitl.backend import CONFIG_ROOT
 from ..sitl import failures as failure_model
 
@@ -16,7 +18,9 @@ def profile_mass_kg(name):
 
 
 # Flight Deck flies PT1.5 only; the 25 kg reference design stays in Model Lab (old AeroDB and geometry).
-AIRCRAFT = {"pt15": f"PT1.5 · {profile_mass_kg('pt15'):g} kg"}
+AIRCRAFT = {DEFAULT_AIRCRAFT: f"PT1.5 · {profile_mass_kg(DEFAULT_AIRCRAFT):g} kg"}
+# Setups of earlier recordings and exported plans keep the aircraft they name. The page does not offer it.
+EARLIER_AIRCRAFT = {"pt15": f"PT1.5 (November, 380 KV) · {profile_mass_kg('pt15'):g} kg"}
 DOUBLET_LABELS = {"pitch_doublet": "Pitch doublet · elevator ±3°", "roll_doublet": "Roll doublet · aileron ±5°",
                   "yaw_doublet": "Yaw doublet · rudder ±5°", "throttle_doublet": "Throttle doublet · up to ±10 points"}
 HOVER_DOUBLET_LABELS = {"pitch_doublet": "Pitch doublet · attitude ±8°", "roll_doublet": "Roll doublet · attitude ±8°",
@@ -37,6 +41,8 @@ MANEUVERS = {
 }
 MANEUVERS["reference_design"].update(DOUBLET_LABELS)
 MANEUVERS["pt15"].update(HOVER_DOUBLET_LABELS)
+for choices in (POINTS, MANEUVERS):   # Every PT1.5 profile flies the same points and maneuvers.
+    choices.update({name: choices["pt15"] for name in PT15_PROFILES})
 MIN_DURATION = {"steps": 118, "elevator": 45, "transition": 60, "back_transition": 60,
                 **{key: 45 for key in DOUBLET_LABELS}}
 # Body x from the CFD origin (wing root quarter-chord), forward positive. The 14 October
@@ -62,9 +68,9 @@ FAILURES = {
     "pusher_out": "Pusher cut",
     "battery_low": "Low battery (awaits BATT parameter approval)",
 }
-# Pusher motor options of the PT1.5 profile.
-PUSHERS = pusher_options("pt15")
-DEFAULT_PUSHER = selected_pusher_option("pt15")
+# Pusher motor options of the PT1.5 profile the page offers.
+PUSHERS = pusher_options(DEFAULT_AIRCRAFT)
+DEFAULT_PUSHER = selected_pusher_option(DEFAULT_AIRCRAFT)
 # A gust reaches its peak 1.5 s after it starts; same direction as the steady wind.
 GUST_START_S, GUST_DURATION_S = 20., 3.
 TRANSITION_PARAMETERS = {
@@ -76,10 +82,24 @@ def forward_start(initial_point):
     return initial_point.startswith("trim") or initial_point == "custom_trim"
 
 
+@lru_cache(maxsize=8)
+def aircraft_pushers(aircraft):
+    """(option ids, the profile's own choice) of a bundled profile."""
+    return frozenset(pusher_options(aircraft)), selected_pusher_option(aircraft)
+
+
+@lru_cache(maxsize=8)
+def pusher_channel_us(aircraft, option):
+    """SERVO3 endpoints (us) that reproduce the profile's ESC range and output limit."""
+    system = load_aircraft_config(aircraft, pusher=option).pusher_system
+    low, high = system.esc["pwm_range_us"]
+    return low, round(low+system.output_limit*(high-low))
+
+
 def maneuver_options(aircraft, initial_point):
     if initial_point == "ground":
         return {"takeoff_hover_land": MANEUVERS[aircraft]["takeoff_hover_land"]}
-    if aircraft == "pt15" and forward_start(initial_point):
+    if aircraft in PT15_PROFILES and forward_start(initial_point):
         return {**{key: MANEUVERS["reference_design"][key] for key in ("interactive", "hold")},
                 "back_transition": "Forward → hover transition", **DOUBLET_LABELS}
     return {key: value for key, value in MANEUVERS[aircraft].items() if key != "takeoff_hover_land"}
@@ -87,7 +107,7 @@ def maneuver_options(aircraft, initial_point):
 
 @dataclass(frozen=True)
 class FlightSetup:
-    aircraft: str = "pt15"
+    aircraft: str = DEFAULT_AIRCRAFT
     initial_point: str = "hover20"
     maneuver: str = "interactive"
     duration_s: float = 60
@@ -100,10 +120,14 @@ class FlightSetup:
     gust_m_s: float = 0
     failure: str = "none"
     failure_time_s: float = 20
-    pusher: str = DEFAULT_PUSHER
+    pusher: str | None = None   # None: the choice of the named aircraft's profile
+
+    def __post_init__(self):
+        if self.pusher is None and self.aircraft in (*AIRCRAFT, *EARLIER_AIRCRAFT):
+            object.__setattr__(self, "pusher", aircraft_pushers(self.aircraft)[1])
 
     def validate(self):
-        if self.aircraft not in AIRCRAFT or self.initial_point not in POINTS[self.aircraft]:
+        if self.aircraft not in (*AIRCRAFT, *EARLIER_AIRCRAFT) or self.initial_point not in POINTS[self.aircraft]:
             raise ValueError("Choose an initial point supported by the selected aircraft")
         if self.maneuver not in maneuver_options(self.aircraft, self.initial_point):
             raise ValueError("Choose a maneuver supported by the selected aircraft")
@@ -116,10 +140,10 @@ class FlightSetup:
             raise ValueError("Wind 0–15 m/s from 0–359°, gust 0–10 m/s")
         if self.failure not in FAILURES:
             raise ValueError("Choose a supported failure")
-        if self.pusher not in PUSHERS:
+        if self.pusher not in aircraft_pushers(self.aircraft)[0]:
             raise ValueError("Choose a supported pusher motor")
         if self.failure != "none":
-            if self.aircraft != "pt15":
+            if self.aircraft not in PT15_PROFILES:
                 raise ValueError("Failure injection is available for PT1.5")
             if self.failure == "battery_low" and not failure_model.BATTERY_FAILSAFE_PARAMETERS_APPROVED:
                 raise ValueError("Low-battery failure awaits approval of the SITL battery parameters")
@@ -147,7 +171,7 @@ class FlightSetup:
             raise ValueError("This PT1.5 hover runner starts at zero airspeed; forward starts need a separately validated trim setup")
         if self.maneuver in ("transition", "back_transition") and not 40 <= self.altitude_m <= 110:
             raise ValueError("Choose Hover · 80 m or Custom hover at 40–110 m for the transition diagnostic")
-        upper_speed = 26 if self.aircraft == "pt15" else 30
+        upper_speed = 26 if self.aircraft in PT15_PROFILES else 30
         if not hover and not 22 <= self.speed_m_s <= upper_speed:
             raise ValueError(f"Forward-flight initial airspeed must be between 22 and {upper_speed} m/s")
         # A named point has a precise meaning; arbitrary numeric edits use Custom.
@@ -163,7 +187,7 @@ class FlightSetup:
 
     @property
     def scenario(self):
-        if self.aircraft == "pt15" and not self.is_forward:
+        if self.aircraft in PT15_PROFILES and not self.is_forward:
             if self.initial_point == "ground":
                 return "quad_ground"
             if self.maneuver == "transition":
@@ -177,11 +201,11 @@ class FlightSetup:
         self.validate()
         template = ("quad_ground.yaml" if self.initial_point == "ground" else
                     "quad_transition.yaml" if self.maneuver == "transition" else
-                    "quad_transition.yaml" if self.aircraft == "pt15" and self.is_forward else
-                    "quad_hover.yaml" if self.aircraft == "pt15" else "fixed_wing_control.yaml")
+                    "quad_transition.yaml" if self.aircraft in PT15_PROFILES and self.is_forward else
+                    "quad_hover.yaml" if self.aircraft in PT15_PROFILES else "fixed_wing_control.yaml")
         data = yaml.safe_load((CONFIG_ROOT / template).read_text())
         data.update(aircraft=self.aircraft, altitude_m=float(self.altitude_m), speed_m_s=float(self.speed_m_s))
-        if self.aircraft == "pt15" and self.is_forward:
+        if self.aircraft in PT15_PROFILES and self.is_forward:
             data["flight_regime"] = "fixed_wing"
             # This air start uses the fixed-wing runner; lift remains off.
             if self.maneuver != "back_transition":
@@ -193,8 +217,10 @@ class FlightSetup:
                             if self.gust_m_s else []}
         if self.failure != "none":
             data["failure"] = {"kind": self.failure, "start_s": float(self.failure_time_s)}
-        if self.aircraft == "pt15":
+        if self.aircraft in PT15_PROFILES:
             data["pusher"] = self.pusher
+            low, high = pusher_channel_us(self.aircraft, self.pusher)
+            data["channels"]["pusher"].update(minimum=low, maximum=high)
             data["cg_body_xyz_m"] = [TRANSITION_CG_X[self.cg_case], 0., TRANSITION_CG_Z]
             if not self.is_forward:
                 data["hover_trim"] = "independent_rotors"

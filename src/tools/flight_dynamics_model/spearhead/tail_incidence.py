@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 CFD_DENSITY = 1.092
+DATASET = "tail_update_2026_10_07"  # the database these increments belong to
 # speed (m/s): ((alpha deg, dFx N, dFz N, dMy N m, kind), ...)
 PLANES = {
     17.: ((4., -.21724, 7.35419, 7.80083, "interpolated"),

@@ -1,9 +1,9 @@
 # PT1.5 flat-ground start; landing gear constants are provisional.
 firmware: Plane-4.7.3
-aircraft: pt15
+aircraft: pt15_190kv
 aerodynamics: tail_update_2026_10_07
 flight_regime: ground
-# PT1.5 target CG (pt15 profile): inside the 22 m/s window; z is a build-up estimate.
+# PT1.5 target CG (pt15_190kv profile): a target, not a measurement; z is a build-up estimate.
 cg_body_xyz_m: [-0.040, 0.0, 0.065]
 hover_trim: independent_rotors
 speed_m_s: 0
@@ -16,9 +16,9 @@ control_deflection_policy: linear
 channels:
   aileron: {number: 1, travel_deg: 30}
   elevator: {number: 2, reverse: true, travel_deg: 30}
-  # AMPX 80A calibrated to its factory 1050-1940 us range; SERVO3_MAX 1450 us is the
-  # 45 % output limit of the 380KV pusher on 12S (pt15 output_limit), active in every mode.
-  pusher: {number: 3, minimum: 1050, maximum: 1450}
+  # AMPX 80A calibrated to its factory 1050-1940 us range; 1851 us is the profile's simulation
+  # envelope (output_limit 0.90), active in every mode. Not a hardware setting.
+  pusher: {number: 3, minimum: 1050, maximum: 1851}
   rudder: {number: 4, travel_deg: 30}
   # FDM order FR, RR, RL, FL; ArduPilot motor outputs 5, 8, 6, 7.
   # Lift AMPX 80A ESCs assumed calibrated to Q_M_PWM_MIN/MAX 1100-1940 us.

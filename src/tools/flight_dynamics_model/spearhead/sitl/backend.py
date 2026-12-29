@@ -18,7 +18,7 @@ from . import DATASET, FIRMWARE_COMMIT, FIRMWARE_TAG, FIRMWARE_VERSION
 from .actuators import ActuatorMap, Channel
 from .physics import Physics, full_trim
 from .protocol import ServoFrame, encode_sensor
-from ..aircraft import aircraft_summary, load_aircraft_config
+from ..aircraft import PT15_PROFILES, aircraft_summary, load_aircraft_config
 
 CONFIG_ROOT = Path(__file__).resolve().parents[2] / "sitl_configs"
 # Startup (calibration, EKF, arming, motor start) takes about 50 simulated seconds.
@@ -134,7 +134,7 @@ def load_setup(path=None):
             raise ValueError("Symmetric collective does not balance the configured hover CG")
         if regime == "ground":
             from .ground import GroundContact
-            if config["aircraft"] != "pt15" or not 3 <= config["altitude_m"] <= 30:
+            if config["aircraft"] not in PT15_PROFILES or not 3 <= config["altitude_m"] <= 30:
                 raise ValueError("Ground start supports PT1 takeoff targets of 3–30 m")
             ground = GroundContact(**config.get("ground_contact", {}))
             state = ground.rest_state(params)

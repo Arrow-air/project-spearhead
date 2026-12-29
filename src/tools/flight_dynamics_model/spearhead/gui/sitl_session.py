@@ -15,6 +15,7 @@ import uuid
 
 import yaml
 
+from ..aircraft import PT15_PROFILES
 from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE
 from ..sitl.backend import CONFIG_ROOT, verify_firmware
 from ..sitl.ground_control import MODE_NAMES, session_modes
@@ -324,7 +325,7 @@ class SITLManager:
                 config_path = self.root / (directory.name+".setup.yaml")
                 config_path.write_text(yaml.safe_dump(setup.config(), sort_keys=False))
                 command += ["--config", str(config_path)]
-                if setup.aircraft == "pt15" and setup.is_forward:
+                if setup.aircraft in PT15_PROFILES and setup.is_forward:
                     command += ["--forward-parameters", setup.transition_parameters]
                 if "--duration" in command:
                     command[command.index("--duration")+1] = str(setup.duration_s)

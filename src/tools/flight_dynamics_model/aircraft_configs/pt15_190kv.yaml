@@ -1,0 +1,121 @@
+id: pt15_190kv
+label: PT1.5 190KV, −2° tail (estimate)
+description: PT1.5 as flown in December 2026, from the best available evidence. MAD V8013 PRO 150KV / AMPX 80A V2.0 / FLUXER PRO 26x7.8 lift units, HOBBYWING 5230SL 190KV pusher on its own 12S pack, wooden 20x12 pusher propeller with the APC 20x12 Sport map as a proxy, tail set to -2 deg (local CFD increments on the October AeroDB). The 24 kg mass is an estimate from hover throttle (+/-1.5 kg), not a weighing. CG is a simulation target; inertia and rate damping are October estimates for the earlier build. Not validated for hover or transition control margins.
+aircraft:
+  # Estimate, not measured: 24 +/- 1.5 kg from hover PWM and the manufacturer's thrust (docs/inonu-physics.md).
+  mass: 24.0
+  # Body axes from the CFD origin (wing root quarter-chord): x forward, z down. Simulation target; the
+  # built aircraft's CG has not been measured.
+  cg_body_xyz: [-0.040, 0.0, 0.065]
+  # Unchanged October/November component build-up (+/-20 %). Not rescaled to 24 kg: where the extra
+  # mass sits is unknown.
+  inertia: [[4.67, 0.0, -0.31], [0.0, 4.51, 0.0], [-0.31, 0.0, 8.78]]
+  rho: 1.021
+geometry:
+  tail_chord: null
+  tail_area: null
+aerodynamics:
+  dataset: tail_update_2026_10_07
+  # The database has the tail at +1.96 deg; the aircraft flies with -2 deg. Increments are CFD
+  # differences for 17-28 m/s and small alpha, held outside (spearhead/tail_incidence.py).
+  tail_incidence_deg: -2
+  # Wing + inverse-V-tail vortex-lattice estimates (no fuselage/booms), per radian
+  # with p*b/2V, q*c/2V, r*b/2V. Cmq is for the target CG; it scales with tail arm.
+  rate_derivatives: {Cmq: -9.7, Clp: -0.58, Clr: 0.10, Cnp: -0.04, Cnr: -0.04}
+battery:
+  # Lift pack only. The pusher has its own pack (propulsion.pusher.supply_voltage_v).
+  cells: 12
+  voltage_v: 44.4
+  capacity_ah: 22.0
+  mass_kg: 3.709
+propulsion:
+  pusher:
+    installed: true
+    # Independent 12S pusher battery at nominal voltage; no sag, capacity or state of charge.
+    supply_voltage_v: 44.4
+    selected: hobbywing190
+    options:
+      hobbywing190:
+        label: HOBBYWING 5230SL 190KV · AMPX 80A · wood 20x12
+        current_limit_label: AMPX continuous rating (needs cooling)
+        motor:
+          model: HOBBYWING PLATINUM 5230SL 190KV
+          # Winding from the purchase invoice, not read off the installed motor.
+          kv_rpm_per_v: 190
+          # Fitted to 63 of the 66 HOBBYWING 44.4 V points (those up to 80 A).
+          no_load_current_a: 2.66831009
+          source: https://www.hobbywing.com/en/uploads/file/20240829/58a58412cfc28b6a4c47aa4456475276.pdf
+          electrical_data: ../data/propulsion/hobbywing_5230sl_190_source.json
+          data_edition: HOBBYWING PLATINUM 5230SL data sheet, 190KV rows at 44.4 V (APC 20x8E, 20x10E, 22x10E)
+        esc:
+          model: MAD AMPX 80A V2.0 (5-14S)
+          continuous_current_a: 80
+          voltage_cells_min: 5
+          voltage_cells_max: 14
+          # Factory throttle range, assumed linear in duty; the ESC is assumed calibrated to it.
+          pwm_range_us: [1050, 1940]
+          mass_kg_without_wires: 0.090
+          source: https://mad-motor.com/products/mad-ampx-80a-5-14s-esc
+        propeller:
+          model: Wood 20x12 (APC 20x12 Sport map as proxy)
+          diameter_in: 20.0
+          pitch_in: 12.0
+          blades: 2
+          # APC Sport limit 190000 / diameter, used as a proxy. No data for the wooden propeller.
+          max_rpm: 9500
+          source: https://www.apcprop.com/product/20x12/
+        performance_path: ../data/propulsion/sources/PER3_20x12.dat
+        equivalent_resistance_ohm: 0.032840212
+        esc_efficiency: 0.97
+        voltage_min_v: 36.0
+        voltage_max_v: 50.4
+        # Model limits: AMPX 80A continuous current, and that current at the full 12S pack voltage.
+        max_current_a: 80.0
+        max_input_power_w: 4032.0
+        sustainable_current_a: 80.0
+        # Simulation envelope, not a hardware setting: 100 % commanded throttle = 90 % of the ESC range
+        # (1851 us). That is the highest duty at which a full 50.4 V pack stays within the 80 A ESC
+        # rating at every airspeed up to 30 m/s in sea-level standard air. The endpoints recorded in
+        # flight (1495 and 1940 us) are configurations, not limits. See docs/model_reference.md.
+        output_limit: 0.90
+        # Drawing x = 374 mm aft of the origin. Mount height is open (+40 to -50 mm, z up);
+        # the candidate is the lowest option, closest to the estimated CG height.
+        position_body_m: [-0.374, 0.0, 0.050]
+        reaction_torque_sign: 0
+  lift:
+    # PT1.5 lift units: MAD V8013 PRO 150KV, MAD AMPX 80A V2.0, MAD FLUXER PRO 26x7.8 MATT.
+    motor:
+      model: MAD V8013 PRO 150KV
+      data_edition: MAD V8013 IPE 150KV test sheet with FLUXER PRO 26x7.8 MATT and AMPX 80A; confirm installed PRO edition
+      kv_rpm_per_v: 150
+      phase_resistance_ohm: 0.037
+      no_load_current_a: 2.35
+      no_load_test_voltage_v: 30
+      mass_kg: 0.544
+      # Sheet: below 24 A sustainable; 24-78 A short term (about 10-30 s).
+      sustainable_current_a: 24
+      short_term_current_a: 78
+      max_power_w: 3569
+      source: https://mad-motor.com/products/v8013-pro-ipe-vtol-drone-motor
+    esc:
+      model: MAD AMPX 80A V2.0 (5-14S)
+      continuous_current_a: 80
+      voltage_cells_min: 5
+      voltage_cells_max: 14
+      # Factory range 1050-1940 us; calibrate to Q_M_PWM_MIN/MAX (1100-1940 us in SITL).
+      pwm_range_us: [1050, 1940]
+      mass_kg_without_wires: 0.090
+      source: https://mad-motor.com/products/mad-ampx-80a-5-14s-esc
+    propeller:
+      model: MAD FLUXER PRO 26x7.8 MATT
+      diameter_in: 26.0
+      pitch_in: 7.8
+      blades: 2
+      mass_kg: 0.069
+      source: https://mad-motor.com/products/fluxer-matt-pro-26x78-inch
+    # 14 October 2026 drawing (X aft, Z up from the CFD origin) converted to body axes.
+    # Order FR, RR, RL, FL = ArduPilot motors 1, 4, 2, 3.
+    positions_body_m: [[0.675, 0.55, -0.043], [-0.750, 0.55, -0.043], [-0.750, -0.55, -0.043], [0.675, -0.55, -0.043]]
+    reaction_torque_signs: [1, -1, 1, -1]
+    # MAD 48 V sheet rebuilt at 1.021 kg/m3 over 36-50.4 V (scripts/build_mad_lift_curve.py).
+    performance_path: ../data/propulsion/mad_v8013_150_fluxer26_rho1021.csv

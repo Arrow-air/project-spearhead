@@ -16,6 +16,7 @@ from .__main__ import telemetry_record
 from .flight import parameters_match
 from .ground_control import ModeCommands, QUADPLANE_MODES
 from .transition import transition_parameters, transition_command, analyse_transition, forward_trim_parameters
+from ..aircraft import PT15_PROFILES
 from ..propulsion import load_static_performance, lift_propulsion
 
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
@@ -130,7 +131,7 @@ def run(args):
     physics, mapping, manifest = load_setup(getattr(args, "config", None) or CONFIG_ROOT / default)
     if manifest["config"].get("flight_regime") != "hover":
         raise ValueError("Quad runner requires a hover initial point")
-    if transition and (physics.params.aircraft_id != "pt15" or -physics.state[2] < 40):
+    if transition and (physics.params.aircraft_id not in PT15_PROFILES or -physics.state[2] < 40):
         raise ValueError("Transition diagnostic requires PT1.5 and at least 40 m initial altitude")
     output = Path(args.output).resolve(); output.mkdir(parents=True, exist_ok=False)
     firmware = verify_firmware(args.binary)

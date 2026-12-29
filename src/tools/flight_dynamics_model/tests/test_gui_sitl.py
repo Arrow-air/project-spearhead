@@ -662,30 +662,32 @@ def test_recording_uses_only_its_own_aircraft_metadata():
     from spearhead.gui.fly_view import hardware_summary, viewer_config
     from spearhead.gui.sitl_page import aircraft_for_view
     models = _models()
-    recorded = {**models["pt15"], "label": "PT1.5 as recorded", "cg_body_xyz_m": [.01, 0., .15]}
+    recorded = {**models["pt15_190kv"], "label": "PT1.5 as recorded", "cg_body_xyz_m": [.01, 0., .15]}
     view = {"run_id": "r", "active": False, "manifest": {"aircraft": recorded}}
     assert all(aircraft_for_view(view, models, name) == (recorded, "recorded") for name in models)
     # Partial metadata: what is there is used, the rest is reported as not recorded.
-    partial = {"id": "pt15", "label": "PT1.5"}
-    data, source = aircraft_for_view({**view, "manifest": {"aircraft": partial}}, models, "pt15")
+    partial = {"id": "pt15_190kv", "label": "PT1.5"}
+    data, source = aircraft_for_view({**view, "manifest": {"aircraft": partial}}, models, "pt15_190kv")
     assert (data, source) == (partial, "recorded")
     assert hardware_summary(data)["status"] == "insufficient" and viewer_config(data)["cgKnown"] is False
-    lift_only = {**partial, "lift_motor": models["pt15"].get("lift_motor"), "lift_propeller": models["pt15"].get("lift_propeller")}
+    lift_only = {**partial, "lift_motor": models["pt15_190kv"].get("lift_motor"), "lift_propeller": models["pt15_190kv"].get("lift_propeller")}
     assert hardware_summary(lift_only)["status"] != "match"           # pusher fields missing
 
 
 def test_planning_and_starting_runs_use_the_configured_aircraft():
     from spearhead.gui.sitl_page import aircraft_for_view
     models = _models()
-    other = next(name for name in models if name != "pt15")
-    assert aircraft_for_view({"run_id": None}, models, "pt15") == (models["pt15"], "selected")
+    other = next(name for name in models if name != "pt15_190kv")
+    assert aircraft_for_view({"run_id": None}, models, "pt15_190kv") == (models["pt15_190kv"], "selected")
     assert aircraft_for_view({"run_id": None, "manifest": {}}, models, other) == (models[other], "selected")
     # Starting, before the runner writes its manifest: the run's own setup names the aircraft.
-    starting = {"run_id": "r", "active": True, "manifest": None, "flight_setup": {"aircraft": "pt15"}}
-    assert aircraft_for_view(starting, models, other) == (models["pt15"], "planned")
-    assert aircraft_for_view({**starting, "flight_setup": None}, models, "pt15") == (models["pt15"], "planned")
+    starting = {"run_id": "r", "active": True, "manifest": None, "flight_setup": {"aircraft": "pt15_190kv"}}
+    assert aircraft_for_view(starting, models, other) == (models["pt15_190kv"], "planned")
+    assert aircraft_for_view({**starting, "flight_setup": None}, models, "pt15_190kv") == (models["pt15_190kv"], "planned")
+    # A starting run of an earlier aircraft is not described with the current one.
+    assert aircraft_for_view({**starting, "flight_setup": {"aircraft": "pt15"}}, models, "pt15_190kv") == ({}, "unknown")
     # A finished run without any manifest has no hardware to show.
-    assert aircraft_for_view({"run_id": "r", "active": False, "manifest": None}, models, "pt15") == ({}, "unknown")
+    assert aircraft_for_view({"run_id": "r", "active": False, "manifest": None}, models, "pt15_190kv") == ({}, "unknown")
 
 
 # --- hardware descriptions follow the selected or recorded profile (follow-up to #35) ---

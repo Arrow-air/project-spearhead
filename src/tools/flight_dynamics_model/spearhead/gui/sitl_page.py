@@ -15,7 +15,7 @@ from .flight_setup import (AIRCRAFT, POINTS, MANEUVERS, MIN_DURATION, FlightSetu
                            TRANSITION_CGS, TRANSITION_CG_X, TRANSITION_CG_Z, TRANSITION_PARAMETERS,
                            FAILURES, GUST_DURATION_S, GUST_START_S, PUSHERS,
                            forward_start, maneuver_options)
-from ..aircraft import aircraft_summary, load_aircraft_config, pusher_options
+from ..aircraft import PT15_PROFILES, aircraft_summary, load_aircraft_config, pusher_options
 from ..sitl.ground_control import QUADPLANE_MODES, PLANE_MODES, MODE_HELP, MODE_NAMES, session_modes
 from ..sitl.doublets import DOUBLETS, doublet_delta
 from ..sitl.hover_doublets import HOVER_DOUBLETS
@@ -204,11 +204,14 @@ def aircraft_for_view(view, current_models, selected):
         return current_models.get(selected) or {}, "selected"
     if view.get("active"):
         planned = (view.get("flight_setup") or {}).get("aircraft")
-        return current_models.get(planned if planned in current_models else selected) or {}, "planned"
+        if planned is None:
+            planned = selected
+        # A setup naming an earlier aircraft is not described with the current one.
+        return (current_models[planned], "planned") if planned in current_models else ({}, "unknown")
     return {}, "unknown"
 
 
-AIRCRAFT_NAMES = {"pt15": "PT1.5", "pt1_as_built": "PT1", "reference_design": "Reference"}
+AIRCRAFT_NAMES = {**dict.fromkeys(PT15_PROFILES, "PT1.5"), "pt1_as_built": "PT1", "reference_design": "Reference"}
 
 
 def aircraft_name(aircraft):
@@ -230,7 +233,7 @@ def vehicle_scope(aircraft, *, vtol):
     known_mass = not isinstance(mass, bool) and isinstance(mass, (int, float)) and math.isfinite(mass)
     motor = plan_view.part_model(aircraft.get("lift_motor"))
     lift = ((f"four {motor} lift motors" if motor else "lift motors not recorded") if vtol else
-            "lift motors off" if aircraft.get("id") == "pt15" else None)
+            "lift motors off" if aircraft.get("id") in PT15_PROFILES else None)
     return " · ".join(x for x in (f"{name} {kind}" if name else f"Aircraft not recorded · {kind}",
                                   f"{mass:g} kg" if known_mass else "mass not recorded", lift, "neutral pilot sticks") if x)
 
@@ -302,7 +305,7 @@ def _flight_plan_base(setup):
         plan = DOUBLETS[setup.maneuver]
         amplitude = "up to ±10 throttle points" if plan["unit"] == "fraction" else f"±{plan['amplitude']:g}° {plan['channel']}"
         return f"Start at {setup.speed_m_s:g} m/s trim → {amplitude}, {plan['pulse_s']:g} s per pulse → observe FBWA recovery. {setup.duration_s:g} s of flight."
-    if setup.aircraft == "pt15" and not setup.is_forward:
+    if setup.aircraft in PT15_PROFILES and not setup.is_forward:
         return f"Start hovering at {setup.altitude_m:g} m. " + (
             f"Change flight modes during a {setup.duration_s:g} s session." if setup.maneuver == "interactive" else
             f"Hold hover automatically for {setup.duration_s:g} s.")
@@ -1355,7 +1358,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         async def update_cg_card():
             from nicegui import run
             from ..cg_card import cg_card, cg_card_text
-            if aircraft.value != "pt15":
+            if aircraft.value not in PT15_PROFILES:
                 return
             key = (aircraft.value, TRANSITION_CG_X[cg_case.value], TRANSITION_CG_Z, 30., pusher.value)
             if key == cg_card_key[0]:
@@ -1387,7 +1390,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 return
             syncing_setup[0] = True
             try:
-                hover = aircraft.value == "pt15"
+                hover = aircraft.value in PT15_PROFILES
                 initial_point.set_options(POINTS[aircraft.value], value="hover20" if hover else "trim28")
                 maneuver.set_options(maneuver_options(aircraft.value, initial_point.value), value="interactive")
                 altitude.value, speed.value = (20, 0) if hover else (100, 28)
@@ -2034,7 +2037,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     apply_setup(previous)   # left the queue: this tab's own draft returns
             elif own_active:
                 draft_before_queue[0] = None
-            prototype_setup = aircraft.value == "pt15"
+            prototype_setup = aircraft.value in PT15_PROFILES
             hover_setup = not forward_start(initial_point.value)
             prototype_forward = prototype_setup and not hover_setup
             ground_setup = initial_point.value == "ground"
@@ -2061,7 +2064,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                           wind_speed, wind_from, gust, failure, failure_time, pusher, failure_on, duration_down,
                           duration_up, reset_button):
                 field.set_enabled(not locked)
-            forward_choices = aircraft.value == "pt15"
+            forward_choices = aircraft.value in PT15_PROFILES
             transition_choices.set_visibility(forward_choices)
             cg_card_row.set_visibility(forward_choices)
             speed.set_enabled(not locked and not hover_setup)
@@ -2163,7 +2166,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             mode_limits.text = ("Pusher: simulation estimate, not bench validated. CG and inertia remain unconfirmed. Servo travel is proposed at ±30°, with uncalibrated linkage. Earlier forward-CG passes used ±20° travel. "
                                 "No ground contact or mission upload. AUTOLAND is unavailable for QuadPlane." if 18 in mode_options else
                                 "Air-start simulation: no runway/contact model, mission upload or guided-target entry.")
-            if 18 not in mode_options and displayed_aircraft.get("id") == "pt15":
+            if 18 not in mode_options and displayed_aircraft.get("id") in PT15_PROFILES:
                 mode_limits.text = "PT1.5 forward trim air start · lift off · fixed-wing modes only. Pusher hardware, CG and inertia remain provisional; no runway/contact model."
             if manifest.get("ground_contact"):
                 mode_limits.text = "AUTO flies the built-in takeoff, hover and landing mission. Flat-ground gear is provisional; forward transition remains unvalidated."

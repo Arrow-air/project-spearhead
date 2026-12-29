@@ -1,4 +1,7 @@
-"""Offline PT1.5 field reconstruction. Never changes the hosted or firmware defaults."""
+"""Offline PT1.5 field reconstruction: the production profile with a recording's mass, endpoint and air.
+
+Never changes the hosted or firmware defaults.
+"""
 from dataclasses import replace
 import math
 
@@ -13,7 +16,7 @@ def inonu_pt15(*, servo3_max_us, mass_kg, rho=1.140, pusher_voltage_v=44.4, tail
     ``tail_delta`` applies the -2 deg tail (tail_incidence.py): CFD increments for 17-28 m/s and small
     alpha, held outside. The October derivatives, control increments, inertia and CG remain estimates.
     """
-    base = load_aircraft_config("pt15")
+    base = load_aircraft_config("pt15_190kv")
     if rho not in (1.021, 1.140):
         raise ValueError("No matching MAD lift curve at this density")
     lift = base.lift_system
@@ -26,14 +29,8 @@ def inonu_pt15(*, servo3_max_us, mass_kg, rho=1.140, pusher_voltage_v=44.4, tail
         raise ValueError("SERVO3_MAX outside the assumed AMPX range")
     if not all(math.isfinite(x) and x > 0 for x in (rho, mass_kg)):
         raise ValueError("Expected positive finite mass and air density")
-    system = replace(
-        old, option="hobbywing190", label="5230SL 190KV / wood 20x12 (APC proxy)",
-        motor={"model": "HOBBYWING PLATINUM 5230SL 190KV", "kv_rpm_per_v": 190,
-               "no_load_current_a": 2.66831009,
-               "data_edition": "Hobbywing 44.4 V fit (hobbywing_5230sl_190_source.json)"},
-        equivalent_resistance_ohm=0.032840212,
-        output_limit=(servo3_max_us - low) / (high - low),
-        propeller={**old.propeller, "model": "Wood 20x12 (APC Sport map and RPM bound as proxy)"})
+    # The recorded endpoint replaces the profile's simulation envelope; it is never applied on top of it.
+    system = replace(old, output_limit=(servo3_max_us - low) / (high - low))
     ref = base.aerodb_reference
     return replace(base, aircraft_id="pt15_inonu", aircraft_label="PT1.5 İnönü (research)",
                    aircraft_description="190KV estimate, APC proxy, assumed CG and inertia. "

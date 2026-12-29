@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 
+from ..aircraft import PT15_PROFILES
 from ..controls import Control
 from ..dynamics import dynamics
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
@@ -166,7 +167,7 @@ def run(args):
     interactive = getattr(args, "interactive", False)
     if interactive:
         (output / "commands").mkdir()
-    prototype = physics.params.aircraft_id == "pt15"
+    prototype = physics.params.aircraft_id in PT15_PROFILES
     back_transition = args.scenario == "back_transition"
     is_doublet = args.scenario in DOUBLETS
     plan = doublet_plan(args.scenario, trim, mapping) if is_doublet else None
