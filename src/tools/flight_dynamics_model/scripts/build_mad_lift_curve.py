@@ -128,6 +128,20 @@ def validation(model, sheet):
     return rows, summary
 
 
+def write_curve(curve_path, model, sheet, density):
+    first_sheet_throttle = float(sheet["throttle"].min())
+    with curve_path.open("w", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(["voltage_v", "throttle", "thrust_n", "current_a", "power_w", "rpm", "torque_nm", "basis"])
+        for voltage in VOLTAGES:
+            for throttle in THROTTLES:
+                point = operating_point(model, voltage, throttle, density)
+                basis = "model_below_sheet" if throttle < first_sheet_throttle-1e-9 else "sheet_fit"
+                writer.writerow([f"{voltage:.1f}", f"{throttle:.2f}", f"{point['thrust_n']:.3f}",
+                                 f"{point['current_a']:.3f}", f"{point['power_w']:.2f}", f"{point['rpm']:.1f}",
+                                 f"{point['torque_nm']:.4f}", basis])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output-dir", type=Path, default=PROPULSION)
@@ -135,18 +149,8 @@ def main():
     data, sheet = load_sheet()
     model = fit(data, sheet)
     rows, summary = validation(model, sheet)
-    first_sheet_throttle = float(sheet["throttle"].min())
     curve_path = args.output_dir/"mad_v8013_150_fluxer26_rho1021.csv"
-    with curve_path.open("w", newline="") as stream:
-        writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(["voltage_v", "throttle", "thrust_n", "current_a", "power_w", "rpm", "torque_nm", "basis"])
-        for voltage in VOLTAGES:
-            for throttle in THROTTLES:
-                point = operating_point(model, voltage, throttle, TARGET_DENSITY)
-                basis = "model_below_sheet" if throttle < first_sheet_throttle-1e-9 else "sheet_fit"
-                writer.writerow([f"{voltage:.1f}", f"{throttle:.2f}", f"{point['thrust_n']:.3f}",
-                                 f"{point['current_a']:.3f}", f"{point['power_w']:.2f}", f"{point['rpm']:.1f}",
-                                 f"{point['torque_nm']:.4f}", basis])
+    write_curve(curve_path, model, sheet, TARGET_DENSITY)
     source_hash = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
     record = {
         "source": SOURCE.name, "source_sha256": source_hash,

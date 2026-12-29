@@ -151,6 +151,9 @@ def _adb_state(v_b, omega_b, control, params, include_coverage):
     coefficients = database.coefficients_at(np.float64(alpha_deg), np.float64(beta_deg),
                                             clamp=params.aero_database_clamp)
     total_coefficients = dict(coefficients)
+    if params.tail_increment is not None:
+        for key, delta in zip(("cfx", "cfz", "cmy"), params.tail_increment.at(V_raw, alpha_deg)[0]):
+            total_coefficients[key] += delta
     control_coefficients = {}
     coverage = None
     measured = params.deflection_database_path is not None
@@ -222,6 +225,8 @@ def aero_model_adb(
         "body_coefficients_with_controls": total_coefficients,
         "measured_control_increment_coefficients": control_coefficients,
         "control_data_coverage": coverage,
+        "tail_increment_coverage": (None if params.tail_increment is None
+                                    else params.tail_increment.coverage(V_raw, alpha * _RAD2DEG)),
         "control_source": "measured_increment_csv" if coverage is not None else "provisional_derivatives",
         "rate_source": "provisional_derivatives",
         "provisional_increment_coefficients": increment_coefficients,
