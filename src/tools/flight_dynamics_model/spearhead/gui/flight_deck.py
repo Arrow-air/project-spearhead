@@ -240,7 +240,8 @@ def control_telemetry(simulation: RealtimeSimulation | None, t: float = 0.0) -> 
         "throttle_pct": 100.0 * control.throttle,
         "lift_throttle_pct": 100.0 * (float(np.mean(control.lift_motor_throttles)) if control.lift_motor_throttles is not None else control.lift_throttle),
         **({} if simulation is None else propulsion_telemetry(control, simulation.config.params,
-                                                              float(simulation.state.vector[3]))),
+                                                              float(simulation.state.vector[3]),
+                                                              simulation.config.params.density_at(-float(simulation.state.vector[2])))),
     }
 
 

@@ -3,6 +3,10 @@
 The selected alpha/beta database supplies base loads. Partial measured control
 increments replace provisional controls when supplied. Rate derivatives remain
 provisional, and the original derivative model is available as a fallback.
+
+``rho`` is the density of the air around the aircraft (default: ``params.rho``). It enters once, in the
+dynamic pressure; every table is a coefficient normalized with its own CFD density. Speeds are true
+airspeeds relative to the air, never ground speed.
 """
 
 import math
@@ -25,6 +29,7 @@ def aero_model_placeholder(
     omega_b: np.ndarray,
     control: Control,
     params: AircraftParams,
+    rho: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float | dict[str, float]]]:
     """Compute placeholder aerodynamic forces and moments in body axes."""
     u, v, w = v_b
@@ -37,7 +42,7 @@ def aero_model_placeholder(
     alpha_eff = np.clip(alpha, -params.alpha_limit, params.alpha_limit)
     beta_eff = np.clip(beta, -params.beta_limit, params.beta_limit)
     # Vmin regularizes rate normalization, not dynamic pressure at rest.
-    qbar = 0.5 * params.rho * V_raw**2
+    qbar = 0.5 * (params.rho if rho is None else rho) * V_raw**2
 
     p_hat = p * params.bref / (2.0 * V)
     q_hat = q * params.cref / (2.0 * V)
@@ -130,7 +135,7 @@ def _placeholder_control_rate_increment(
     return np.array(force), np.array(moment), coefficients
 
 
-def _adb_state(v_b, omega_b, control, params, include_coverage):
+def _adb_state(v_b, omega_b, control, params, include_coverage, rho=None):
     """Air data, base and measured control coefficients shared by both ADB entry points.
 
     Floats throughout; the operations are numpy's (norm as sqrt of the BLAS dot
@@ -143,7 +148,7 @@ def _adb_state(v_b, omega_b, control, params, include_coverage):
     V = max(V_raw, params.Vmin)
     alpha = float(np.arctan2(w, u))
     beta = float(np.arcsin(clip_scalar(v / V, -1.0, 1.0)))
-    qbar = 0.5 * params.rho * V_raw**2
+    qbar = 0.5 * (params.rho if rho is None else rho) * V_raw**2
 
     database = load_aerodynamic_database_cached(params.aero_database_path, params.aerodb_reference)
     alpha_deg, beta_deg = alpha * _RAD2DEG, beta * _RAD2DEG
@@ -171,10 +176,10 @@ def _adb_state(v_b, omega_b, control, params, include_coverage):
             coverage, measured)
 
 
-def _adb_loads(v_b, omega_b, control, params):
+def _adb_loads(v_b, omega_b, control, params, rho=None):
     """aero_model_adb's force and moment as float lists, without the diagnostic report."""
     alpha, _, _, V, qbar, database, _, total_coefficients, _, _, measured = _adb_state(
-        v_b, omega_b, control, params, include_coverage=False)
+        v_b, omega_b, control, params, include_coverage=False, rho=rho)
     force, moment = _dimensional_loads(total_coefficients, qbar, database.reference,
                                        params.shift_adb_moments_to_cg, params.cg_body_xyz)
     p, q, r = (float(value) for value in omega_b)
@@ -190,14 +195,14 @@ def aero_model_adb(
     omega_b: np.ndarray,
     control: Control,
     params: AircraftParams,
-    *, include_info: bool = True,
+    *, include_info: bool = True, rho: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float | str | dict[str, float]]]:
     """Compute selected base loads, measured/provisional controls and rate terms."""
     if not include_info:
-        force, moment = _adb_loads(v_b, omega_b, control, params)
+        force, moment = _adb_loads(v_b, omega_b, control, params, rho)
         return np.array(force), np.array(moment), {}
     (alpha, beta, V_raw, V, qbar, database, coefficients, total_coefficients, control_coefficients,
-     coverage, measured) = _adb_state(v_b, omega_b, control, params, include_coverage=True)
+     coverage, measured) = _adb_state(v_b, omega_b, control, params, include_coverage=True, rho=rho)
     provisional_control = Control(de=0.0, da=0.0, dr=0.0, throttle=control.throttle) if measured else control
     F_adb_b, M_adb_b = dimensional_body_force_moment(
         total_coefficients,
@@ -239,14 +244,14 @@ def _uses_database(params):
                                                       lambda: os.path.exists(params.aero_database_path))
 
 
-def aero_loads(v_b, omega_b, control, params):
+def aero_loads(v_b, omega_b, control, params, rho=None):
     """Aerodynamic force and moment (body axes) as float lists, for the integrator.
 
     The same calculation as aero_model without its diagnostic report.
     """
     if _uses_database(params):
-        return _adb_loads(v_b, omega_b, control, params)
-    force, moment, _ = aero_model_placeholder(v_b, omega_b, control, params)
+        return _adb_loads(v_b, omega_b, control, params, rho)
+    force, moment, _ = aero_model_placeholder(v_b, omega_b, control, params, rho)
     return force.tolist(), moment.tolist()
 
 
@@ -255,12 +260,12 @@ def aero_model(
     omega_b: np.ndarray,
     control: Control,
     params: AircraftParams,
-    *, include_info: bool = True,
+    *, include_info: bool = True, rho: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float | str | dict[str, float]]]:
     """Compute aerodynamic loads from the selected database when available."""
     if _uses_database(params):
-        return aero_model_adb(v_b, omega_b, control, params, include_info=include_info)
+        return aero_model_adb(v_b, omega_b, control, params, include_info=include_info, rho=rho)
 
-    F_aero_b, M_aero_b, info = aero_model_placeholder(v_b, omega_b, control, params)
+    F_aero_b, M_aero_b, info = aero_model_placeholder(v_b, omega_b, control, params, rho)
     info["source"] = "placeholder_derivative_fallback"
     return F_aero_b, M_aero_b, info

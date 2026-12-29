@@ -33,6 +33,7 @@ def about(point, cg, force, free=(0., 0., 0.)):
 def moment_budget(params, state, control, wind_ned=(0., 0., 0.)):
     """{source: (force_b N, moment_b N m about the CG)} for one state and control."""
     cg = params.cg_body_xyz
+    rho = params.density_at(-float(state[2]))
     budget = {}
     _, _, samples = lift_propulsion(control, params)
     lift = params.lift_system
@@ -41,13 +42,13 @@ def moment_budget(params, state, control, wind_ned=(0., 0., 0.)):
         budget[name] = force, about(position, cg, force, (0., 0., sign*sample["torque_nm"]))
     rotation = euler_body_to_ned(*state[6:9])
     air = np.asarray(state[3:6])-rotation.T @ np.asarray(wind_ned, dtype=float)
-    pusher = pusher_performance(control, params, float(air[0]))
+    pusher = pusher_performance(control, params, float(air[0]), rho)
     force = np.array([pusher["thrust_n"], 0., 0.])
     system = params.pusher_system
     budget["pusher"] = force, about(system.position_body_m, cg, force,
                                     (system.reaction_torque_sign*pusher["torque_nm"], 0., 0.))
 
-    _, _, info = aero_model(air, np.asarray(state[9:12]), control, params)
+    _, _, info = aero_model(air, np.asarray(state[9:12]), control, params, rho=rho)
     ref = params.aerodb_reference
     scale = float(info["qbar"])*ref.S
 

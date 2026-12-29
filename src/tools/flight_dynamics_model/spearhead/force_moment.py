@@ -63,9 +63,10 @@ def _component_loads(t, x, params, control_override=None, wind_ned=None, lift_lo
         rotation = euler_body_to_ned(*x[6:9])
     v_air_b = v_b if wind_ned is None else v_b - rotation.T @ np.asarray(wind_ned, dtype=float)
     control = control_at(t, control_override)
-    aero_force, aero_moment = aero_loads(v_air_b, omega_b, control, params)
+    rho = params.rho if params.atmosphere is None else params.atmosphere.density(-float(x[2]))
+    aero_force, aero_moment = aero_loads(v_air_b, omega_b, control, params, rho)
     prop_force, prop_moment = propulsion_loads(control, params, axial_speed_m_s=float(v_air_b[0]),
-                                               lift_loads=lift_loads)
+                                               lift_loads=lift_loads, rho=rho)
     gravity = (rotation.T @ np.array([0.0, 0.0, params.mass * params.g])).tolist()
     return aero_force, aero_moment, prop_force, prop_moment, gravity
 

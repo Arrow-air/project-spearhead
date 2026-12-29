@@ -145,7 +145,8 @@ def propulsion_model_placeholder(control: Control, params: AircraftParams) -> tu
     return np.array([thrust, 0.0, 0.0]), np.zeros(3)
 
 
-def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                       rho: float | None = None):
     if not params.pusher_installed:
         return {"thrust_n": 0.0}
     if params.pusher_system is None:
@@ -153,12 +154,12 @@ def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s
     from .pusher import estimate_pusher
     voltage = params.battery.voltage_v if params.pusher_voltage_v is None else params.pusher_voltage_v
     return estimate_pusher(params.pusher_system, voltage, control.throttle,
-                           axial_speed_m_s, params.rho)
+                           axial_speed_m_s, params.rho if rho is None else rho)
 
 
-def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0, rho: float | None = None):
     """Pusher force and moment about the CG as float lists (numpy's elementwise arithmetic)."""
-    sample = pusher_performance(control, params, axial_speed_m_s)
+    sample = pusher_performance(control, params, axial_speed_m_s, rho)
     force = [float(sample["thrust_n"]), 0., 0.]
     moment = [0., 0., 0.]
     if params.pusher_installed and params.pusher_system is not None:
@@ -173,8 +174,8 @@ def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: flo
     return force, moment
 
 
-def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
-    force, moment = _pusher_loads(control, params, axial_speed_m_s)
+def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0, rho: float | None = None):
+    force, moment = _pusher_loads(control, params, axial_speed_m_s, rho)
     return np.array(force), np.array(moment)
 
 
@@ -274,20 +275,20 @@ class LiftLoads:
 
 
 def propulsion_model(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
-                     lift_loads: LiftLoads | None = None) -> tuple[np.ndarray, np.ndarray]:
+                     lift_loads: LiftLoads | None = None, rho: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Combine independently commanded forward and lift propulsion.
 
     ``lift_loads`` reuses the lift loads of the current physics frame (see
     ``LiftLoads``); without it, lift propulsion is evaluated here.
     """
-    force, moment = propulsion_loads(control, params, axial_speed_m_s, lift_loads)
+    force, moment = propulsion_loads(control, params, axial_speed_m_s, lift_loads, rho)
     return np.array(force), np.array(moment)
 
 
 def propulsion_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
-                     lift_loads: LiftLoads | None = None) -> tuple[list[float], list[float]]:
+                     lift_loads: LiftLoads | None = None, rho: float | None = None) -> tuple[list[float], list[float]]:
     """propulsion_model as float lists, for the integrator."""
-    pusher_force, pusher_moment = _pusher_loads(control, params, axial_speed_m_s)
+    pusher_force, pusher_moment = _pusher_loads(control, params, axial_speed_m_s, rho)
     if lift_loads is None:
         lift_force, lift_moment, _ = lift_propulsion(control, params)
         lift_force, lift_moment = lift_force.tolist(), lift_moment.tolist()
@@ -344,10 +345,11 @@ def hover_trim_control(params: AircraftParams) -> Control:
     return control(fit.x)
 
 
-def propulsion_telemetry(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0) -> dict[str, float]:
+def propulsion_telemetry(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                         rho: float | None = None) -> dict[str, float]:
     """Report static bench estimates, without a battery or voltage-sag model."""
     _, _, samples = lift_propulsion(control, params)
-    pusher = pusher_performance(control, params, axial_speed_m_s)
+    pusher = pusher_performance(control, params, axial_speed_m_s, rho)
     return {
         "lift_thrust_n": sum(sample["thrust_n"] for sample in samples),
         "lift_current_a": sum(sample["current_a"] for sample in samples),

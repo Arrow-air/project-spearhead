@@ -25,7 +25,7 @@ SPIN_MAX = .95
 def static_margin(params, state, control, step_rad=1e-3):
     speed = float(np.linalg.norm(state[3:6]))
     alpha0 = math.atan2(state[5], state[3])
-    q = .5*params.rho*speed**2
+    q = .5*params.density_at(-float(state[2]))*speed**2
     points = []
     for delta in (-step_rad, step_rad):
         x = np.array(state, dtype=float)
@@ -68,7 +68,8 @@ def cg_card(aircraft_id, cg_x_m, cg_z_m, travel_deg=30., pusher=None):
         trims[speed] = {"elevator_deg": math.degrees(control.de), "pusher_command": control.throttle,
                         "beyond_measured": abs(math.degrees(control.de)) > MEASURED_ELEVATOR_DEG}
         if params.pusher_system is not None:
-            performance = pusher_performance(control, params, float(state[3]))
+            performance = pusher_performance(control, params, float(state[3]),
+                                             params.density_at(-float(state[2])))
             trims[speed].update(pusher_current_a=performance["current_a"],
                                 above_current_limit=bool(performance.get("above_sustainable_current", False)))
         if speed == 22.:
