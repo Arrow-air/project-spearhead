@@ -2,7 +2,7 @@
 
 **Not validated for hover or transition control margins, tuning, loads or flight clearance.**
 
-Offline research profile from the December 2026 flight tests. Hosted defaults, firmware settings, flight limits and acceptance thresholds are unchanged. Nothing here is a flight recommendation.
+Offline research profile from the December 2026 flight tests. It is the default aircraft `pt15_190kv` with a recording's mass, `SERVO3_MAX`, supply voltage and air density. The default aircraft took its hardware and tail setting from this work, but none of the recorded inputs, missions, estimator settings or RPM scaling. Firmware settings, flight limits and acceptance thresholds are unchanged. Nothing here is a flight recommendation.
 
 The profile is used by explicit scripts only: `spearhead/inonu.py` (aircraft), `spearhead/field_log.py` and `spearhead/field_replay.py` (recorded-input validation), and `spearhead/sitl/field_test.py` (closed loop). All of them call the shared FDM.
 
@@ -24,8 +24,8 @@ Recordings stay outside the repository. No script writes a position or a file pa
 | Pusher propeller | wood 20×12 | Assumed: APC Sport 20×12 coefficients and RPM bound |
 | Pusher supply | 44.4 V, independent of the lift pack | Assumed: not recorded |
 | `SERVO3_MAX` | required input (1495 us in Log 45, 1940 us in Log 54) | Recorded; 1050–1940 us ESC span assumed linear |
-| Lift map | MAD V8013 PRO 150 KV with FLUXER 26×7.8 at 1.140 kg/m³ | Manufacturer, density scaled |
-| Density | 1.140 kg/m³ | Derived 1.107–1.156 kg/m³ from recorded pressure and bounded temperature |
+| Lift map | MAD V8013 PRO 150 KV with FLUXER 26×7.8, solved at the profile's density | Manufacturer sheet, `spearhead/lift_motor.py` |
+| Density | 1.140 kg/m³ by default; any value in 0.45–1.50 (`rho=`) | Derived 1.107–1.156 kg/m³ from recorded pressure and bounded temperature |
 | Mass | explicit argument; 24 kg used for validation | Estimate, 24 ± 1.5 kg, from hover PWM and the manufacturer's thrust; not weighed |
 | CG, inertia | (−0.040, 0, 0.065) m and October estimates | Assumed; see below |
 | Tail incidence | −2° (`tail_delta=True`) | CFD increments, `spearhead/tail_incidence.py` |

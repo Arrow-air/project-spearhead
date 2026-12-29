@@ -27,7 +27,7 @@ independently (`load_aircraft_config(id, aerodynamics=...)`, `--aerodynamics` on
 | Dataset | Used by | Content |
 |---|---|---|
 | `adb_v1_1` | `reference_design` | Drag-corrected ADB v1.1 (`docs/information-note/phase-1/Aerodynamics/0002-Preliminary-Design-Aerodynamic-Database/assets/adb_v1_1_drag_correction.csv`), alpha/beta only, moment center (−0.15, 0, +0.15) m, rho 1.09 kg/m³; provisional control derivatives |
-| `tail_update_2026_10_07` | `pt15`, `pt1_as_built`, SITL | October base table with the updated tail and the 11 October control delivery; reference density 1.092 kg/m³ (CFD run condition) |
+| `tail_update_2026_10_07` | `pt15_190kv`, `pt15`, `pt1_as_built`, SITL | October base table with the updated tail and the 11 October control delivery; reference density 1.092 kg/m³ (CFD run condition) |
 | `tail_update_2026_10_07_controls_2026_10_09` | archive | Same base with the earlier 49-case control revision |
 
 Reference geometry for both: S = 1.805 m², b = 3.95 m, c = 0.457 m. The updated tail chord and
@@ -37,10 +37,12 @@ area were not supplied and are marked pending.
 
 An AeroDB's reference density is the density its coefficients were normalized with; the flight
 density is the air the aircraft flies in. They are separate: `params.aerodb_reference.rho` turns
-the table and control loads into coefficients, `params.rho` sets the dynamic pressure in flight.
-A profile that sets `aircraft.rho` keeps it when an AeroDB is selected; otherwise the flight
-density follows the AeroDB reference. The SITL flies every aircraft at the Ankara hot-day density,
-1.021 kg/m³.
+the table and control loads into coefficients, the flight density sets the dynamic pressure.
+
+`pt15_190kv` flies in a selectable [atmosphere](atmosphere.md) (`params.atmosphere`); the density
+follows its altitude and `params.rho` is the value at the airfield. The earlier profiles set
+`aircraft.rho` and keep that one density at every height, 1.021 kg/m³ in SITL. A profile with neither
+follows the AeroDB reference.
 
 | | October export (until 26 November 2026) | Now |
 |---|---|---|
@@ -109,6 +111,23 @@ profiles use wing and inverted-V-tail vortex-lattice values without fuselage or 
 (PT1) / −9.7 (PT1.5), Clp −0.58, Clr +0.10, Cnp −0.04, Cnr −0.04. `reference_design` keeps the
 original defaults (Cmq −8.0, Clp −0.45, Cnr −0.25), which have no documented source.
 
+### Tail incidence
+
+The database has the tail at +1.96°. The aircraft flies with −2°. A profile that sets
+`aerodynamics.tail_incidence_deg: -2` adds the CFD differences of aerodynamics note 0004
+(`spearhead/tail_incidence.py`) to the coefficients before the single CG transfer. They are normalized
+once with the CFD density and case speed, and scaled once with the flight dynamic pressure. They cover
+17–28 m/s and small angles of attack; outside, the nearest value is held. Each frame records whether
+the value was matched, interpolated or held. Other incidences are refused.
+
+### Pusher slipstream in the CFD loads
+
+The CFD cases include an actuator disk of about 30 N at 4300 rpm. Its direct thrust is excluded from
+the delivered airframe loads, so the FDM's pusher thrust is counted once. The slipstream's effect on
+the tail and fuselage is inside the coefficients, at that one thrust. The model cannot represent how
+it changes with throttle, density or propeller operating point. The available sensitivity cases do
+not support a correction, and none is applied.
+
 ### Known data issues
 
 - **Low speed (AQ-18):** the neutral 10 and 15 m/s cases give much lower lift than the 25 m/s
@@ -133,9 +152,32 @@ Scenario YAML accepts `aircraft_config:`; an explicit `params` argument or `--ai
 Paths inside a profile resolve from the profile folder. `AircraftParams()` without a profile is
 the original 25 kg ADB v1.1 parameter set.
 
+**`pt15_190kv` is the default PT1.5** of the Flight Deck, the SITL configurations and the CG tools. It
+describes the aircraft of the December 2026 flight tests with the best available evidence:
+
+| Item | Value | Status |
+|---|---|---|
+| Mass | 24 kg | Estimate, ±1.5 kg, from hover throttle and the manufacturer's thrust. Not weighed |
+| CG | (−0.040, 0, +0.065) m, selectable x | Simulation target. Not measured |
+| Inertia, rate damping | Same as `pt15` | Estimates for the earlier build, ±20 %. Not rescaled to 24 kg |
+| Lift | 4 × MAD V8013 PRO 150KV, AMPX 80A V2.0, FLUXER PRO 26×7.8 | Manufacturer sheet, solved at the flight density |
+| Pusher | HOBBYWING 5230SL 190KV, AMPX 80A V2.0 | Winding from the invoice; constants fitted to the manufacturer sheet |
+| Pusher propeller | Wood 20×12 | No data. APC 20×12 Sport map and RPM limit as a proxy |
+| Pusher supply | Own 12S pack, constant 44.4 V | Nominal voltage; no sag |
+| Tail incidence | −2° | Set on the aircraft; CFD increments, see above |
+
+Known differences from the flights remain in the model and are listed in the
+[flight-test reconstruction](inonu-physics.md): in particular a missing nose-up moment while the lift
+motors carry load, and too much forward force at high pusher thrust. It is not validated for hover or
+transition control margins.
+
+`pt15` is the November profile (22 kg, 380 KV pusher, October tail, 1.021 kg/m³). It is unchanged and
+gives bit-identical results. Earlier recordings and saved plans keep it. No tool switches from one
+profile to the other by itself.
+
 | | `pt1_as_built` | `pt15` | `reference_design` |
 |---|---|---|---|
-| Use | PT1 as flown in log 17; log comparison | PT1.5 as it will be built; SITL and Flight Deck | Planned 25 kg aircraft; software regression only |
+| Use | PT1 as flown in log 17; log comparison | PT1.5 as planned in November; earlier recordings | Planned 25 kg aircraft; software regression only |
 | Mass | 17.9 kg (stated; the hover thrust model gives 17.8 kg) | 22.0 kg build estimate (21.0 kg KDE-based estimate plus the 21 November lift and pusher changes) | 25 kg |
 | CG (x, y, z) | (−0.0475, 0, +0.065) m from the logged front hover share, about ±20 mm | (−0.040, 0, +0.065) m target inside the 22 m/s window; unballasted estimate about −0.085 m | (−0.15, 0, +0.15) m; statically unstable with ADB v1.1 (static margin about −17 %) |
 | Ixx / Iyy / Izz / Ixz (kg·m²) | 4.30 / 3.73 / 7.66 / −0.29 | 4.67 / 4.51 / 8.78 / −0.31 | diag(2.5, 4.0, 5.0) placeholder |
@@ -157,10 +199,21 @@ reaction torque from the curve. Order: front-right, rear-right, rear-left, front
 (ArduPilot motors 1, 4, 2, 3). `Control.lift_throttle` is collective; `lift_motor_throttles`
 sets each rotor. A curve is a voltage × throttle table (`thrust_n`, `current_a`, `power_w`,
 `rpm`, `torque_nm`), interpolated linearly; voltage outside the table is rejected, throttle
-saturates at 0–1 and a linear ramp from zero fills the region below the first throttle. The
-lookup applies no density correction, so a curve must be valid at the profile density.
+saturates at 0–1 and a linear ramp from zero fills the region below the first throttle.
 
-**PT1.5: MAD V8013 150KV / AMPX 80A / FLUXER PRO 26×7.8** (since 21 November 2026)
+A profile gives its lift units in one of two ways:
+
+- `performance_path`: a bench curve, valid at one density. It refuses an atmosphere.
+- `performance_model_path`: a fit of the manufacturer sheet. `spearhead/lift_motor.py` solves the
+  motor and propeller equations at any density from 0.45 to 1.50 kg/m³. In thinner air the rotor
+  turns slightly faster at the same throttle, so thrust falls by less than the density does.
+
+The solver's results are tabulated once per process on a fixed grid (22 densities × 6 voltages × 18
+throttles) in 0.04–0.15 s. Interpolating between densities adds at most 0.06 %. The grid does not
+depend on the selected air, so no selection adds a table. The model reproduces both reference tables
+(1.021 and 1.140 kg/m³) within their rounding, 0.06 %.
+
+**PT1.5: MAD V8013 150KV / AMPX 80A / FLUXER PRO 26×7.8**
 
 - Source: MAD's test sheet for exactly this combination (V8013 IPE 150KV, FLUXER PRO 26×7.8
   MATT, AMPX 80A, 12S): 15 points from 30 to 100 % throttle at 48 V, 25 °C, sea level
@@ -170,8 +223,7 @@ lookup applies no density correction, so a curve must be valid at the profile de
   motor/ESC equilibrium `throttle·V = RPM/Kv + R_eq·(I0 + Q/Kt)`, `I_battery = throttle·I_w/η`
   (η 0.97; R_eq 0.111 Ω and I0 2.42 A fitted to the sheet's thrust and current through the
   model). The fit reproduces the sheet within 5 % in thrust, 7.5 % in current and 2 % in RPM.
-- The curve (`mad_v8013_150_fluxer26_rho1021.csv`) is rebuilt at the profile density
-  1.021 kg/m³ for 36.0–50.4 V and 15–100 % throttle; rows below 30 % are model extrapolation
+- `pt15` reads the curve `mad_v8013_150_fluxer26_rho1021.csv`, solved at 1.021 kg/m³ for 36.0–50.4 V and 15–100 % throttle; rows below 30 % are model extrapolation
   (`basis = model_below_sheet`). At 44.4 V a rotor gives 125 N at full throttle; the 22 kg
   hover needs about 64 % throttle and 20 A per motor, below the 24 A sustainable rating
   (24–78 A is short-term, about 10–30 s).
@@ -193,8 +245,8 @@ lookup applies no density correction, so a curve must be valid at the profile de
 ### Pusher
 
 `Control.throttle` commands the pusher. A profile lists pusher motors under
-`propulsion.pusher.options` with a `selected` default; PT1.5 has one option, `hobbywing`. The
-run manifest records the option.
+`propulsion.pusher.options` with a `selected` default. The run manifest records the option.
+`propulsion.pusher.supply_voltage_v` gives the pusher its own pack.
 
 `spearhead/pusher.py` solves the quasi-steady motor RPM with
 `I_w = Q/Kt + I0`, `duty·V = RPM/Kv + R_eq·I_w`, `I_battery = duty·I_w/η_ESC` (η 0.97), and APC's
@@ -205,6 +257,28 @@ commanded throttle. Duty is `throttle × output_limit` (then the optional thrott
 It represents the pusher servo endpoint `SERVO3_MAX`, which limits the output in every flight
 mode; `THR_MAX` does not limit MANUAL in ArduPlane 4.7.1. The SITL checks that the pusher
 channel spans the ESC minimum to `minimum + output_limit × range`.
+
+**Default aircraft (`pt15_190kv`).** HOBBYWING PLATINUM 5230SL 190KV, MAD AMPX 80A V2.0, wood 20×12.
+
+| Item | Value |
+|---|---|
+| Constants | Kv 190, I0 2.67 A, R_eq 0.0328 Ω, fitted to the 63 of 66 manufacturer points up to 80 A (44.4 V) |
+| ESC mapping | 1050–1940 µs, assumed linear in duty |
+| Output limit | 0.90 of the ESC range, `SERVO3_MAX` 1851 µs |
+| Model limits | 80 A and 4032 W (AMPX continuous rating at 50.4 V), 9500 RPM (APC Sport 190,000/D as a proxy) |
+| 44.4 V, 1.098 kg/m³, full command | 93 N, 47 A, 7,270 RPM static; 67 N, 56 A at 22 m/s (J 0.36) |
+
+The output limit is a simulation envelope from component data. It is the highest duty at which a
+full 50.4 V pack stays within the 80 A continuous ESC rating at every airspeed up to 30 m/s in
+sea-level standard air (79.7 A at the worst speed). In denser air the model's 80 A limit acts, and the
+record marks the frame as limited. The motor's own continuous rating and the wooden propeller's RPM
+limit are not known.
+
+The endpoints recorded in flight (`SERVO3_MAX` 1495 and 1940 µs) are configurations, not limits. The
+flight-test reconstruction replaces the envelope with the recorded endpoint, so a limit is never
+applied twice. Do not copy 1851 µs to the aircraft: it is not a hardware recommendation.
+
+**November profile (`pt15`):**
 
 | PT1.5 pusher | HOBBYWING PLATINUM 5230SL 380KV / MAD AMPX 80A / APC 20×12 Sport |
 |---|---|
@@ -309,7 +383,8 @@ python -m spearhead.stability cg-sweep scenarios/pitch_doublet.yaml --cg-x -0.15
 | `export_nondimit_moment_centers.py` | Batch Nondimit at the moment centers of the earlier study |
 | `estimate_pt1_pusher.py` | Reproduce the October MAD pusher estimate and forward-trim checks (note 0003) |
 | `fit_kde_pusher_motor.py` | Fit the KDE5215XF-220 constants and throttle-duty map of the October KDE pusher option (note 0003) |
-| `build_mad_lift_curve.py` | Rebuild the PT1.5 MAD V8013 / FLUXER 26×7.8 lift curve at 1.021 kg/m³ from the MAD sheet |
+| `build_mad_lift_curve.py` | Fit the MAD V8013 / FLUXER 26×7.8 sheet, and rebuild the November curve at 1.021 kg/m³ |
+| `report_atmospheres.py` | Atmosphere, hover, trim and aerodynamic tables of the default PT1.5 over the supported air |
 | `fit_hobbywing_pusher_motor.py` | Fit the HOBBYWING 5230SL 380KV constants for the PT1.5 pusher |
 | `sweep_sitl_trim.py` | Six-axis trims over speed and CG with the SITL data |
 | `analyse_input_responses.py` | Metrics and figures from SITL doublet runs |
@@ -332,8 +407,11 @@ aircraft and AeroDB identity after the state columns.
   or battery sag on thrust.
 - The pusher uses the APC 20×12 Sport map; its motor constants come from a 29.6 V sheet and are
   applied at 12S behind the output limit.
-- The PT1.5 lift curve is one 48 V sea-level sheet rebuilt at 1.021 kg/m³ through a fitted
-  motor and propeller model, not an installed bench test.
+- The PT1.5 lift model is one 48 V sea-level sheet carried to other voltages and densities through a
+  fitted motor and propeller model, not an installed bench test.
+- Aerodynamic and propeller coefficients do not depend on the Reynolds number
+  ([atmosphere](atmosphere.md#reynolds-number)), and the airframe coefficients contain the slipstream
+  of one fixed pusher thrust.
 - New aerodynamic deliveries should be added as new versioned datasets with their source files
   and hashes; validate coefficients, trim, derivatives, modes and control effectiveness before
   adopting them. Equality with the previous dataset at zero deflection is not the criterion,

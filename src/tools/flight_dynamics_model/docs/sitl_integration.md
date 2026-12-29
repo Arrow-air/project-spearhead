@@ -62,7 +62,7 @@ vibration.
 | Output | Mapping |
 |---|---|
 | SERVO1–4 | Virtual aileron, elevator (reversed), pusher, rudder |
-| Pusher PWM | AMPX 80A range 1050–1940 µs; `SERVO3_MAX` 1450 µs is the 45 % output limit of the profile (`output_limit`), checked against the profile when a configuration loads |
+| Pusher PWM | AMPX 80A range 1050–1940 µs; `SERVO3_MAX` 1851 µs is the 90 % simulation envelope of the default profile (`output_limit`; `pt15`: 1450 µs), checked against the profile when a configuration loads |
 | SERVO5–8 | Lift motors 1–4 (Quad-X); FDM rotor order front-right, rear-right, rear-left, front-left = channels 5, 8, 6, 7 |
 | Lift PWM | 1100–1940 µs (`Q_M_PWM_MIN/MAX` from the PT1 log); the AMPX lift ESCs are assumed calibrated to this range |
 | Surface travel | PT1.5: ±30° over 1000–2000 µs (Aero team proposal, uncalibrated); reference fixed-wing configurations: ±20° |
@@ -75,15 +75,18 @@ directly to the aerodynamic control increments.
 
 - Position and velocity in NED, gyro and accelerometer in body FRD. The accelerometer reports
   specific force `(F_total − F_gravity)/m`, with the IMU at the CG.
-- Airspeed: a pitot reading consistent with the FDM density (1.021 kg/m³), so the firmware's
-  airspeed matches the model at the Ankara field altitude.
+- Airspeed: the dynamic pressure of the FDM's air, so the firmware's equivalent airspeed matches the
+  model at every airfield, temperature and height.
+- Barometer: the simulator computes it from the geometric altitude with standard temperature. The
+  interface cannot carry another pressure profile; see [what the firmware knows](atmosphere.md#what-the-firmware-knows).
 - Wind (steady plus 1-cosine gusts) acts through the air-relative velocity for aerodynamics,
   pusher inflow and pitot; the state keeps the inertial velocity.
 - Lift-pack voltage and current go in the JSON `battery` field (generic LiPo curve, 45 mΩ, lift
   motors plus 1.5 A avionics). The firmware reads it only with `BATT_MONITOR = 4` (SITL analog
   pins 13/12, `BATT_VOLT_MULT` 10.1, `BATT_AMP_PERVLT` 17), which is not yet in the repository
   parameters. Thrust uses nominal pack voltage.
-- Home is the Ankara test field: 39.8582, 32.5460, 1125 m above sea level.
+- Home is at the selected airfield elevation, by default the Ankara test field (39.8582, 32.5460,
+  1125 m above sea level). Latitude and longitude do not change with the preset.
 
 ## Startup sequence
 

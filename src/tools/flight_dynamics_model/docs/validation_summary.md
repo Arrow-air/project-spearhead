@@ -1,6 +1,6 @@
 # Validation summary
 
-**26 November 2026 · provisional engineering baseline.** What has been checked, with which
+**29 December 2026 · provisional engineering baseline.** What has been checked, with which
 result, and what is not validated. The PT1.5 hardware changed on 21 November (MAD lift units,
 HOBBYWING pusher) and the AeroDB reference density was corrected on 26 November; see the
 [hardware update](update_2026_11_21.md). Engineering conclusions for the earlier 21 kg KDE
@@ -8,7 +8,7 @@ configuration are in
 [Flight Dynamics note 0003](../../../../docs/information-note/phase-1/Flight-Dynamics/0003-PT1-5-Hover-and-Fixed-Wing-Assessment/information-note.md);
 the model itself is described in the [model reference](model_reference.md).
 
-## Configuration
+## Configuration of the November baseline
 
 - ArduPlane 4.7.1 (`dbe79216`) in JSON SITL lockstep with the FDM; normal arming, frozen gains
   (PT1 logged VTOL gains, 9 October fixed-wing proposal), Ankara home (1125 m above sea level).
@@ -18,6 +18,50 @@ the model itself is described in the [model reference](model_reference.md).
 - October AeroDB with reference density 1.092 kg/m³ (CFD run condition), flown at 1.021 kg/m³.
 - Simulation CG (−0.040, 0, +0.065) m: the target inside the 22 m/s window, not a measurement.
   PT1.5 without ballast is estimated at about −0.085 m.
+
+## Production aircraft and selectable atmosphere (29 December 2026)
+
+`pt15_190kv` is the default aircraft and each flight has its own airfield elevation and
+temperature; see [atmosphere](atmosphere.md) and [model reference](model_reference.md). This is
+simulation evidence. The aircraft is not flight-validated, the 24 kg mass is an estimate
+(±1.5 kg), and hover margin and transition behaviour have no flight comparison.
+
+**Unchanged models.** Selected explicitly, `pt15`, `pt1_as_built` and `reference_design` give
+bit-identical results to the commit before this work, in trims, forces and nine SITL setups.
+
+**Closed-loop flights** with ArduPlane 4.7.3 and unchanged scenario criteria: 86 flights in seven
+airs (sea level, Ankara and 2000 m in ISA, Ankara at 35 °C; a smaller set at 0 m/−20 °C,
+600 m/28 °C and 3000 m/45 °C). 72 passed. Hover, ground takeoff and landing, FBWA hold, both
+transitions, the doublets and five CG positions passed in every air they were flown in, except
+the last row below. The 14 others:
+
+| Case | Flights | What happened | Kind |
+|---|---|---|---|
+| FBWA hold with wind and gusts | 4 | Attitude error 0.57–0.68° RMS against 0.5°; height within 2 m, 22 m/s held | Acceptance criterion: the limit is for still air. The previous aircraft passed it, so this one responds more to the same gust |
+| FBWA hold, pusher failed | 4 | Glides, loses about 55 m in the scenario; attitude error 1.0–1.3° RMS | Physically infeasible: level flight needs thrust. Same on the previous aircraft |
+| Hover, one lift motor failed | 5 | Leaves the attitude envelope within a second | Physically infeasible for a quad-X. Same on the previous aircraft |
+| Forward → hover, 3000 m/45 °C | 1 | Start-up does not hand over: 22 m/s true is 17.3 m/s equivalent, below `AIRSPEED_MIN` 18 | Firmware limit; the Plan page now warns before the flight |
+
+Two passes need care. Hover → forward at 3000 m/45 °C passed on the firmware's second attempt,
+after "Transition failed, exceeded time limit". Hover → forward with a pusher failure passed
+because the forward criterion was met before the failure took effect; the aircraft then glided
+to 32 m.
+
+**Full length.** Two 600 s FBWA holds (Ankara ISA and 35 °C) and a 600 s hover passed. FBWA holds
+attitude, not height: the aircraft drifted up by 8–10 m.
+
+**Tests.** 1334 passed with compiled kernels, 1329 with `SPEARHEAD_JIT=0`, 1322 without Numba. In
+hosted mode two visitors flew at once in different air while a third waited; each flight kept its own
+air. Three recordings of the earlier aircraft open and read "air not recorded".
+
+**Trend with density.** From −20 °C at sea level to 45 °C at 3000 m the mean hover lift command
+rises from 60 to 76 % and the peak pusher thrust in the transition falls from 82 to 52 N, so lift
+motors stop at 22.5 s and 42 s. The firmware's equivalent airspeed followed the model within
+0.04 m/s and its altitude above sea level within 0.2 m.
+
+**Outside the data.** All forward-flight samples are flagged: aileron and rudder effects were
+computed at 25 m/s only, and the −2° tail increment is held at the edge of its speed and alpha
+range for most of the flight. A pass here does not validate those loads.
 
 ## Firmware update to ArduPlane 4.7.3 (December 2026)
 

@@ -8,6 +8,23 @@ a development VM (Intel Xeon @ 2.30 GHz, 2 cores, Python 3.13, numpy 2.5, scipy 
 still have to be repeated on the Openship server (see
 [Measuring on the server](#measuring-on-the-server)).
 
+## Production aircraft and atmosphere (29 December 2026)
+
+The `pt15_190kv` aircraft adds the tail increment, a density axis in the lift table and more
+recorded channels. Mean ms per frame against the previous default aircraft (7 alternating runs,
+2-core VM, compiled kernels):
+
+| Flight | Before → now | P99 |
+|---|---|---|
+| Hover hold | 1.17 → 1.35 | 1.83 → 2.00 |
+| Forward flight | 1.46 → 1.60 | 2.40 → 2.46 |
+| Ground start | 2.47 → 2.50 | 4.30 → 4.15 |
+
+Closed loop with the firmware, two FBWA flights or two hovers at once and each transition alone
+all held real time (1.00). A new airfield does not recompile anything and does not build another
+table: the lift equilibrium is solved once on a fixed density grid (0.04–0.17 s, 12 540 values)
+and one table is kept per process.
+
 ## Third pass: exact kernels, optionally compiled
 
 The second pass left three numerical kernels whose cost was almost entirely Python
