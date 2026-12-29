@@ -13,9 +13,11 @@ import numpy as np
 from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .flight import parameters_match
+from .flight_record import add_flight_record
+from .integrity import warn_integrity
 from .lifecycle import handle_stop_signals, stop_firmware
-from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
-from .quad import GROUND_HOME, quad_parameters, ground_home_matches
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home, sitl_home_argument
+from .quad import quad_parameters, ground_home_matches
 from .lifecycle import mark_simulation_ended
 from .truth_log import records
 
@@ -46,7 +48,7 @@ class GroundMission:
             common = (link.target_system, link.target_component, seq)
             # Plane accepts INT items even when its legacy request message is used.
             link.mav.mission_item_int_send(*common, 6, command, 0, 1, dwell, 0, 0, 0,
-                                          round(GROUND_HOME[0]*1e7), round(GROUND_HOME[1]*1e7), altitude)
+                                          round(SITL_HOME[0]*1e7), round(SITL_HOME[1]*1e7), altitude)
             self.sent.add(seq)
         elif kind == "MISSION_ACK":
             if message.type != 0 or self.sent != set(range(len(self.items))):
@@ -93,7 +95,7 @@ def run(args):
     output = Path(args.output).resolve(); output.mkdir(parents=True, exist_ok=False)
     firmware = verify_firmware(args.binary)
     params = quad_parameters(manifest["trim_control"]["lift_throttle"], CONFIG_ROOT / "quad_hover_controller.json",
-                            ardupilot_density_ratio(-physics.state[2]))
+                            ardupilot_density_ratio(-physics.state[2], physics.params))
     params.update(SERVO3_FUNCTION=70, SERVO3_MIN=mapping.pusher.minimum,
                   SERVO3_MAX=mapping.pusher.maximum, SERVO3_TRIM=mapping.pusher.minimum,
                   Q_GUIDED_MODE=1, Q_OPTIONS=65536, Q_NAVALT_MIN=2,
@@ -101,10 +103,11 @@ def run(args):
     overlay = output / "quad.parm"
     overlay.write_text((CONFIG_ROOT / PARAMETER_FILE).read_text()+"\n"+
                        "\n".join(f"{key} {value}" for key, value in params.items())+"\n")
+    ground_home = sitl_home(physics.params)
     mission = GroundMission(manifest["config"]["altitude_m"], args.duration)
     manifest.update(firmware=firmware, test_kind="quad_ground", interactive=False,
                     scenario_options={"hover_duration_s": args.duration}, parameter_overlay=params,
-                    parameter_sha256=sha256(overlay), ground_home_lat_lon_alt_m=list(GROUND_HOME),
+                    parameter_sha256=sha256(overlay), ground_home_lat_lon_alt_m=list(ground_home),
                     mission=mission.items, forced_arm=False, bootstrap="Free ground physics from first frame; normal arm; AUTO VTOL mission",
                     limitations=manifest["limitations"]+["No battery sag, rotor transient, ground effect or measured gear calibration"])
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
@@ -112,7 +115,7 @@ def run(args):
     stop, errors, events = threading.Event(), [], []
     telemetry, observed = {}, {}
     process = link = None
-    armed_at = takeoff_at = None
+    armed_at = takeoff_at = ended_at = None
     version = arm_ack = home_requested = home_confirmed = disarmed = False
     last_rc = last_mode = last_arm = -100.
     phase = None
@@ -144,7 +147,7 @@ def run(args):
         worker = threading.Thread(target=backend, daemon=True); worker.start()
         try:
             with (output / "sitl.log").open("x") as slog, (output / "telemetry.jsonl").open("x") as tlog:
-                command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1", "--home", sitl_home_argument(),
+                command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1", "--home", sitl_home_argument(params=physics.params),
                            "--rate", "200", "--speedup", "1", "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(overlay), "--wipe"]
                 if args.rc_in_port is not None:
@@ -166,6 +169,7 @@ def run(args):
                     now = physics.time
                     if msg is not None and msg.get_type() != "BAD_DATA":
                         kind = msg.get_type(); telemetry[kind] = msg.to_dict()
+                        session.integrity.telemetry(telemetry[kind], physics.time)
                         tlog.write(json.dumps({"fdm_time_s": now, **telemetry_record(msg.to_dict())})+"\n")
                         if kind == "HEARTBEAT":
                             link.target_system, link.target_component = msg.get_srcSystem(), msg.get_srcComponent()
@@ -184,6 +188,7 @@ def run(args):
                                 if phase != "LANDING" or not session.last_record["ground"]["contact"]:
                                     raise RuntimeError("Unexpected disarm before ground landing")
                                 disarmed = True; set_phase("LANDED")
+                                ended_at = now
                                 break
                         elif kind == "AUTOPILOT_VERSION":
                             if msg.flight_sw_version != FIRMWARE_SW_VERSION:
@@ -192,7 +197,7 @@ def run(args):
                         elif kind == "PARAM_VALUE" and msg.param_id in params:
                             observed[msg.param_id] = msg.param_value
                         elif kind == "HOME_POSITION" and home_requested:
-                            home_confirmed = ground_home_matches(msg.to_dict())
+                            home_confirmed = ground_home_matches(msg.to_dict(), physics.params)
                         elif kind == "COMMAND_ACK" and msg.command == 400:
                             arm_ack = msg.result == 0; event("arm_ack", result=msg.result)
                         elif kind == "STATUSTEXT":
@@ -202,11 +207,15 @@ def run(args):
                         elif kind == "EKF_STATUS_REPORT" and takeoff_at is not None:
                             if msg.flags & 63 != 63 or msg.flags & (1024|32768):
                                 raise RuntimeError("EKF lost navigation validity during ground flight")
+                    notice = session.integrity.notice(physics.release_time, loop_rate_hz=params.get("SCHED_LOOP_RATE"))
+                    if notice:
+                        warn_integrity(output, now, notice)
+                        event("simulation_integrity", text=notice)
                     if "HEARTBEAT" not in telemetry:
                         continue
                     if now > 22 and not home_requested:
                         link.mav.command_int_send(link.target_system,link.target_component,0,179,0,0,0,0,0,0,
-                                                  round(GROUND_HOME[0]*1e7),round(GROUND_HOME[1]*1e7),GROUND_HOME[2])
+                                                  round(ground_home[0]*1e7),round(ground_home[1]*1e7),ground_home[2])
                         home_requested = True; event("ground_home_requested")
                     if home_confirmed and not mission.accepted:
                         mission.update(link, msg, now)
@@ -229,6 +238,7 @@ def run(args):
                     if now-last_rc >= .05:
                         link.mav.rc_channels_override_send(link.target_system,link.target_component,
                                                            1500,1500,1500 if takeoff_at is not None else 1000,1500,1500,1500,1500,1500)
+                        session.integrity.command(physics.time)
                         last_rc = now
                     if takeoff_at is not None:
                         state = physics.state.copy()
@@ -246,6 +256,7 @@ def run(args):
         except Exception as exc:
             report["error"] = repr(exc); event("failed", error=repr(exc)); set_phase("FAILED")
         finally:
+            ended_at = physics.time if ended_at is None else ended_at   # stopped or failed: the flight ends here
             stop.set()
             shutdown = stop_firmware(process)
             worker.join(timeout=3)
@@ -253,7 +264,10 @@ def run(args):
             report.update(firmware_shutdown=shutdown, normal_arm=arm_ack, mission_accepted=mission.accepted, firmware_disarmed=disarmed,
                           observed_parameters=observed, ground_home_confirmed=home_confirmed,
                           flight_start_s=takeoff_at, wall_s=time.monotonic()-started, simulated_s=physics.time,
+                          integrity=session.integrity.assess(physics.release_time, ended_at, loop_rate_hz=params.get("SCHED_LOOP_RATE")),
                           errors=errors, final_mode=telemetry.get("HEARTBEAT",{}).get("custom_mode"))
+            if physics.failure is not None:
+                add_flight_record(report, output, physics.release_time, events=events, failure=manifest["failure"])
             (output / "events.json").write_text(json.dumps(events,indent=2)+"\n")
             (output / "report.json").write_text(json.dumps(report,indent=2)+"\n")
             print(json.dumps(report,indent=2),flush=True)

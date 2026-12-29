@@ -18,7 +18,11 @@ def _entry(force_b: np.ndarray, moment_b: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
-# Placeholder bookkeeping split of the total aerodynamic load (see below).
+# Fixed shares of the total aerodynamic load: wing 65 %, tail 25 %, fuselage the remaining 10 %.
+# They are bookkeeping, NOT calculated component loads. The same shares apply to every force and
+# moment component at every speed, angle and surface deflection, so the "tail" entry does not follow
+# the elevator or the tail incidence, and its moment is not the tail force times its arm. Only the sum
+# of the three entries has physical meaning.
 WING_FRACTION = 0.65
 TAIL_FRACTION = 0.25
 
@@ -38,9 +42,8 @@ def _placeholder_aero_component_split(
 ) -> dict[str, dict[str, np.ndarray]]:
     """Split total placeholder aero loads into bookkeeping components.
 
-    This is not validated component-level physics. It only preserves a useful
-    debugging interface until the Spearhead aerodynamic database provides real
-    wing, tail, and fuselage loads.
+    Not component physics: see WING_FRACTION. Never read one entry as the load on that part.
+    The interface stays until the database provides real wing, tail and fuselage loads.
     """
     forces = _split(np.asarray(F_aero_b, dtype=float).tolist())
     moments = _split(np.asarray(M_aero_b, dtype=float).tolist())
@@ -60,9 +63,10 @@ def _component_loads(t, x, params, control_override=None, wind_ned=None, lift_lo
         rotation = euler_body_to_ned(*x[6:9])
     v_air_b = v_b if wind_ned is None else v_b - rotation.T @ np.asarray(wind_ned, dtype=float)
     control = control_at(t, control_override)
-    aero_force, aero_moment = aero_loads(v_air_b, omega_b, control, params)
+    rho = params.rho if params.atmosphere is None else params.atmosphere.density(-float(x[2]))
+    aero_force, aero_moment = aero_loads(v_air_b, omega_b, control, params, rho)
     prop_force, prop_moment = propulsion_loads(control, params, axial_speed_m_s=float(v_air_b[0]),
-                                               lift_loads=lift_loads)
+                                               lift_loads=lift_loads, rho=rho)
     gravity = (rotation.T @ np.array([0.0, 0.0, params.mass * params.g])).tolist()
     return aero_force, aero_moment, prop_force, prop_moment, gravity
 

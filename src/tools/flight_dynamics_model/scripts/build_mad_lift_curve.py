@@ -2,9 +2,9 @@
 
 The manufacturer sheet (`data/propulsion/mad_v8013_150_fluxer26_source.json`)
 gives one 48 V throttle sweep at sea level and 25 C. The FDM lift lookup takes
-battery voltage and throttle and applies no density correction, so this script
-rebuilds the curve at the profile density (1.021 kg/m^3, Ankara hot day) over a
-battery-voltage grid:
+battery voltage and throttle. This script fits the equations of
+`spearhead/lift_motor.py` to the sheet; `lift_motor` then solves them at any air
+density. It also writes the curve at 1.021 kg/m^3 that the November profile reads:
 
     Propeller (static):  T = Ct(RPM) rho n^2 D^4,  Q = Cq(RPM) rho n^2 D^5
                          Ct, Cq linear in RPM, fitted to the sheet and held
@@ -24,13 +24,14 @@ Writes `data/propulsion/mad_v8013_150_fluxer26_rho1021.csv` and
 """
 
 import argparse
-import csv
 import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
-from scipy.optimize import brentq, least_squares
+from scipy.optimize import least_squares
+
+from spearhead.lift_motor import THROTTLES, VOLTAGES, operating_point, write_curve
 
 FDM_ROOT = Path(__file__).resolve().parents[1]
 PROPULSION = FDM_ROOT / "data/propulsion"
@@ -38,8 +39,6 @@ SOURCE = PROPULSION / "mad_v8013_150_fluxer26_source.json"
 GRAVITY = 9.80665
 ESC_EFFICIENCY = .97
 TARGET_DENSITY = 1.021
-VOLTAGES = (36.0, 40.0, 42.0, 44.4, 48.0, 50.4)
-THROTTLES = tuple(round(.15 + .05*i, 2) for i in range(18))  # 0.15 ... 1.00
 
 
 def load_sheet(path=SOURCE):
@@ -74,7 +73,7 @@ def fit(data, sheet):
     start = least_squares(residual, [.1, 2.], bounds=([0, 0], [1, 10])).x
     model = dict(kv=kv, kt=kt, diameter_m=diameter, ct_line=[float(x) for x in ct_line],
                  cq_line=[float(x) for x in cq_line], rpm_range=[float(rpm.min()), float(rpm.max())],
-                 test_density=rho)
+                 test_density=rho, esc_efficiency=ESC_EFFICIENCY)
 
     def closed_loop(p):
         trial = dict(model, resistance=p[0], idle=p[1])
@@ -86,32 +85,6 @@ def fit(data, sheet):
 
     resistance, idle = (float(x) for x in least_squares(closed_loop, start, bounds=([0, 0], [1, 10])).x)
     return dict(model, resistance=resistance, idle=idle)
-
-
-def operating_point(model, voltage, throttle, rho):
-    """Static steady state for a commanded throttle (duty) and battery voltage."""
-    low, high = model["rpm_range"]
-
-    def coefficients(rpm):
-        clipped = float(np.clip(rpm, low, high))
-        return np.polyval(model["ct_line"], clipped), np.polyval(model["cq_line"], clipped)
-
-    def torque(rpm):
-        return coefficients(rpm)[1]*rho*(rpm/60)**2*model["diameter_m"]**5
-
-    def balance(rpm):
-        return rpm/model["kv"]+model["resistance"]*(model["idle"]+torque(rpm)/model["kt"])-throttle*voltage
-
-    if balance(0.) >= 0:
-        raise ValueError("No rotating solution below the idle voltage drop")
-    rpm = brentq(balance, 0., throttle*voltage*model["kv"], xtol=1e-6)
-    ct, cq = coefficients(rpm)
-    n = rpm/60
-    shaft_torque = cq*rho*n**2*model["diameter_m"]**5
-    winding = model["idle"]+shaft_torque/model["kt"]
-    current = throttle*voltage*winding/(ESC_EFFICIENCY*voltage)
-    return dict(thrust_n=float(ct*rho*n**2*model["diameter_m"]**4), current_a=float(current),
-                power_w=float(current*voltage), rpm=float(rpm), torque_nm=float(shaft_torque))
 
 
 def validation(model, sheet):
@@ -135,18 +108,8 @@ def main():
     data, sheet = load_sheet()
     model = fit(data, sheet)
     rows, summary = validation(model, sheet)
-    first_sheet_throttle = float(sheet["throttle"].min())
     curve_path = args.output_dir/"mad_v8013_150_fluxer26_rho1021.csv"
-    with curve_path.open("w", newline="") as stream:
-        writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(["voltage_v", "throttle", "thrust_n", "current_a", "power_w", "rpm", "torque_nm", "basis"])
-        for voltage in VOLTAGES:
-            for throttle in THROTTLES:
-                point = operating_point(model, voltage, throttle, TARGET_DENSITY)
-                basis = "model_below_sheet" if throttle < first_sheet_throttle-1e-9 else "sheet_fit"
-                writer.writerow([f"{voltage:.1f}", f"{throttle:.2f}", f"{point['thrust_n']:.3f}",
-                                 f"{point['current_a']:.3f}", f"{point['power_w']:.2f}", f"{point['rpm']:.1f}",
-                                 f"{point['torque_nm']:.4f}", basis])
+    write_curve(curve_path, model, TARGET_DENSITY, float(sheet["throttle"].min()))
     source_hash = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
     record = {
         "source": SOURCE.name, "source_sha256": source_hash,
@@ -154,7 +117,7 @@ def main():
         "target_density_kg_m3": TARGET_DENSITY, "test_density_kg_m3": model["test_density"],
         "voltages_v": list(VOLTAGES), "throttles": list(THROTTLES),
         "equations": __doc__.split("\n\n")[1].strip(),
-        "kv_rpm_per_v": model["kv"], "esc_efficiency_assumed": ESC_EFFICIENCY,
+        "kv_rpm_per_v": model["kv"], "diameter_m": model["diameter_m"], "esc_efficiency_assumed": ESC_EFFICIENCY,
         "equivalent_resistance_ohm": model["resistance"], "no_load_current_a": model["idle"],
         "ct_vs_rpm_polyfit": model["ct_line"], "cq_vs_rpm_polyfit": model["cq_line"],
         "coefficient_rpm_range": model["rpm_range"],

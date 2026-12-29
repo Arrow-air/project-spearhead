@@ -138,6 +138,26 @@ def _load_static_performance_checked(path):
     return _load_performance(str(path), info.st_mtime_ns, info.st_size)
 
 
+def has_lift_curve(lift) -> bool:
+    return lift is not None and (lift.performance_path is not None or lift.performance_model_path is not None)
+
+
+def lift_curve(params: AircraftParams, rho: float | None = None):
+    """The lift units' static curve in air of density ``rho`` (default: the profile's density).
+
+    A bench curve is valid at one density. Asking for it in an atmosphere is an error, not an
+    approximation.
+    """
+    lift = params.lift_system
+    if lift.performance_model_path is not None:
+        from .lift_motor import load_density_performance
+        return load_density_performance(lift.performance_model_path).at(params.rho if rho is None else rho)
+    if params.atmosphere is not None:
+        raise ValueError(f"The lift curve of {params.aircraft_label} is valid at one air density only; "
+                         "it cannot fly in a selected atmosphere")
+    return load_static_performance(lift.performance_path)
+
+
 def propulsion_model_placeholder(control: Control, params: AircraftParams) -> tuple[np.ndarray, np.ndarray]:
     """Keep the reference model's preliminary forward-thrust mapping."""
     throttle = np.clip(control.throttle, 0.0, 1.0)
@@ -145,19 +165,21 @@ def propulsion_model_placeholder(control: Control, params: AircraftParams) -> tu
     return np.array([thrust, 0.0, 0.0]), np.zeros(3)
 
 
-def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+def pusher_performance(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                       rho: float | None = None):
     if not params.pusher_installed:
         return {"thrust_n": 0.0}
     if params.pusher_system is None:
         return {"thrust_n": float(propulsion_model_placeholder(control, params)[0][0])}
     from .pusher import estimate_pusher
-    return estimate_pusher(params.pusher_system, params.battery.voltage_v, control.throttle,
-                           axial_speed_m_s, params.rho)
+    voltage = params.battery.voltage_v if params.pusher_voltage_v is None else params.pusher_voltage_v
+    return estimate_pusher(params.pusher_system, voltage, control.throttle,
+                           axial_speed_m_s, params.rho if rho is None else rho)
 
 
-def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
+def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0, rho: float | None = None):
     """Pusher force and moment about the CG as float lists (numpy's elementwise arithmetic)."""
-    sample = pusher_performance(control, params, axial_speed_m_s)
+    sample = pusher_performance(control, params, axial_speed_m_s, rho)
     force = [float(sample["thrust_n"]), 0., 0.]
     moment = [0., 0., 0.]
     if params.pusher_installed and params.pusher_system is not None:
@@ -172,8 +194,8 @@ def _pusher_loads(control: Control, params: AircraftParams, axial_speed_m_s: flo
     return force, moment
 
 
-def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0):
-    force, moment = _pusher_loads(control, params, axial_speed_m_s)
+def pusher_propulsion(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0, rho: float | None = None):
+    force, moment = _pusher_loads(control, params, axial_speed_m_s, rho)
     return np.array(force), np.array(moment)
 
 
@@ -188,8 +210,9 @@ def _lift_commands(control: Control, params: AircraftParams) -> tuple[float, ...
     return tuple(commands)
 
 
-def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarray, np.ndarray, list[dict[str, float]]]:
-    """Resolve rotor thrust and reaction torque about the aircraft CG."""
+def lift_propulsion(control: Control, params: AircraftParams,
+                    rho: float | None = None) -> tuple[np.ndarray, np.ndarray, list[dict[str, float]]]:
+    """Resolve rotor thrust and reaction torque about the aircraft CG, in air of density ``rho``."""
     lift = params.lift_system
     if lift is None:
         if control.lift_throttle != 0.0 or control.lift_motor_throttles is not None:
@@ -200,15 +223,20 @@ def lift_propulsion(control: Control, params: AircraftParams) -> tuple[np.ndarra
         commands = (control.lift_throttle,) * len(lift.positions_body_m)
     if len(commands) != len(lift.positions_body_m) or not np.all(np.isfinite(commands)):
         raise ValueError("Supply one finite lift throttle per configured rotor")
-    if lift.performance_path is None:
+    if not has_lift_curve(lift):
         if any(command != 0.0 for command in commands):
             raise ValueError(f"No lift performance curve for {params.aircraft_label}; supply measured data before running lift motors")
         return np.zeros(3), np.zeros(3), []
-    curve = load_static_performance(lift.performance_path)
+    curve = lift_curve(params, rho)
     force = np.zeros(3)
     moment = np.zeros(3)
     samples = []
-    rotor_samples = curve.lookup_many(params.battery.voltage_v, commands)
+    if params.lift_voltages_v is None:
+        rotor_samples = curve.lookup_many(params.battery.voltage_v, commands)
+    else:
+        if len(params.lift_voltages_v) != len(commands):
+            raise ValueError("Supply one terminal voltage per lift rotor")
+        rotor_samples = [curve.lookup(v, u) for v, u in zip(params.lift_voltages_v, commands)]
     for position, sign, sample in zip(lift.positions_body_m, lift.reaction_torque_signs, rotor_samples):
         rotor_force = np.array([0.0, 0.0, -sample["thrust_n"]])
         force += rotor_force
@@ -223,11 +251,15 @@ class LiftLoads:
     """Lift rotor loads for one set of motor commands, computed once per physics frame.
 
     The lift model is a static bench curve: thrust, torque and current depend only on
-    the motor commands, the profile's nominal battery voltage and fixed geometry (rotor
+    the motor commands, the frame's fixed supply voltages and fixed geometry (rotor
     positions, CG, torque signs). None of these change within a physics frame, because
     the firmware's commands are held for the whole frame and failures are applied to
     them before the frame starts. So one evaluation serves every RK4 stage, the sensor
     loads and the battery current of that frame, with bit-identical results.
+
+    Air density is taken at the altitude where the frame starts. Within a 5 ms frame the
+    aircraft climbs or sinks a few centimetres at most, which changes the density by less than
+    1 part in 100 000 (tests/test_density_propulsion.py).
 
     This stops being valid if lift loads come to depend on anything that changes within
     a frame: the aircraft state (inflow or axial velocity, propwash, ground effect),
@@ -246,8 +278,8 @@ class LiftLoads:
     samples: tuple[MappingProxyType, ...]
 
     @classmethod
-    def evaluate(cls, control: Control, params: AircraftParams) -> "LiftLoads":
-        force, moment, samples = lift_propulsion(control, params)
+    def evaluate(cls, control: Control, params: AircraftParams, rho: float | None = None) -> "LiftLoads":
+        force, moment, samples = lift_propulsion(control, params, rho)
         force.flags.writeable = False
         moment.flags.writeable = False
         return cls(params, _lift_commands(control, params), force, moment,
@@ -268,22 +300,22 @@ class LiftLoads:
 
 
 def propulsion_model(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
-                     lift_loads: LiftLoads | None = None) -> tuple[np.ndarray, np.ndarray]:
+                     lift_loads: LiftLoads | None = None, rho: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Combine independently commanded forward and lift propulsion.
 
     ``lift_loads`` reuses the lift loads of the current physics frame (see
     ``LiftLoads``); without it, lift propulsion is evaluated here.
     """
-    force, moment = propulsion_loads(control, params, axial_speed_m_s, lift_loads)
+    force, moment = propulsion_loads(control, params, axial_speed_m_s, lift_loads, rho)
     return np.array(force), np.array(moment)
 
 
 def propulsion_loads(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
-                     lift_loads: LiftLoads | None = None) -> tuple[list[float], list[float]]:
+                     lift_loads: LiftLoads | None = None, rho: float | None = None) -> tuple[list[float], list[float]]:
     """propulsion_model as float lists, for the integrator."""
-    pusher_force, pusher_moment = _pusher_loads(control, params, axial_speed_m_s)
+    pusher_force, pusher_moment = _pusher_loads(control, params, axial_speed_m_s, rho)
     if lift_loads is None:
-        lift_force, lift_moment, _ = lift_propulsion(control, params)
+        lift_force, lift_moment, _ = lift_propulsion(control, params, rho)
         lift_force, lift_moment = lift_force.tolist(), lift_moment.tolist()
     else:
         lift_loads.check(control, params)
@@ -292,12 +324,20 @@ def propulsion_loads(control: Control, params: AircraftParams, axial_speed_m_s: 
             [a + b for a, b in zip(pusher_moment, lift_moment)])
 
 
-def hover_collective(params: AircraftParams) -> float:
+def hover_collective(params: AircraftParams, rho: float | None = None) -> float:
     """Estimate collective for static weight support, without an altitude controller."""
     lift = params.lift_system
-    if lift is None or lift.performance_path is None:
+    if not has_lift_curve(lift):
         raise ValueError("Hover collective requires a lift performance curve")
-    curve = load_static_performance(lift.performance_path)
+    curve = lift_curve(params, rho)
+    if params.lift_voltages_v is not None:
+        if len(params.lift_voltages_v) != len(lift.positions_body_m):
+            raise ValueError("Supply one terminal voltage per lift rotor")
+        thrust = [sum(curve.lookup(v, t)["thrust_n"] for v in params.lift_voltages_v)
+                  for t in curve.throttles]
+        if params.mass * params.g > thrust[-1]:
+            raise ValueError("Aircraft weight exceeds the configured static lift capacity")
+        return float(np.interp(params.mass * params.g, thrust, curve.throttles))
     thrust = np.array([curve.lookup(params.battery.voltage_v, t)["thrust_n"] for t in curve.throttles])
     per_rotor_weight = params.mass * params.g / len(lift.positions_body_m)
     if per_rotor_weight > thrust[-1]:
@@ -305,14 +345,14 @@ def hover_collective(params: AircraftParams) -> float:
     return float(np.interp(per_rotor_weight, thrust, curve.throttles))
 
 
-def hover_trim_control(params: AircraftParams) -> Control:
+def hover_trim_control(params: AircraftParams, rho: float | None = None) -> Control:
     """Solve physical per-rotor static hover loads for an explicit CG trial.
 
     This is an initial-condition diagnostic, not a mixer or feedback tune.
     Firmware still owns all actual motor outputs during a SITL run.
     """
     from scipy.optimize import least_squares
-    collective = hover_collective(params)
+    collective = hover_collective(params, rho)
     count = len(params.lift_system.positions_body_m)
 
     def control(commands):
@@ -320,7 +360,7 @@ def hover_trim_control(params: AircraftParams) -> Control:
                        lift_motor_throttles=tuple(float(v) for v in commands))
 
     def residual(commands):
-        force, moment, _ = lift_propulsion(control(commands), params)
+        force, moment, _ = lift_propulsion(control(commands), params, rho)
         return np.r_[force[2]+params.mass*params.g, moment]
 
     fit = least_squares(residual, np.full(count, collective), bounds=(0, 1),
@@ -330,10 +370,11 @@ def hover_trim_control(params: AircraftParams) -> Control:
     return control(fit.x)
 
 
-def propulsion_telemetry(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0) -> dict[str, float]:
+def propulsion_telemetry(control: Control, params: AircraftParams, axial_speed_m_s: float = 0.0,
+                         rho: float | None = None) -> dict[str, float]:
     """Report static bench estimates, without a battery or voltage-sag model."""
-    _, _, samples = lift_propulsion(control, params)
-    pusher = pusher_performance(control, params, axial_speed_m_s)
+    _, _, samples = lift_propulsion(control, params, rho)
+    pusher = pusher_performance(control, params, axial_speed_m_s, rho)
     return {
         "lift_thrust_n": sum(sample["thrust_n"] for sample in samples),
         "lift_current_a": sum(sample["current_a"] for sample in samples),

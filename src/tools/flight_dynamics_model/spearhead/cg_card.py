@@ -14,8 +14,9 @@ import math
 import numpy as np
 
 from .aircraft import load_aircraft_config
+from .params import with_atmosphere
 from .force_moment import compute_force_moment_breakdown
-from .propulsion import hover_trim_control, load_static_performance
+from .propulsion import has_lift_curve, hover_trim_control, lift_curve
 
 TRIM_SPEEDS_M_S = (20., 22., 24.)
 MEASURED_ELEVATOR_DEG = 15.
@@ -25,7 +26,7 @@ SPIN_MAX = .95
 def static_margin(params, state, control, step_rad=1e-3):
     speed = float(np.linalg.norm(state[3:6]))
     alpha0 = math.atan2(state[5], state[3])
-    q = .5*params.rho*speed**2
+    q = .5*params.density_at(-float(state[2]))*speed**2
     points = []
     for delta in (-step_rad, step_rad):
         x = np.array(state, dtype=float)
@@ -43,7 +44,7 @@ def static_margin(params, state, control, step_rad=1e-3):
 
 def hover_headroom(params):
     control = hover_trim_control(params)
-    curve = load_static_performance(params.lift_system.performance_path)
+    curve = lift_curve(params)
     voltage = params.battery.voltage_v
     maximum = curve.lookup(voltage, SPIN_MAX)["thrust_n"]
     loaded = max(curve.lookup(voltage, command)["thrust_n"] for command in control.lift_motor_throttles)
@@ -51,12 +52,18 @@ def hover_headroom(params):
 
 
 @lru_cache(maxsize=64)
-def cg_card(aircraft_id, cg_x_m, cg_z_m, travel_deg=30., pusher=None):
-    """Return a JSON-friendly summary for one CG and pusher option; cached because trims take seconds."""
+def cg_card(aircraft_id, cg_x_m, cg_z_m, travel_deg=30., pusher=None, atmosphere=None):
+    """Return a JSON-friendly summary for one CG and pusher option; cached because trims take seconds.
+
+    ``atmosphere`` (an ``Atmosphere``) replaces the profile's air. Trims are at 100 m above the
+    airfield and true airspeeds, hover at the airfield. The cache holds the last 64 cards.
+    """
     from .propulsion import pusher_performance
     from .sitl.physics import full_trim
     params = replace(load_aircraft_config(aircraft_id, pusher=pusher), cg_body_xyz=np.array([cg_x_m, 0., cg_z_m]),
                      control_deflection_policy="linear", control_surface_limits_deg=(travel_deg,)*3)
+    if atmosphere is not None:
+        params = with_atmosphere(params, atmosphere)
     trims = {}
     margin = None
     for speed in TRIM_SPEEDS_M_S:
@@ -68,13 +75,14 @@ def cg_card(aircraft_id, cg_x_m, cg_z_m, travel_deg=30., pusher=None):
         trims[speed] = {"elevator_deg": math.degrees(control.de), "pusher_command": control.throttle,
                         "beyond_measured": abs(math.degrees(control.de)) > MEASURED_ELEVATOR_DEG}
         if params.pusher_system is not None:
-            performance = pusher_performance(control, params, float(state[3]))
+            performance = pusher_performance(control, params, float(state[3]),
+                                             params.density_at(-float(state[2])))
             trims[speed].update(pusher_current_a=performance["current_a"],
                                 above_current_limit=bool(performance.get("above_sustainable_current", False)))
         if speed == 22.:
             margin = static_margin(params, state, control)
     try:
-        headroom = hover_headroom(params) if params.lift_system is not None else None
+        headroom = hover_headroom(params) if has_lift_curve(params.lift_system) else None
     except ValueError:
         headroom = None
     system = params.pusher_system

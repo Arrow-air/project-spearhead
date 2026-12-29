@@ -15,6 +15,11 @@ import yaml
 FDM_ROOT = Path(__file__).resolve().parents[1]
 AIRCRAFT_CONFIGS = FDM_ROOT / "aircraft_configs"
 AERODYNAMIC_CONFIGS = FDM_ROOT / "aerodynamic_configs"
+# The PT1.5 profile the tools and the Flight Deck fly. ``pt15`` is the profile of 21 November 2026
+# (380 KV pusher, 22 kg, October tail); it stays unchanged so that older setups and recordings keep
+# their aircraft. Nothing falls back from one to the other.
+DEFAULT_AIRCRAFT = "pt15_190kv"
+PT15_PROFILES = (DEFAULT_AIRCRAFT, "pt15")
 
 
 def aerodynamic_options() -> dict[str, str]:
@@ -23,13 +28,19 @@ def aerodynamic_options() -> dict[str, str]:
 
 
 def select_aerodynamics(params, dataset_id: str):
-    """Select an AeroDB; the flight density stays the profile's when the profile sets one."""
-    """Select a versioned aerodynamic dataset independently of the hardware."""
+    """Select a versioned aerodynamic dataset independently of the hardware.
+
+    The flight density stays the profile's when the profile sets one.
+    """
     from .aerodb import load_aerodynamic_database_cached
     from .deflections import load_deflection_database_cached
 
     if dataset_id not in aerodynamic_options():
         raise ValueError(f"Unknown aerodynamic dataset: {dataset_id}")
+    if params.tail_increment is not None:
+        from .tail_incidence import DATASET
+        if dataset_id != DATASET:
+            raise ValueError(f"The -2 deg tail increments belong to the {DATASET} database")
     path = AERODYNAMIC_CONFIGS / f"{dataset_id}.yaml"
     data = yaml.safe_load(path.read_text())
     database_path = (path.parent / data["path"]).resolve()
@@ -67,9 +78,14 @@ class LiftSystem:
     propeller: dict[str, Any] = field(default_factory=dict)
     positions_body_m: tuple[tuple[float, float, float], ...] = ()
     reaction_torque_signs: tuple[int, ...] = ()
+    # One of: a bench curve valid at the profile's one density, or the motor and propeller fit that
+    # lift_motor.py solves at any density.
     performance_path: Path | None = None
+    performance_model_path: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.performance_path is not None and self.performance_model_path is not None:
+            raise ValueError("Configure a fixed-density lift curve or a lift performance model, not both")
         positions = np.asarray(self.positions_body_m, dtype=float)
         if positions.ndim != 2 or positions.shape[1] != 3 or not np.all(np.isfinite(positions)):
             raise ValueError("Lift rotor positions must have shape (N, 3) and be finite")
@@ -171,7 +187,7 @@ def _pusher_options(pusher: dict) -> tuple[dict[str, dict], str | None]:
     return {}, None
 
 
-def pusher_options(name_or_path: str | Path = "pt15") -> dict[str, str]:
+def pusher_options(name_or_path: str | Path = DEFAULT_AIRCRAFT) -> dict[str, str]:
     """Pusher option ids and labels offered by a profile (empty when it has none)."""
     path = Path(name_or_path)
     if not path.is_file():
@@ -181,7 +197,7 @@ def pusher_options(name_or_path: str | Path = "pt15") -> dict[str, str]:
     return {key: str(value.get("label") or value.get("motor", {}).get("model", key)) for key, value in options.items()}
 
 
-def selected_pusher_option(name_or_path: str | Path = "pt15") -> str | None:
+def selected_pusher_option(name_or_path: str | Path = DEFAULT_AIRCRAFT) -> str | None:
     """The pusher option a profile selects by default (None when it has no pusher estimate)."""
     path = Path(name_or_path)
     if not path.is_file():
@@ -204,7 +220,7 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
     if not path.is_file():
         path = AIRCRAFT_CONFIGS / f"{name_or_path}.yaml"
     data = yaml.safe_load(path.read_text())
-    allowed = {"id", "label", "description", "aircraft", "geometry", "aerodynamics", "battery", "propulsion"}
+    allowed = {"id", "label", "description", "aircraft", "geometry", "aerodynamics", "battery", "propulsion", "atmosphere"}
     if not isinstance(data, dict) or set(data) - allowed:
         raise ValueError(f"Invalid aircraft profile: {path}")
     values = dict(data.get("aircraft", {}))
@@ -250,10 +266,13 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
         pusher_system["performance_path"] = (path.parent / pusher_system["performance_path"]).resolve()
         if pusher_system.get("position_body_m") is not None:
             pusher_system["position_body_m"] = tuple(pusher_system["position_body_m"])
+    supply_voltage = pusher_block.get("supply_voltage_v")
+    if supply_voltage is not None:
+        values["pusher_voltage_v"] = float(supply_voltage)
     lift = dict(propulsion.get("lift", {}))
-    curve = lift.pop("performance_path", None)
-    if curve is not None:
-        lift["performance_path"] = (path.parent / curve).resolve()
+    for key in ("performance_path", "performance_model_path"):
+        if lift.get(key) is not None:
+            lift[key] = (path.parent / lift[key]).resolve()
     for key in ("positions_body_m", "reaction_torque_signs"):
         if key in lift:
             lift[key] = tuple(tuple(row) if isinstance(row, list) else row for row in lift[key])
@@ -270,6 +289,12 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
         Tmax=float(pusher_block.get("max_thrust_n", 120.0)),
         lift_system=LiftSystem(**lift) if lift else None,
     )
+    if "atmosphere" in data:
+        if "rho" in values:
+            raise ValueError("A profile sets a fixed density or an atmosphere, not both")
+        from .atmosphere import Atmosphere
+        air = Atmosphere.from_config(data["atmosphere"])
+        values.update(atmosphere=air, rho=air.density(0.), rho_from_profile=True)
     if "path" in aero:
         values["aero_database_path"] = (path.parent / aero["path"]).resolve()
         if not values["aero_database_path"].is_file():
@@ -277,11 +302,25 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
     params = AircraftParams(**values)
     dataset_id = aerodynamics or aero.get("dataset")
     params = params if dataset_id is None else select_aerodynamics(params, str(dataset_id))
+    if "tail_incidence_deg" in aero:
+        params = _set_tail_incidence(params, aero["tail_incidence_deg"])
     if params.pusher_system is not None:
         from .pusher import estimate_pusher
-        params = replace(params, Tmax=estimate_pusher(params.pusher_system, params.battery.voltage_v,
+        voltage = params.battery.voltage_v if params.pusher_voltage_v is None else params.pusher_voltage_v
+        params = replace(params, Tmax=estimate_pusher(params.pusher_system, voltage,
                                                      1, 0, params.rho)["thrust_n"])
     return params
+
+
+def _set_tail_incidence(params, degrees):
+    """Apply the CFD increments for a physical tail incidence other than the database's."""
+    from .tail_incidence import DATASET, minus_two_degrees
+    if degrees != -2:
+        raise ValueError("Tail incidence increments exist for -2 deg only")
+    if params.aero_dataset_id != DATASET:
+        raise ValueError(f"The -2 deg tail increments belong to the {DATASET} database")
+    reference = params.aerodb_reference
+    return replace(params, tail_increment=minus_two_degrees(reference.S, reference.c))
 
 
 def aircraft_summary(params) -> dict[str, Any]:
@@ -313,11 +352,17 @@ def aircraft_summary(params) -> dict[str, Any]:
         "aero_database_path": str(params.aero_database_path),
         "aero_dataset_id": params.aero_dataset_id,
         "rho_kg_m3": params.rho,
+        **({"atmosphere": params.atmosphere.record()} if params.atmosphere is not None else {}),
         "aero_reference_rho_kg_m3": params.aerodb_reference.rho,
         "moment_center_body_xyz_m": params.aerodb_reference.moment_center_body_xyz.tolist(),
         "deflection_database_path": None if params.deflection_database_path is None else str(params.deflection_database_path),
         "control_data": control_data,
         "battery_voltage_v": params.battery.voltage_v,
+        **({"lift_voltages_v": params.lift_voltages_v} if params.lift_voltages_v is not None else {}),
+        **({"pusher_voltage_v": params.pusher_voltage_v} if params.pusher_voltage_v is not None else {}),
+        **({"tail_increment": "-2 deg, local CFD increments (tail_incidence.py)"}
+           if params.tail_increment is not None else {}),
+        **({"tail_incidence_deg": -2.0} if params.tail_increment is not None else {}),
         "pusher_installed": params.pusher_installed,
         "pusher_max_thrust_n": params.Tmax,
         "pusher_estimate": None if params.pusher_system is None else {
@@ -344,4 +389,8 @@ def aircraft_summary(params) -> dict[str, Any]:
         "lift_esc": None if lift is None else lift.esc,
         "lift_propeller": None if lift is None else lift.propeller,
         "lift_performance_path": None if lift is None or lift.performance_path is None else str(lift.performance_path),
+        **({"lift_performance_model": {"path": str(lift.performance_model_path),
+                                       "sha256": hashlib.sha256(lift.performance_model_path.read_bytes()).hexdigest(),
+                                       "model": "static motor and propeller equilibrium at the flight density (lift_motor.py)"}}
+           if lift is not None and lift.performance_model_path is not None else {}),
     }

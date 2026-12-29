@@ -11,13 +11,15 @@ from ..sitl import FIRMWARE_VERSION
 from . import fast_figure
 from .fast_figure import FigureCache
 from .plotting import _flight_deck_base_figure
-from .flight_setup import (AIRCRAFT, POINTS, MANEUVERS, MIN_DURATION, FlightSetup,
+from ..atmosphere import (CUSTOM, ELEVATION_RANGE_M, PRESETS, TEMPERATURE_RANGE_C, Atmosphere, isa_temperature_c)
+from .flight_setup import (AIRCRAFT, ATMOSPHERES, POINTS, MANEUVERS, MIN_DURATION, FlightSetup,
                            TRANSITION_CGS, TRANSITION_CG_X, TRANSITION_CG_Z, TRANSITION_PARAMETERS,
                            FAILURES, GUST_DURATION_S, GUST_START_S, PUSHERS,
                            forward_start, maneuver_options)
-from ..aircraft import aircraft_summary, load_aircraft_config, pusher_options
+from ..aircraft import DEFAULT_AIRCRAFT, PT15_PROFILES, aircraft_summary, load_aircraft_config, pusher_options
 from ..sitl.ground_control import QUADPLANE_MODES, PLANE_MODES, MODE_HELP, MODE_NAMES, session_modes
 from ..sitl.doublets import DOUBLETS, doublet_delta
+from ..sitl.integrity import qualification, timing_text
 from ..sitl.hover_doublets import HOVER_DOUBLETS
 from .flight_setup import HOVER_DOUBLET_LABELS
 from .flight_values import (VALUE_LABELS, air_value, numeric_flight_values, flight_values_status, flight_alerts, settle_view,
@@ -121,8 +123,23 @@ def startup_activity(view):
     return {"title": title, "detail": detail, "elapsed_s": elapsed, "estimate": estimate}
 
 
+def flight_warnings(result):
+    """The warnings of the runner's flight record; older reports have none."""
+    record = (result or {}).get("flight_record")
+    return [str(text) for text in record.get("warnings") or []] if isinstance(record, dict) else []
+
+
 def flight_story(view):
     """Plain-language context from recorded state, never a second test verdict."""
+    title, detail, tone, step = _flight_story(view)
+    if not view.get("active") and not view.get("error") and view.get("status") != "STOPPED" and view.get("report"):
+        doubt = qualification(view["report"])
+        if doubt:
+            return title+" · timing compromised", f"{doubt} {detail}", "error" if tone == "error" else "warning", step
+    return title, detail, tone, step
+
+
+def _flight_story(view):
     result = view.get("report") or {}
     if view.get("error"):
         return "Flight needs attention", "The simulator reported an error. Read the message below before starting again.", "error", 2
@@ -143,6 +160,9 @@ def flight_story(view):
                               f"{_reported(result.get('longest_hover_s'), ' s')} met the hover checks.")
                 else:
                     detail = "The recorded run met its simulation checks. Review the plots and detailed results below."
+                warnings = flight_warnings(result)
+                if warnings:
+                    return "Passed · with warnings", " ".join([detail, *warnings]), "warning", 2
                 return "Simulation checks passed", detail, "success", 2
             return "Simulation checks failed", "The aircraft did not meet all test criteria. Review the result and messages below.", "error", 2
         if view.get("run_id"):
@@ -204,11 +224,23 @@ def aircraft_for_view(view, current_models, selected):
         return current_models.get(selected) or {}, "selected"
     if view.get("active"):
         planned = (view.get("flight_setup") or {}).get("aircraft")
-        return current_models.get(planned if planned in current_models else selected) or {}, "planned"
+        if planned is None:
+            planned = selected
+        # A setup naming an earlier aircraft is not described with the current one.
+        return (current_models[planned], "planned") if planned in current_models else ({}, "unknown")
     return {}, "unknown"
 
 
-AIRCRAFT_NAMES = {"pt15": "PT1.5", "pt1_as_built": "PT1", "reference_design": "Reference"}
+REFERENCE_CHORD_M = load_aircraft_config(DEFAULT_AIRCRAFT).cref
+
+
+def shown_temperature(choice):
+    """The airfield temperature the plan shows for a setup or preset: standard air to 0.1 degC."""
+    value = getattr(choice, "airfield_temperature_c", None) if isinstance(choice, FlightSetup) else choice.temperature_c
+    return round(isa_temperature_c(choice.elevation_m), 1) if value is None else value
+
+
+AIRCRAFT_NAMES = {**dict.fromkeys(PT15_PROFILES, "PT1.5"), "pt1_as_built": "PT1", "reference_design": "Reference"}
 
 
 def aircraft_name(aircraft):
@@ -230,7 +262,7 @@ def vehicle_scope(aircraft, *, vtol):
     known_mass = not isinstance(mass, bool) and isinstance(mass, (int, float)) and math.isfinite(mass)
     motor = plan_view.part_model(aircraft.get("lift_motor"))
     lift = ((f"four {motor} lift motors" if motor else "lift motors not recorded") if vtol else
-            "lift motors off" if aircraft.get("id") == "pt15" else None)
+            "lift motors off" if aircraft.get("id") in PT15_PROFILES else None)
     return " · ".join(x for x in (f"{name} {kind}" if name else f"Aircraft not recorded · {kind}",
                                   f"{mass:g} kg" if known_mass else "mass not recorded", lift, "neutral pilot sticks") if x)
 
@@ -274,12 +306,17 @@ def session_state(view, *, launching=False, queued=False, spectating=False, seen
     if view.get("run_id") is None:
         return "READY", "idle"
     verdict = {"PASSED": " · PASSED", "FAILED": " · NOT PASSED", "STOPPED": " · STOPPED", "COMPLETED": ""}.get(status, "")
-    return ("FINISHED" if seen_active else "RECORDED") + verdict, "idle"
+    label = ("FINISHED" if seen_active else "RECORDED") + verdict
+    return (label + " · TIMING COMPROMISED", "warn") if qualification(view.get("report")) else (label, "idle")
 
 
 def flight_plan_text(setup):
     text = _flight_plan_base(setup)
     extras = []
+    if setup.atmosphere == CUSTOM:
+        extras.append(f"Airfield {setup.elevation_m:g} m AMSL, {shown_temperature(setup):g} °C".replace("-", "−"))
+    elif setup.atmosphere is not None:
+        extras.append(ATMOSPHERES[setup.atmosphere])
     if setup.wind_speed_m_s:
         extras.append(f"Wind {setup.wind_speed_m_s:g} m/s from {setup.wind_from_deg:g}°")
     if setup.gust_m_s:
@@ -302,7 +339,7 @@ def _flight_plan_base(setup):
         plan = DOUBLETS[setup.maneuver]
         amplitude = "up to ±10 throttle points" if plan["unit"] == "fraction" else f"±{plan['amplitude']:g}° {plan['channel']}"
         return f"Start at {setup.speed_m_s:g} m/s trim → {amplitude}, {plan['pulse_s']:g} s per pulse → observe FBWA recovery. {setup.duration_s:g} s of flight."
-    if setup.aircraft == "pt15" and not setup.is_forward:
+    if setup.aircraft in PT15_PROFILES and not setup.is_forward:
         return f"Start hovering at {setup.altitude_m:g} m. " + (
             f"Change flight modes during a {setup.duration_s:g} s session." if setup.maneuver == "interactive" else
             f"Hold hover automatically for {setup.duration_s:g} s.")
@@ -365,7 +402,10 @@ def _signed(value, unit=""):
 
 
 def final_speed_label(result, row):
-    """Name the quantity behind a transition report's ``final_true_airspeed_m_s``.
+    """Name the quantity behind a transition report's final speed.
+
+    Current reports state it: ``speed_source``, with inertial speed under ``final_inertial_speed_m_s``.
+    Earlier reports hold every speed under ``final_true_airspeed_m_s``:
 
     - Forward to hover (``analyse_back_transition``): always inertial speed, the 3-D velocity
       magnitude, despite the historical key name.
@@ -376,6 +416,9 @@ def final_speed_label(result, row):
     """
     if result.get("test_kind") == "back_transition":
         return "Final inertial speed"
+    if result.get("speed_source") is not None:
+        return ("Final true airspeed" if result.get("final_true_airspeed_m_s") is not None else
+                "Final inertial speed (true airspeed not recorded)")
     if not isinstance(row, dict) or row.get("hold") is not False:
         return "Final speed"
     if row.get("true_airspeed_m_s") is not None:
@@ -387,14 +430,17 @@ def transition_result_text(result, row=None):
     """One-line transition verdict. Speeds are named for what the analysis measured.
 
     The forward-to-hover check uses inertial speed (the 3-D velocity magnitude): holding
-    position in a steady wind is a hover even though the true airspeed equals the wind. Its
-    report keeps the historical key ``final_true_airspeed_m_s`` for that value. See
-    ``final_speed_label`` for the forward transition. Values the report lacks are shown as
+    position in a steady wind is a hover even though the true airspeed equals the wind. Reports
+    from before ``final_inertial_speed_m_s`` hold that value under ``final_true_airspeed_m_s``.
+    See ``final_speed_label`` for the forward transition. Values the report lacks are shown as
     "unavailable"; a measured zero stays zero.
     """
-    label, final = final_speed_label(result, row), _reported(result.get("final_true_airspeed_m_s"), " m/s", digits=2)
+    speed = result.get("final_inertial_speed_m_s")
+    speed = result.get("final_true_airspeed_m_s") if speed is None else speed
+    label, final = final_speed_label(result, row), _reported(speed, " m/s", digits=2)
     outcome = "PASSED" if result.get("passed") else "FAILED"
     reason = f" · {result['reason']}" if isinstance(result.get("reason"), str) and result["reason"] else ""
+    reason += "".join(f" · {text}" for text in flight_warnings(result))
     if result.get("test_kind") == "back_transition":
         return (f"{outcome} · Accepted hover: {_reported(result.get('longest_hover_s'), ' s')} (requires 10 s) · "
                 f"{label} {final} · Pusher {_reported(result.get('final_pusher_fraction'), '%', scale=100)}{reason}")
@@ -786,6 +832,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         queued_setup = getattr(manager, "queued_setup", None)
         preset = queued_setup if isinstance(queued_setup, FlightSetup) else \
             FlightSetup(**(manager.snapshot(include_history=False).get("flight_setup") or {}))
+        if preset.aircraft not in AIRCRAFT:   # an earlier recording; its aircraft cannot be planned here
+            preset = FlightSetup()
         with ui.dialog() as history_dialog, ui.card().classes("fd-panel text-slate-200 w-full max-w-xl p-5 gap-4"):
             with ui.row().classes("w-full items-center justify-between"):
                 ui.label("Recorded flights").classes("text-lg font-semibold")
@@ -938,7 +986,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         rail_title("flight", "Aircraft")
                         rail_label("Airframe")
                         aircraft = ui.select(AIRCRAFT, value=preset.aircraft).props(field + ' aria-label="Aircraft"').classes("w-full fd-plan-field")
-                        spec_mass = rail_value("Mass", "Simulation build estimate of the configuration, not a weighed aircraft.")
+                        spec_mass = rail_value("Mass · estimate", "Estimated from hover throttle and the motor manufacturer's thrust. The aircraft has not been weighed.")
+                        spec_tail = rail_value("Tail incidence", "Set on the aircraft. Its effect comes from CFD differences for 17–28 m/s and small angles of attack; outside, the nearest value is held.")
                         voltage_notes = []
                         spec_voltage = rail_value("Nominal voltage", "", voltage_notes)
                         spec_voltage_note = voltage_notes[0]
@@ -959,7 +1008,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         cg_case = ui.select({case["id"]: case["label"].split(" (")[0] for case in plan_view.cg_cases()},
                                             value=preset.cg_case).props(field + ' aria-label="CG preset"').classes("w-full fd-plan-field")
                         spec_cg_x = rail_value("CG x")
-                        spec_margin = rail_value("Static margin", "Approximate stick-fixed static margin at 22 m/s from the backend case definition (October AeroDB estimate); not a measured value.")
+                        spec_margin = rail_value("Static margin", "Approximate stick-fixed static margin at 22 m/s true airspeed in standard air at Ankara, from the backend case definition (October AeroDB with the −2° tail increments); not a measured value.")
                         cg_warning = ui.label("").classes("fd-plan-warn-text")
                         with ui.element("div").classes("fd-plan-cg-track").props('role="img"') as cg_track:
                             cg_dot = ui.element("i")
@@ -972,10 +1021,10 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         detail_rows = {key: rail_value(label) for key, label in (
                             ("cg_z", "CG z"), ("lift_esc", "Lift ESC"), ("pusher_esc", "Pusher ESC"),
                             ("limit", "Pusher output limit"), ("current", "Pusher current limit"),
-                            ("inertia", "Inertia Ixx / Iyy / Izz"), ("aero", "AeroDB"), ("visual", "3D model"))}
+                            ("inertia", "Inertia Ixx / Iyy / Izz"), ("aero", "AeroDB"), ("reynolds", "Reynolds number"), ("visual", "3D model"))}
                         with ui.row().classes("w-full items-center gap-1 no-wrap") as cg_card_row:
                             cg_card_label = ui.label("").classes("fd-plan-small")
-                            info_note(ui, "CG summary information", "For the selected CG and pusher motor with the October AeroDB: stick-fixed static margin at 22 m/s trim, elevator trim at 20/22/24 m/s with ±30° travel, pusher command and current at 22 m/s, and the busiest lift rotor's thrust as a fraction of its thrust at 95 % spin in static hover. Elevator beyond ±15° relies on extrapolated control data. These are model estimates, not a measured CG envelope.")
+                            info_note(ui, "CG summary information", "For the selected CG, pusher motor and atmosphere with the October AeroDB: stick-fixed static margin at 22 m/s true airspeed trim, elevator trim at 20/22/24 m/s with ±30° travel, pusher command and current at 22 m/s, and the busiest lift rotor's thrust as a fraction of its thrust at 95 % spin in static hover. Elevator beyond ±15° relies on extrapolated control data. These are model estimates, not a measured CG envelope.")
                         detail_note = ui.label("").classes("fd-plan-small")
                 viewer = FlyViewer().classes("fd-main-viewer")
                 instruments = FlyInstruments().classes("fd-aside")
@@ -1004,21 +1053,42 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         duration_note = ui.label("").classes("fd-plan-small")
                         plan_summary = ui.label("").classes("fd-plan-small fd-plan-summary")
                         with ui.expansion("Start conditions & parameters").classes("w-full fd-plan-details").props("dense") as advanced_settings:
-                            with ui.element("div").classes("fd-plan-pair"):
-                                with ui.column().classes("gap-0 min-w-0"):
-                                    altitude_label = rail_label("Initial altitude · m")
-                                    altitude = PlanNumber(value=preset.altitude_m, min=6, max=110, step=1).props(field + ' aria-label="Initial altitude in metres"').classes("w-full fd-plan-field")
-                                with ui.column().classes("gap-0 min-w-0"):
-                                    speed_label = rail_label("Initial airspeed · m/s")
-                                    speed = PlanNumber(value=preset.speed_m_s, min=0, max=30, step=1).props(field + ' aria-label="Initial airspeed in metres per second"').classes("w-full fd-plan-field")
+                            with ui.column().classes("w-full gap-0"):
+                                speed_label = rail_label("Initial true airspeed · m/s TAS")
+                                speed = PlanNumber(value=preset.speed_m_s, min=0, max=30, step=1).props(field + ' aria-label="Initial true airspeed in metres per second"').classes("w-full fd-plan-field")
+                                speed_text = ui.label("").classes("fd-plan-small fd-num")
                             with ui.column().classes("w-full gap-0") as transition_choices:
                                 transition_label = rail_label("Forward parameters")
                                 transition_parameters = ui.select(TRANSITION_PARAMETERS, value=preset.transition_parameters).props(field + ' aria-label="Forward parameters"').classes("w-full fd-plan-field")
-                            ui.label("Named start positions use their own altitude or speed; editing one selects the custom position. Controller parameters stay frozen.").classes("fd-plan-small")
+                            ui.label("Named start positions use their own height or speed; editing one selects the custom position. Controller parameters stay frozen.").classes("fd-plan-small")
                     with ui.element("div").classes("fd-plan-group"):
                         with ui.row().classes("items-center gap-1 no-wrap"):
                             rail_title("air", "Environment")
-                            info_note(ui, "Wind information", f"Wind from is meteorological: the direction the wind blows from, clockwise from north. From 0° the air moves south. The gust is a 1-cosine gust added to the steady wind in the same direction; it starts {GUST_START_S:g} s after release (ground starts: after lift spin-up) and lasts {GUST_DURATION_S:g} s. Its timing is fixed.")
+                            info_note(ui, "Environment information", f"The air follows the 1976 standard atmosphere up from the airfield. A temperature other than standard shifts the whole profile; the airfield keeps the standard pressure of its elevation (QNH 1013.25 hPa). Density then follows the aircraft's height during the flight. Wind from is meteorological: the direction the wind blows from, clockwise from north. From 0° the air moves south. A forward start is trimmed in the moving air and drifts with it; hover and ground starts meet the wind in one step at release. The gust is a 1-cosine gust added to the steady wind in the same direction; it starts {GUST_START_S:g} s after release (ground starts: after lift spin-up) and lasts {GUST_DURATION_S:g} s. Its timing is fixed.")
+                        rail_label("Atmosphere")
+                        atmosphere = ui.select(ATMOSPHERES, value=preset.atmosphere).props(field + ' aria-label="Atmosphere preset"').classes("w-full fd-plan-field")
+                        with ui.element("div").classes("fd-plan-pair"):
+                            with ui.column().classes("gap-0 min-w-0"):
+                                rail_label("Airfield · m AMSL")
+                                elevation = PlanNumber(value=preset.elevation_m, min=ELEVATION_RANGE_M[0], max=ELEVATION_RANGE_M[1], step=25).props(field + ' aria-label="Airfield elevation in metres above mean sea level"').classes("w-full fd-plan-field")
+                            with ui.column().classes("gap-0 min-w-0"):
+                                rail_label("Air temp. · °C")
+                                temperature = PlanNumber(value=shown_temperature(preset), min=TEMPERATURE_RANGE_C[0], max=TEMPERATURE_RANGE_C[1], step=1).props(field + ' aria-label="Outside air temperature at the airfield in degrees Celsius"').classes("w-full fd-plan-field")
+                            with ui.column().classes("gap-0 min-w-0"):
+                                altitude_label = rail_label("Initial height · m AGL")
+                                altitude = PlanNumber(value=preset.altitude_m, min=6, max=110, step=1).props(field + ' aria-label="Initial height in metres above ground"').classes("w-full fd-plan-field")
+                            with ui.column().classes("gap-0 min-w-0"):
+                                amsl_label = rail_label("Initial altitude")
+                                amsl_text = ui.label("—").classes("fd-plan-derived fd-num")
+                        with ui.element("dl").classes("fd-plan-air").props('aria-label="Air at the start of the flight"'):
+                            air_readouts = {}
+                            for key, name in (("density", "Density"), ("density_altitude", "Density alt."), ("pressure", "Pressure")):
+                                with ui.element("div"):
+                                    ui.html(name, tag="dt", sanitize=False)
+                                    with ui.element("dd").classes("fd-num"):
+                                        air_readouts[key] = ui.label("—")
+                        air_text = ui.label("").classes("fd-plan-small fd-num")
+                        air_error = ui.label("").classes("fd-plan-warn-text").props('role="alert"')
                         with ui.element("div").classes("fd-plan-pair") as condition_choices:
                             with ui.column().classes("gap-0 min-w-0"):
                                 rail_label("Wind · m/s")
@@ -1108,6 +1178,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                         ui.label("Understanding this flight").classes("fd-section-title")
                         overview_context = ui.label("").classes("text-sm fd-body-text")
                         report = ui.label("").classes("text-sm")
+                        timing = ui.label("").classes("text-sm")
                         with ui.element("div").classes("fd-result-metrics w-full") as metrics_panel:
                             metric_readouts = {}
                             metric_labels = {}
@@ -1244,13 +1315,20 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 raise ValueError(f"Enter a number for {name}")
             return value
 
+        def air_fields():
+            """(preset, elevation, temperature) for ``FlightSetup``; a preset brings its own exact values."""
+            if atmosphere.value != CUSTOM:
+                return atmosphere.value, None, None
+            return CUSTOM, number(elevation, "the airfield elevation"), number(temperature, "the airfield temperature")
+
         def selected_setup():
             return FlightSetup(aircraft.value, initial_point.value, maneuver.value,
                                number(duration, "the duration"), number(altitude, "the altitude"), number(speed, "the airspeed"),
                                cg_case.value, transition_parameters.value,
                                number(wind_speed, "the wind"), number(wind_from, "the wind direction"), number(gust, "the gust"),
                                failure.value if failure_on.value else "none",
-                               number(failure_time, "the failure time") if failure_on.value else (failure_time.value or 0), pusher.value).validate()
+                               number(failure_time, "the failure time") if failure_on.value else (failure_time.value or 0), pusher.value,
+                               *air_fields()).validate_for_launch()
 
         draft_before_queue = [None]  # this tab's own draft while the session's queued plan is shown
         awaiting_queue = [False]  # queued from this page: open Fly when that flight starts
@@ -1270,6 +1348,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 duration.min = MIN_DURATION.get(recipe.maneuver, 15)
                 duration.value = recipe.duration_s
                 altitude.value = recipe.altitude_m
+                atmosphere.value = recipe.atmosphere
+                elevation.value, temperature.value = recipe.elevation_m, shown_temperature(recipe)
                 speed.value = recipe.speed_m_s
                 cg_case.value = recipe.cg_case
                 transition_parameters.value = recipe.transition_parameters
@@ -1282,6 +1362,33 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             finally:
                 syncing_setup[0] = False
 
+        def atmosphere_changed():
+            """A preset fills in its elevation and temperature; Custom keeps what is there to edit."""
+            if syncing_setup[0]:
+                return
+            preset = PRESETS.get(atmosphere.value)
+            if preset is not None:
+                syncing_setup[0] = True
+                try:
+                    elevation.value, temperature.value = preset.elevation_m, shown_temperature(preset)
+                finally:
+                    syncing_setup[0] = False
+            refresh()
+            schedule_cg_card()
+
+        def airfield_changed():
+            if syncing_setup[0]:
+                return
+            preset = PRESETS.get(atmosphere.value)
+            if preset is not None and (elevation.value, temperature.value) != (preset.elevation_m, shown_temperature(preset)):
+                syncing_setup[0] = True
+                try:
+                    atmosphere.value = CUSTOM
+                finally:
+                    syncing_setup[0] = False
+            refresh()
+            schedule_cg_card()
+
         def keep_compatible_failure():
             """Clear a scheduled failure the changed setup does not allow, and say so."""
             if not failure_on.value:
@@ -1291,10 +1398,14 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             except ValueError:
                 draft = None
             if draft is None:
+                try:
+                    air = air_fields()
+                except ValueError:
+                    air = (None, None, None)   # an unreadable airfield does not decide about failures
                 draft = FlightSetup(aircraft.value, initial_point.value, maneuver.value, max(duration.value or 0, MIN_DURATION.get(maneuver.value, 15)),
                                     altitude.value, speed.value, cg_case.value, transition_parameters.value,
                                     wind_speed.value or 0, wind_from.value or 0, gust.value or 0,
-                                    failure.value, failure_time.value or 0, pusher.value)
+                                    failure.value, failure_time.value or 0, pusher.value, *air)
             _, removed = plan_view.compatible_failure(draft)
             if removed:
                 failure_on.value = False
@@ -1350,14 +1461,24 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             await compare_file(target)
         cg_card_key = [None]
 
+        def selected_air():
+            """The selected ``Atmosphere``, independent of the rest of the plan; raises if unsupported."""
+            if atmosphere.value in PRESETS:
+                return Atmosphere(PRESETS[atmosphere.value].elevation_m, PRESETS[atmosphere.value].temperature_c)
+            return Atmosphere(number(elevation, "the airfield elevation"), number(temperature, "the airfield temperature"))
+
         cg_checking = [False]
 
         async def update_cg_card():
             from nicegui import run
             from ..cg_card import cg_card, cg_card_text
-            if aircraft.value != "pt15":
+            if aircraft.value not in PT15_PROFILES:
                 return
-            key = (aircraft.value, TRANSITION_CG_X[cg_case.value], TRANSITION_CG_Z, 30., pusher.value)
+            try:
+                air = selected_air()
+            except (ValueError, TypeError):
+                return   # the plan already says what is wrong with the airfield
+            key = (aircraft.value, TRANSITION_CG_X[cg_case.value], TRANSITION_CG_Z, 30., pusher.value, air)
             if key == cg_card_key[0]:
                 return
             cg_card_key[0] = key
@@ -1387,7 +1508,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 return
             syncing_setup[0] = True
             try:
-                hover = aircraft.value == "pt15"
+                hover = aircraft.value in PT15_PROFILES
                 initial_point.set_options(POINTS[aircraft.value], value="hover20" if hover else "trim28")
                 maneuver.set_options(maneuver_options(aircraft.value, initial_point.value), value="interactive")
                 altitude.value, speed.value = (20, 0) if hover else (100, 28)
@@ -1686,6 +1807,37 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                  + "".join(f'<p class="fd-plan-note">{escape(text)}</p>' for text in check[key]))
             return "".join(parts) or '<p class="fd-plan-note">No notes.</p>'
 
+        def refresh_air(setup):
+            """Air data of the draft, from the backend model. Shown while another field is invalid too."""
+            ground = initial_point.value == "ground"
+            height = 0. if ground else altitude.value
+            tas = speed.value if forward_start(initial_point.value) else 0
+            reference_speed = tas or 22.
+            try:
+                if not isinstance(height, (int, float)) or not math.isfinite(height) or height < 0:
+                    raise ValueError("Enter the initial height")
+                air = plan_view.atmosphere_panel(selected_air(), float(height), true_airspeed=reference_speed, chord_m=REFERENCE_CHORD_M)
+            except (ValueError, TypeError) as exc:
+                for label in (*air_readouts.values(), amsl_text):
+                    put(label, "—")
+                put(air_text, "")
+                put(speed_text, "")
+                # The status bar names the first problem of the plan; this line always names the airfield's.
+                put(air_error, str(exc))
+                put_visible(air_error, True)
+                return None, reference_speed
+            put(air_error, "")
+            put_visible(air_error, False)
+            put(amsl_label, "On the ground at" if ground else "Initial altitude")
+            put(amsl_text, f"{air['altitude_amsl_m']:,.0f} m AMSL")
+            put(air_readouts["density"], f"{air['density_kg_m3']:.3f} kg/m³")
+            put(air_readouts["density_altitude"], f"{air['density_altitude_m']:,.0f} m".replace("-", "−"))
+            put(air_readouts["pressure"], f"{air['pressure_pa']/100:.1f} hPa")
+            target = f" · takeoff target {air['elevation_m']+altitude.value:,.0f} m AMSL" if ground and isinstance(altitude.value, (int, float)) else ""
+            put(air_text, f"{100*air['density_ratio']:.1f} % of sea-level density · {plan_view.isa_offset_text(air['isa_offset_k'])}{target}")
+            put(speed_text, f"= {air['equivalent_airspeed_m_s']:.1f} m/s equivalent airspeed (EAS) at the start" if tas else "")
+            return air, reference_speed
+
         def refresh_plan(view, draft, *, locked, queued, spectating, own_active):
             """The Plan page from the draft and the backend's own definitions; sends only changes."""
             summary = plan_model()
@@ -1735,7 +1887,8 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                                                                   transition_parameters.value, pusher=pusher.value))
             hardware = hardware_summary(summary)
             key = (repr(draft), level, title, detail, locked, shown_run, plan_focus[0], cleared_failure[0], adjusted[0], cg_checking[0],
-                   failure_on.value, failure.value, pusher.value, aircraft.value, cg_case.value, repr(options))
+                   failure_on.value, failure.value, pusher.value, aircraft.value, cg_case.value, repr(options),
+                   atmosphere.value, elevation.value, temperature.value, altitude.value, speed.value, initial_point.value)
             if key == plan_key[0]:
                 return
             plan_key[0] = key
@@ -1746,6 +1899,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             put_visible(back_to_flight, shown_run)
             # Aircraft and propulsion: the selected configuration, as the model holds it.
             put(spec_mass, "—" if panel["mass_kg"] is None else f"{panel['mass_kg']:.1f} kg")
+            put(spec_tail, "as in the AeroDB" if panel["tail_incidence_deg"] is None else f"{panel['tail_incidence_deg']:+g}°".replace("-", "−"))
             put(spec_voltage, "—" if panel["voltage_v"] is None else f"{panel['voltage_v']:.1f} V")
             spec_voltage_note.text = panel["voltage_note"]
             lift, push = panel["lift"], panel["pusher"]
@@ -1772,6 +1926,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                 cg_dot.style(replace=f"left: {100*case['position']:.2f}%")
                 cg_track.props(f'aria-label="CG {case["x_mm"]:+g} mm on the aft-to-forward scale of the defined cases"')
             put(cg_summary, f"Simulation CG body xyz: x {case['x_mm']:+g} · y 0 · z {case['z_mm']:+g} mm (target, not measured) · x forward, y right, z down")
+            air, air_speed = refresh_air(setup)
             pusher_esc = (summary.get("pusher_estimate") or {}).get("esc") if isinstance(summary.get("pusher_estimate"), dict) else None
             inertia = summary.get("inertia_kg_m2")
             for name, text in (("cg_z", f"{case['z_mm']:+g} mm"), ("lift_esc", lift["esc"] or "—"),
@@ -1780,6 +1935,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                                ("current", "—" if push["current_limit_a"] is None else f"{push['current_limit_a']:g} A"),
                                ("inertia", "—" if not inertia else " / ".join(f"{inertia[i][i]:g}" for i in range(3)) + " kg·m²"),
                                ("aero", panel["aero_database_version"] or "—"),
+                               ("reynolds", "—" if air is None else f"{air['reynolds']/1e6:.2f} million at {air_speed:g} m/s TAS · chord · not used by the model"),
                                ("visual", {"match": "matches simulated hardware", "differs": "differs from simulated hardware",
                                            "conflict": "hardware metadata conflicts", "insufficient": "simulated hardware not fully recorded"}[hardware["status"]])):
                 put(detail_rows[name], text)
@@ -1799,7 +1955,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if wind or gust.value:
                 frm = (wind_from.value or 0) % 360
                 names = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
-                put(wind_text, f"From {frm:g}° ({names[round(frm/45) % 8]}) · the air moves toward {names[round((frm+180)/45) % 8]} · world frame")
+                put(wind_text, f"From {frm:g}° ({names[round(frm/45) % 8]}) · the air moves toward {names[round((frm+180)/45) % 8]} · world frame · " +
+                    ("present from the start: the aircraft starts trimmed in the moving air" if setup is not None and setup.is_forward else
+                     "begins in one step at release"))
             else:
                 put(wind_text, "Calm")
             gust_event = next((e for e in events["events"] if e["kind"] == "gust"), None)
@@ -2006,7 +2164,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             # Show the actual recipe when a shared session or recording changes.
             # After synchronization, completed-run fields can be edited for a new flight.
             if view.get("flight_setup") and setup_run[0] != view.get("run_id") and not spectating:
-                apply_setup(FlightSetup(**view["flight_setup"]).validate())
+                shown_setup = FlightSetup(**view["flight_setup"]).validate()
+                if shown_setup.aircraft in AIRCRAFT:   # an earlier aircraft is shown, never planned
+                    apply_setup(shown_setup)
                 setup_run[0] = view.get("run_id")
                 cleared_failure[0] = None
             if awaiting_queue[0] and own_active:
@@ -2034,7 +2194,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     apply_setup(previous)   # left the queue: this tab's own draft returns
             elif own_active:
                 draft_before_queue[0] = None
-            prototype_setup = aircraft.value == "pt15"
+            prototype_setup = aircraft.value in PT15_PROFILES
             hover_setup = not forward_start(initial_point.value)
             prototype_forward = prototype_setup and not hover_setup
             ground_setup = initial_point.value == "ground"
@@ -2057,18 +2217,18 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             stop.props(f'aria-label="{"Leave the queue" if queued and not own_active else "Stop flight"}"')
             stop.set_enabled(own_active or queued)
             stop.set_visibility(own_active or queued)
-            for field in (aircraft, initial_point, maneuver, duration, altitude, cg_case, transition_parameters,
+            for field in (aircraft, initial_point, maneuver, duration, altitude, atmosphere, elevation, temperature, cg_case, transition_parameters,
                           wind_speed, wind_from, gust, failure, failure_time, pusher, failure_on, duration_down,
                           duration_up, reset_button):
                 field.set_enabled(not locked)
-            forward_choices = aircraft.value == "pt15"
+            forward_choices = aircraft.value in PT15_PROFILES
             transition_choices.set_visibility(forward_choices)
             cg_card_row.set_visibility(forward_choices)
             speed.set_enabled(not locked and not hover_setup)
             # Keep numeric limits numeric; props strings also reach server-side sanitization.
             altitude.min = 3 if ground_setup else 6
             altitude.max = 30 if ground_setup else 110 if hover_setup else 1000
-            altitude_label.text = "Takeoff altitude · m" if ground_setup else "Initial altitude · m"
+            altitude_label.text = "Takeoff height · m AGL" if ground_setup else "Initial height · m AGL"
             duration_label.text = "Hover time · s" if ground_setup else "Duration · s"
             speed.min = 0 if hover_setup else 22
             speed.max = 26 if prototype_forward else 30
@@ -2163,7 +2323,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             mode_limits.text = ("Pusher: simulation estimate, not bench validated. CG and inertia remain unconfirmed. Servo travel is proposed at ±30°, with uncalibrated linkage. Earlier forward-CG passes used ±20° travel. "
                                 "No ground contact or mission upload. AUTOLAND is unavailable for QuadPlane." if 18 in mode_options else
                                 "Air-start simulation: no runway/contact model, mission upload or guided-target entry.")
-            if 18 not in mode_options and displayed_aircraft.get("id") == "pt15":
+            if 18 not in mode_options and displayed_aircraft.get("id") in PT15_PROFILES:
                 mode_limits.text = "PT1.5 forward trim air start · lift off · fixed-wing modes only. Pusher hardware, CG and inertia remain provisional; no runway/contact model."
             if manifest.get("ground_contact"):
                 mode_limits.text = "AUTO flies the built-in takeoff, hover and landing mission. Flat-ground gear is provisional; forward transition remains unvalidated."
@@ -2347,6 +2507,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     report.text = (f"{view['status']} · " + (f"FDM target tracking · Roll / pitch RMS {rms[0]:.4f}° / {rms[1]:.4f}°" if rms else result.get("error", "Run ended")))
             else:
                 report.text = ""
+            put(timing, timing_text(result) if result is not None else "")
             # Display updates only; no physics or MAVLink calls from a browser timer.
             if view_mode[0] == "plots" and plots:
                 fresh = refreshed_figures(manager, figure_cache, view, last_plot[0])
@@ -2362,6 +2523,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
         maneuver.on_value_change(lambda: maneuver_changed())
         altitude.on_value_change(lambda: conditions_changed())
         speed.on_value_change(lambda: conditions_changed())
+        atmosphere.on_value_change(lambda: atmosphere_changed())
+        for airfield_field in (elevation, temperature):
+            airfield_field.on_value_change(lambda: airfield_changed())
         duration.on_value_change(lambda: (None if syncing_setup[0] else adjusted.__setitem__(0, None), refresh()))
         cg_case.on_value_change(lambda: (refresh(), schedule_cg_card()))
         pusher.on_value_change(lambda: (refresh(), schedule_cg_card()))

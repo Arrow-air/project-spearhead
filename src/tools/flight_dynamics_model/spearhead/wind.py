@@ -1,9 +1,15 @@
 """Steady wind with discrete 1-cosine gusts, in NED, for air-relative aerodynamics.
 
 Directions follow the meteorological convention: ``from_deg`` is where the wind
-blows from (0 = from north). Times are seconds after the SITL release, so the
-stationary pitot calibration before release always sees still air. The field is
+blows from (0 = from north). Gust times are seconds after the SITL release. The field is
 spatially uniform; there is no turbulence spectrum, wind shear or rotor wake.
+
+``onset`` says when the steady wind begins. The stationary pitot calibration always sees still air.
+
+- ``air_start``: present from the airborne start, before release. The aircraft starts trimmed
+  relative to the air and drifts with it. For airborne forward starts only.
+- ``release``: appears in one step at release, on an aircraft at rest in still air (hover, ground)
+  or trimmed in still air (forward). Configurations and recordings without ``onset`` used this.
 """
 
 from dataclasses import dataclass
@@ -12,6 +18,7 @@ import math
 import numpy as np
 
 MAX_WIND_M_S = 20.
+ONSETS = ("release", "air_start")
 
 
 def _horizontal_ned(speed_m_s, from_deg):
@@ -46,8 +53,11 @@ class WindField:
     speed_m_s: float = 0.
     from_deg: float = 0.
     gusts: tuple = ()
+    onset: str = "release"
 
     def __post_init__(self):
+        if self.onset not in ONSETS:
+            raise ValueError("Wind onset must be release or air_start")
         if (not math.isfinite(self.speed_m_s) or not math.isfinite(self.from_deg)
                 or not 0 <= self.speed_m_s <= MAX_WIND_M_S):
             raise ValueError("Steady wind must be 0-20 m/s with a finite direction")
@@ -58,16 +68,17 @@ class WindField:
     def from_config(cls, config):
         if config is None:
             return None
-        if not isinstance(config, dict) or set(config) - {"speed_m_s", "from_deg", "gusts"}:
-            raise ValueError("Wind accepts speed_m_s, from_deg and gusts")
+        if not isinstance(config, dict) or set(config) - {"speed_m_s", "from_deg", "gusts", "onset"}:
+            raise ValueError("Wind accepts speed_m_s, from_deg, gusts and onset")
         gusts = config.get("gusts", [])
         if not isinstance(gusts, list):
             raise ValueError("Wind gusts must be a list")
         return cls(float(config.get("speed_m_s", 0.)), float(config.get("from_deg", 0.)),
-                   tuple(Gust(**{key: float(value) for key, value in gust.items()}) for gust in gusts))
+                   tuple(Gust(**{key: float(value) for key, value in gust.items()}) for gust in gusts),
+                   str(config.get("onset", "release")))
 
     def as_config(self):
-        return {"speed_m_s": self.speed_m_s, "from_deg": self.from_deg,
+        return {"speed_m_s": self.speed_m_s, "from_deg": self.from_deg, "onset": self.onset,
                 "gusts": [{"start_s": g.start_s, "duration_s": g.duration_s, "speed_m_s": g.speed_m_s,
                            "from_deg": g.from_deg, "vertical_m_s": g.vertical_m_s} for g in self.gusts]}
 
@@ -75,8 +86,12 @@ class WindField:
     def calm(self):
         return self.speed_m_s == 0 and not self.gusts
 
+    def steady(self):
+        """The steady part alone; a gust still to come is never part of an initial condition."""
+        return _horizontal_ned(self.speed_m_s, self.from_deg)
+
     def ned(self, t):
-        wind = _horizontal_ned(self.speed_m_s, self.from_deg)
+        wind = self.steady()
         for gust in self.gusts:
             wind = wind + gust.ned(t)
         return wind

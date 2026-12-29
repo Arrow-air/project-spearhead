@@ -11,7 +11,7 @@ import time
 
 import numpy as np
 
-from . import FIRMWARE_SW_VERSION, FIRMWARE_TAG, PARAMETER_FILE, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, FIRMWARE_TAG, PARAMETER_FILE, sitl_home, sitl_home_argument
 from .backend import CONFIG_ROOT, Session, fdm_commit, load_setup, serve, sha256, verify_firmware
 from .lifecycle import handle_stop_signals, stop_firmware
 
@@ -79,7 +79,7 @@ def run(args):
         try:
             with (output / "sitl.log").open("x") as sitl_log, (output / "telemetry.jsonl").open("x") as telemetry:
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1",
-                           "--home", sitl_home_argument(), "--speedup", "1", "--rate", "200",
+                           "--home", sitl_home_argument(params=session.physics.params), "--speedup", "1", "--rate", "200",
                            "--sim-port-out", str(args.port), "--base-port", str(args.mavlink_port),
                            "--defaults", str(CONFIG_ROOT / PARAMETER_FILE), "--wipe"]
                 process = subprocess.Popen(command, cwd=output, stdout=sitl_log, stderr=subprocess.STDOUT)
@@ -143,7 +143,7 @@ def run(args):
                 from ..rotations import euler_body_to_ned
                 velocity_truth = euler_body_to_ned(*physics.state[6:9]) @ physics.state[3:6]
                 velocity_error = np.array([position[k]/100 for k in ["vx", "vy", "vz"]]) - velocity_truth
-                altitude_error = position["alt"]/1000 - (500 - physics.state[2])
+                altitude_error = position["alt"]/1000 - (sitl_home(physics.params)[2] - physics.state[2])
                 if np.linalg.norm(velocity_error) > .5 or abs(altitude_error) > 2:
                     raise RuntimeError("GPS velocity/absolute altitude and FDM truth disagree")
                 report = {"passed": True, "test_kind": "bootstrap_protocol", "controlled_flight": False,

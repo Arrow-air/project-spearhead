@@ -229,7 +229,7 @@ MODEL_ALERT_PREFIXES = ("Elevator beyond measured", "Outside measured aerodynami
 def flight_alerts(view):
     """Alerts for one snapshot, grouped by kind, with nothing dropped.
 
-    ``critical``: lost or stale simulator/firmware connections. ``operational``: injected
+    ``critical``: lost or stale simulator/firmware connections and compromised simulation timing. ``operational``: injected
     failures and current or voltage limits. ``model``: aerodynamic coverage, extrapolation and
     low-speed data notes; ``model_summary`` merges the overlapping ones into one line and
     ``model`` keeps every original message for the details view.
@@ -244,6 +244,8 @@ def flight_alerts(view):
         critical.append("MAVLink connection stale")
     if _number(view.get("finalizing_overdue_s")):
         critical.append(f"Recording not finished {view['finalizing_overdue_s']:.0f} s after the planned end")
+    if view.get("timing_compromised"):
+        critical.append("Simulation timing compromised: result not reliable")
     alerts = live_alerts(row)
     operational = [a for a in alerts if not a.startswith(MODEL_ALERT_PREFIXES)]
     model = [a for a in alerts if a.startswith(MODEL_ALERT_PREFIXES)]

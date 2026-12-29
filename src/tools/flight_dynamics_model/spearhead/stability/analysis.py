@@ -34,7 +34,7 @@ def _aero_coefficients(config: SimulationConfig, state: np.ndarray, control) -> 
         + breakdown["fuselage"]["moment_b"]
     )
     speed = max(float(np.linalg.norm(state[3:6])), params.Vmin)
-    qbar = 0.5 * params.rho * speed**2
+    qbar = 0.5 * params.density_at(-float(state[2])) * speed**2
     qS = qbar * params.Sref
     return {
         "Cfx": float(force_b[0] / qS),

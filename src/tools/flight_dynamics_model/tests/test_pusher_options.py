@@ -67,15 +67,15 @@ def test_kde_fit_script_still_reproduces_its_stored_fit():
 
 
 def test_output_limit_scales_command_to_duty_and_matches_the_servo_endpoint():
-    system = load_aircraft_config("pt15").pusher_system
+    system = load_aircraft_config("pt15_190kv").pusher_system
     assert system.duty(0, 44.4) == 0
     assert system.duty(1, 44.4) == pytest.approx(system.output_limit)
     assert system.duty(.5, 44.4) == pytest.approx(.5*system.output_limit)
     assert system.duty(2, 44.4) == system.duty(1, 44.4)
     _, mapping, _ = load_setup(CONFIG_ROOT / "quad_transition.yaml")
-    assert (mapping.pusher.minimum, mapping.pusher.maximum) == (1050, 1450)
+    assert (mapping.pusher.minimum, mapping.pusher.maximum) == (1050, 1851)
     check_pusher_endpoints(mapping.pusher, system)
-    with pytest.raises(ValueError, match="Pusher channel must span 1050-1450"):
+    with pytest.raises(ValueError, match="Pusher channel must span 1050-1851"):
         check_pusher_endpoints(Channel(3, minimum=1050, maximum=1940), system)
     unlimited = replace(system, output_limit=1.)
     check_pusher_endpoints(Channel(3, minimum=1050, maximum=1940), unlimited)
@@ -103,15 +103,16 @@ def test_limited_hobbywing_pusher_stays_inside_esc_and_propeller_limits():
 
 
 def test_flight_setup_and_sitl_config_carry_the_pusher_choice(tmp_path):
-    assert FlightSetup().pusher == "hobbywing"
-    data = FlightSetup(initial_point="hover20", maneuver="hold", pusher="hobbywing").config()
-    assert data["pusher"] == "hobbywing"
+    assert FlightSetup().pusher == "hobbywing190"
+    assert FlightSetup(aircraft="pt15").pusher == "hobbywing"
+    data = FlightSetup(initial_point="hover20", maneuver="hold", pusher="hobbywing190").config()
+    assert data["pusher"] == "hobbywing190"
     with pytest.raises(ValueError, match="pusher"):
         FlightSetup(pusher="kde").validate()
     path = tmp_path / "setup.yaml"
     path.write_text(yaml.safe_dump(data))
     physics, _, manifest = load_setup(path)
-    assert physics.params.pusher_system.option == "hobbywing"
+    assert physics.params.pusher_system.option == "hobbywing190"
     default = yaml.safe_load((CONFIG_ROOT / "quad_hover.yaml").read_text())
     assert "pusher" not in default
 

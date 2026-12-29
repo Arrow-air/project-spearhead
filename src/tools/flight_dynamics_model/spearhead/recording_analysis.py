@@ -55,7 +55,8 @@ from pathlib import Path
 import numpy as np
 
 # v2: DataFlash values in base units, per-log clock policy with candidate/applied lag, source-set stamps.
-INDEX_VERSION = 2
+# v3: equivalent airspeed and air density channels.
+INDEX_VERSION = 3
 # Version of what the DataFlash stage records, checked on its own so that a change there rebuilds
 # only that stage (the FDM stage is kept). An index without it predates schema 2.
 # 2: the scan reports an incomplete final record exactly (also one cut inside its header) and
@@ -108,6 +109,8 @@ FDM_CHANNELS = (
     ("Failure active", "", "FDM flag", "state", "injected failure acting on the model"),
     ("Control extrapolation", "", "FDM flag", "state", "inputs outside measured aerodynamic coverage"),
     ("Pusher over rating", "", "FDM flag", "state", "pusher current above its sustainable rating"),
+    ("EAS", "m/s", "FDM truth", "value", "equivalent airspeed at the recorded air density (empty in older recordings)"),
+    ("Air density", "kg/m³", "FDM truth", "value", "density at the aircraft (empty in older recordings)"),
 )
 FDM_NAMES = [c[0] for c in FDM_CHANNELS]
 TIME_COLUMN = len(FDM_CHANNELS)          # analysis columns, then simulation time
@@ -220,6 +223,12 @@ def _read_json(path):
         return None
 
 
+def integrity_outcome(report):
+    """The runner's timing assessment for the page: state, one line, and whether the result is unreliable."""
+    from .sitl.integrity import qualification, recorded, timing_text
+    return {"state": recorded(report)["state"], "text": timing_text(report), "qualification": qualification(report)}
+
+
 def recording_outcome(directory):
     """The recorded outcome, never inferred from flags or recomputed thresholds.
 
@@ -235,7 +244,8 @@ def recording_outcome(directory):
     if not isinstance(report, dict):
         status = "stopped" if stopped else "unavailable"
         return {"status": status, "label": "Stopped · no report" if stopped else "Report unavailable",
-                "passed": None, "checks": {}, "errors": [], "acceptance": None, "ended": ended}
+                "passed": None, "checks": {}, "errors": [], "warnings": [], "timeline": [], "acceptance": None, "ended": ended,
+                "integrity": integrity_outcome(None)}
     passed = report.get("passed")
     errors = [str(e) for e in report.get("errors") or []]
     events = _read_json(directory / "events.json")
@@ -247,22 +257,54 @@ def recording_outcome(directory):
             errors.append((match.group(2) if match else text) + (f" (recorded at {when - report['release_at_s']:.2f} s)"
                                                                  if _finite(when) and _finite(report.get("release_at_s")) else ""))
     checks = {k: v for k, v in (report.get("checks") or {}).items() if isinstance(v, bool)}
+    warnings, timeline = _flight_warnings(directory, report, events)
     if stopped:
         status, label = "stopped", "Stopped by user"
     elif report.get("test_kind") == "interactive_session" and passed is True:
         status, label = "completed", "Completed · interactive"
     elif passed is True:
-        status, label = "passed", "Passed"
+        status, label = "passed", "Passed · with warnings" if warnings else "Passed"
     elif errors:
         status, label = "failed", "Failed · " + errors[0][:140]
     elif passed is False:
         status, label = "not_passed", "Not passed"
     else:
         status, label = "incomplete", "Incomplete · no verdict"
+    integrity = integrity_outcome(report)
+    if integrity["state"] == "timing_compromised":
+        label += " · timing compromised"
     return {"status": status, "label": label, "passed": passed if isinstance(passed, bool) else None,
             "checks": checks, "errors": errors, "acceptance": report.get("acceptance"),
+            "warnings": warnings, "timeline": timeline, "integrity": integrity,
             "test_kind": report.get("test_kind"), "ended": ended,
             "release_at_s": report.get("release_at_s") if _finite(report.get("release_at_s")) else None}
+
+
+def _flight_warnings(directory, report, events):
+    """What else happened in the flight: (warnings, timeline), from the runner's flight record.
+
+    Reports from before that record get the facts their own files state, and no reconstruction.
+    """
+    record = report.get("flight_record")
+    if isinstance(record, dict):
+        timeline = [{"time_s": row["time_s"], "event": str(row["event"])} for row in record.get("timeline") or []
+                    if isinstance(row, dict) and _finite(row.get("time_s")) and row.get("event")]
+        return [str(text) for text in record.get("warnings") or []], timeline
+    warnings = []
+    release = report.get("release_at_s")
+    for event in events if isinstance(events, list) else []:
+        if isinstance(event, dict) and str(event.get("text", "")).startswith("Transition failed"):
+            when = f" at {event['time_s']-release:.1f} s" if _finite(event.get("time_s")) and _finite(release) else ""
+            warnings.append(f"Firmware message{when}: {event['text']}.")
+    failure = (_read_json(directory / "manifest.json") or {}).get("failure")
+    if isinstance(failure, dict) and failure.get("kind") and _finite(failure.get("start_s")):
+        from .sitl.flight_record import failure_label
+        warnings.append(f"Failure set for {failure['start_s']:g} s: {failure_label(failure['kind'])}. "
+                        "This older report does not relate it to the accepted interval.")
+    loss = report.get("altitude_loss_m")
+    if report.get("passed") is True and _finite(loss) and loss >= 10:
+        warnings.append(f"The aircraft went {loss:.0f} m below its starting altitude.")
+    return warnings, []
 
 
 # ---------------------------------------------------------------------------------- stage: fdm
@@ -272,7 +314,28 @@ def _recording_info(directory, outcome):
     aircraft = manifest.get("aircraft") if isinstance(manifest.get("aircraft"), dict) else {}
     config = manifest.get("config") or {}
     return {"aircraft": aircraft.get("label") or aircraft.get("id"), "scenario": config.get("scenario") or outcome.get("test_kind"),
-            "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz")}
+            "firmware": config.get("firmware"), "physics_rate_hz": config.get("physics_rate_hz"), "air": _recorded_air(manifest),
+            "wind": _recorded_wind(manifest)}
+
+
+def _recorded_wind(manifest):
+    """The set wind in words with its onset; a recording without one had the wind step in at release."""
+    wind = manifest.get("wind")
+    if not isinstance(wind, dict) or not _finite(wind.get("speed_m_s")):
+        return None
+    onset = "from the start" if wind.get("onset") == "air_start" else "stepping in at release"
+    parts = [f"{wind['speed_m_s']:g} m/s from {wind.get('from_deg', 0):g}° {onset}"] if wind["speed_m_s"] else []
+    return "Wind "+" + ".join([*parts, *(["gust"] if wind.get("gusts") else [])]) if parts or wind.get("gusts") else None
+
+
+def _recorded_air(manifest):
+    """The airfield of a recording in words, or ``None``; nothing is assumed for older recordings."""
+    record = manifest.get("atmosphere") if isinstance(manifest.get("atmosphere"), dict) else {}
+    field = record.get("airfield") if isinstance(record.get("airfield"), dict) else {}
+    elevation, temperature = record.get("elevation_m"), field.get("temperature_c")
+    if not (_finite(elevation) and _finite(temperature)):
+        return None
+    return f"{elevation:g} m AMSL, {temperature:.1f} °C".replace("-", "−")
 
 
 def recording_summary(directory):
@@ -317,6 +380,7 @@ def _truth_values(row):
     for i, value in ((28, row.get("failure_active")), (29, row.get("control_coverage_exceeded")),
                      (30, pusher.get("above_sustainable_current"))):
         out[i] = float(value) if isinstance(value, bool) else math.nan
+    out[31], out[32] = _num(row.get("equivalent_airspeed_m_s")), _num(row.get("air_density_kg_m3"))
     return out
 
 

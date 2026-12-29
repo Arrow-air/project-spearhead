@@ -10,15 +10,19 @@ import time
 
 import numpy as np
 
+from ..aircraft import PT15_PROFILES
 from ..controls import Control
 from ..dynamics import dynamics
-from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, home_altitude_matches, sitl_home, sitl_home_argument
 from .backend import CONFIG_ROOT, Session, fdm_commit, default_wall_timeout, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator_at
 from .ground_control import ModeCommands
 from .doublets import DOUBLETS, doublet_plan, doublet_delta, doublet_mode, analyse_doublet
 from .back_transition import back_transition_command, analyse_back_transition, forward_release_ready, HOVER_MODE
+from .fbwa_command import throttle_pwm
+from .flight_record import add_flight_record
+from .integrity import warn_integrity
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
 
@@ -151,6 +155,19 @@ def firmware_pitot_speed(telemetry, timestamps, observed, now, max_age_s=2.):
     return None
 
 
+def minimum_release_pitot(params, height_m):
+    """Firmware airspeed (equivalent) that shows a valid pitot before release.
+
+    The check means 20 m/s of true airspeed; every forward start is at 22 m/s or more. Setups without
+    an atmosphere keep the fixed number they were flown with (20.0 m/s EAS is 21.9 m/s TAS at their
+    1.021 kg/m^3).
+    """
+    if params.atmosphere is None:
+        return 20.
+    from ..atmosphere import equivalent_airspeed
+    return equivalent_airspeed(20., params.density_at(height_m))
+
+
 def run(args):
     from pymavlink import mavutil
     default_config = "elevator_demo.yaml" if args.scenario == "elevator" else "fixed_wing_control.yaml"
@@ -158,6 +175,9 @@ def run(args):
     if manifest["config"].get("flight_regime", "fixed_wing") != "fixed_wing":
         raise ValueError("Fixed-wing runner requires a forward-trim initial point")
     initial = physics.state.copy()
+    # Firmware settings and the trim record refer to the flight through the air, not over the ground.
+    trimmed = physics.trimmed_state.copy()
+    home = sitl_home(physics.params)
     stationary, air_start_state = startup_states(initial, args.perturb_roll, args.perturb_pitch)
     trim = Control(**manifest["trim_control"])
     firmware = verify_firmware(args.binary)
@@ -166,22 +186,22 @@ def run(args):
     interactive = getattr(args, "interactive", False)
     if interactive:
         (output / "commands").mkdir()
-    prototype = physics.params.aircraft_id == "pt15"
+    prototype = physics.params.aircraft_id in PT15_PROFILES
     back_transition = args.scenario == "back_transition"
     is_doublet = args.scenario in DOUBLETS
     plan = doublet_plan(args.scenario, trim, mapping) if is_doublet else None
     if back_transition and (not prototype or len(mapping.lift) != 4):
         raise ValueError("Forward-to-hover requires PT1.5 with four mapped lift motors")
     parameter_set = getattr(args, "forward_parameters", None) or "first_transition_2026_10_09"
-    params = (prototype_forward_parameters(mapping, initial, trim, parameter_set) if prototype else
-              flight_parameters(mapping, initial, trim))
+    params = (prototype_forward_parameters(mapping, trimmed, trim, parameter_set) if prototype else
+              flight_parameters(mapping, trimmed, trim))
     if back_transition:
         from .quad import quad_parameters
         from ..propulsion import hover_collective
         from .transition import transition_parameters
         forward_params = params
-        params = quad_parameters(hover_collective(physics.params), CONFIG_ROOT / "quad_hover_controller.json",
-                                ardupilot_density_ratio(-physics.state[2]))
+        params = quad_parameters(hover_collective(physics.params, physics.params.density_at(-physics.state[2])), CONFIG_ROOT / "quad_hover_controller.json",
+                                ardupilot_density_ratio(-physics.state[2], physics.params))
         params.update(transition_parameters(parameter_set))
         params.update({key: value for key, value in forward_params.items() if not key.startswith(
             ("RC", "FLTMODE", "ARMING", "AHRS", "EK3"))})
@@ -198,8 +218,8 @@ def run(args):
                     fdm_commit=fdm_commit())
     if prototype:
         manifest["forward_parameter_set"] = parameter_set
-        manifest["forward_trim"] = {"speed_m_s": float(np.linalg.norm(initial[3:6])),
-                                    "state": initial.tolist(), "control": manifest["trim_control"]}
+        manifest["forward_trim"] = {"speed_m_s": float(np.linalg.norm(trimmed[3:6])),
+                                    "state": trimmed.tolist(), "control": manifest["trim_control"]}
         manifest["limitations"].append("Forward trim air start with lift off; only fixed-wing mode commands available")
     if plan:
         manifest.update(test_kind="control_doublet", doublet_plan=plan)
@@ -215,7 +235,7 @@ def run(args):
     stop, failures = threading.Event(), []
     process = link = None
     events, telemetry, telemetry_times = [], {}, {}
-    version, armed_at, release_at, air_started_at = None, None, None, None
+    version = armed_at = release_at = air_started_at = ended_at = None
     airspeed_calibrated = False
     home_requested = home_confirmed = False
     arm_ack = False
@@ -235,7 +255,7 @@ def run(args):
                    round(mapping.pusher.minimum+(mapping.pusher.maximum-mapping.pusher.minimum)*trim.throttle),
                    params["SERVO4_TRIM"], *([0]*12)]
     neutral_control = mapping.control(neutral_pwm)
-    base_accel = dynamics(0, initial, physics.params, neutral_control)[9:12]
+    base_accel = dynamics(0, trimmed, physics.params, neutral_control)[9:12]
     mode = 0 if args.scenario in ("manual", "elevator") else 5
     started = time.monotonic()
 
@@ -267,7 +287,7 @@ def run(args):
         try:
             with (output / "sitl.log").open("x") as sitl_log, (output / "telemetry.jsonl").open("x") as tlog:
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1",
-                           "--home", sitl_home_argument(), "--rate", "200",
+                           "--home", sitl_home_argument(params=physics.params), "--rate", "200",
                            "--speedup", "1", "--instance", str(args.instance), "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(parameter_path), "--wipe"]
                 if args.rc_in_port is not None:
@@ -292,7 +312,8 @@ def run(args):
                         kind = msg.get_type()
                         telemetry[kind] = msg.to_dict()
                         telemetry_times[kind] = physics.time
-                        tlog.write(json.dumps({"fdm_time_s": physics.time,
+                        session.integrity.telemetry(telemetry[kind], telemetry_times[kind])
+                        tlog.write(json.dumps({"fdm_time_s": telemetry_times[kind],
                                                **telemetry_record(msg.to_dict())}) + "\n")
                         if kind == "HEARTBEAT":
                             link.target_system, link.target_component = msg.get_srcSystem(), msg.get_srcComponent()
@@ -325,7 +346,7 @@ def run(args):
                             if msg.flags & 63 != 63 or msg.flags & (1024 | 32768):
                                 raise RuntimeError("EKF lost navigation validity during flight")
                         elif kind == "HOME_POSITION" and home_requested:
-                            home_confirmed = abs(msg.altitude-SITL_HOME[2]*1000) < 10
+                            home_confirmed = home_altitude_matches(msg.altitude, physics.params)
                         elif kind == "COMMAND_ACK" and msg.command == 400:
                             arm_ack = msg.result == 0
                             event("arm_ack", result=msg.result)
@@ -336,6 +357,10 @@ def run(args):
                     if "HEARTBEAT" not in telemetry:
                         continue
                     now = physics.time
+                    notice = session.integrity.notice(release_at, loop_rate_hz=params.get("SCHED_LOOP_RATE"))
+                    if notice:
+                        warn_integrity(output, now, notice)
+                        event("simulation_integrity", text=notice)
                     if interactive:
                         mode_commands.update(link, None if msg is None else msg.to_dict(),
                                              ready=release_at is not None)
@@ -349,9 +374,9 @@ def run(args):
                         raise RuntimeError("Stationary pitot calibration not confirmed")
                     if now > 22 and not home_requested:
                         link.mav.command_long_send(link.target_system, link.target_component, 179, 0,
-                                                  0, 0, 0, 0, SITL_HOME[0], SITL_HOME[1], SITL_HOME[2])
+                                                  0, 0, 0, 0, *home)
                         home_requested = True
-                        event("ground_home_requested", altitude_m=SITL_HOME[2])
+                        event("ground_home_requested", altitude_m=home[2])
                     # Keep controllers reset in MANUAL during artificial hold;
                     # holding a nonzero FBWA error for 25 s would wind up I.
                     desired_mode = bootstrap_mode(args.scenario, armed_at, now)
@@ -366,10 +391,10 @@ def run(args):
                         last_mode = now
                     rc = [1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500]
                     if armed_at is not None:
-                        rc[2] = round(1000+1000*trim.throttle)
+                        rc[2] = round(throttle_pwm(params, trim.throttle))
                         if back_transition:
                             _, rc[2] = back_transition_command(0 if release_at is None else now-release_at,
-                                                               telemetry["HEARTBEAT"]["custom_mode"], trim.throttle)
+                                                               telemetry["HEARTBEAT"]["custom_mode"], trim.throttle, params)
                             if release_at is None and telemetry["HEARTBEAT"]["custom_mode"] == 17:
                                 from .quad import quad_throttle_pwm
                                 rc[2] = quad_throttle_pwm(17, params["Q_M_THST_HOVER"])
@@ -383,7 +408,7 @@ def run(args):
                                 key = f"{channel+1}:{sign:+d}"
                                 if stage_time-phase > .6 and key not in signs:
                                     actual = mapping.control(session.last_frame.pwm)
-                                    acceleration = dynamics(0, initial, physics.params, actual)[9:12] - base_accel
+                                    acceleration = dynamics(0, trimmed, physics.params, actual)[9:12] - base_accel
                                     axis = {0: 0, 1: 1, 3: 2}[channel]
                                     signs[key] = {"passed": bool(acceleration[axis]*sign > 0),
                                                   "rc_channel": channel+1, "rc_delta_us": sign*20,
@@ -406,7 +431,7 @@ def run(args):
                             raise RuntimeError("Arming ACK not confirmed before release")
                         pitot_speed = (firmware_pitot_speed(telemetry, telemetry_times, observed, now) if prototype else
                                        telemetry.get("AIRSPEED", {}).get("airspeed"))
-                        if air_started_at is None or pitot_speed is None or pitot_speed < 20:
+                        if air_started_at is None or pitot_speed is None or pitot_speed < minimum_release_pitot(physics.params, -initial[2]):
                             raise RuntimeError("Pitot airspeed invalid before release")
                         if args.scenario == "manual" and (len(signs) != 6 or not all(r["passed"] for r in signs.values())):
                             raise RuntimeError("Manual surface direction check failed")
@@ -443,6 +468,7 @@ def run(args):
                                                                    params[f"SERVO{channel.number}_TRIM"], delta)
                     if now-last_rc >= .05:
                         link.mav.rc_channels_override_send(link.target_system, link.target_component, *rc)
+                        session.integrity.command(physics.time)
                         if tuple(rc) != last_rc_values:
                             event("pilot_command", rc_pwm=rc.copy())
                             last_rc_values = tuple(rc)
@@ -451,9 +477,10 @@ def run(args):
                         x = physics.state.copy()
                         if abs(np.rad2deg(x[6])) > (60 if interactive or back_transition else 20) or abs(np.rad2deg(x[7])) > (60 if back_transition else 45 if interactive else 15):
                             raise RuntimeError("Diagnostic attitude envelope exceeded")
-                        if back_transition and (not 5 < -x[2] < 120 or np.linalg.norm(x[3:6]) > 30):
-                            raise RuntimeError("Forward-to-hover diagnostic altitude/speed envelope exceeded")
+                        if back_transition and (not 5 < -x[2] < 120 or physics.true_airspeed() > 30):
+                            raise RuntimeError("Forward-to-hover diagnostic altitude/airspeed envelope exceeded")
                         if now-release_at >= args.duration:
+                            ended_at = now
                             break
                 else:
                     raise TimeoutError("Flight wall-clock deadline exceeded")
@@ -486,12 +513,14 @@ def run(args):
                           ground_home_confirmed=home_confirmed)
             event("failed", error=repr(exc))
         finally:
+            ended_at = physics.time if ended_at is None else ended_at   # stopped or failed: the flight ends here
             stop.set()
             report["firmware_shutdown"] = stop_firmware(process)
             worker.join(timeout=2)
             if link is not None:
                 link.close()
             report["wall_s"] = time.monotonic()-started
+            report["integrity"] = session.integrity.assess(release_at, ended_at, loop_rate_hz=params.get("SCHED_LOOP_RATE"))
             report["simulated_s"] = physics.time
             if is_doublet or back_transition:
                 analysis = (analyse_doublet(output / "truth.jsonl", initial, plan, args.duration, release_at) if is_doublet else
@@ -500,6 +529,9 @@ def run(args):
                 report.update(analysis)
                 if report.get("error") or failures:
                     report["passed"] = False
+            if back_transition or physics.failure is not None:
+                add_flight_record(report, output, release_at, events=events, failure=manifest["failure"],
+                                  required_s=10. if back_transition else None)
             (output / "events.json").write_text(json.dumps(events, indent=2) + "\n")
             (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
             print(json.dumps(report, indent=2), flush=True)

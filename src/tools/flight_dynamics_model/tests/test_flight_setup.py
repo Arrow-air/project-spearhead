@@ -26,10 +26,10 @@ def test_prototype_forward_start_solves_actual_trim_with_requested_actuators(tmp
     residual = dynamics(0, physics.state, physics.params, trim)
     np.testing.assert_allclose(residual[[2, 3, 4, 5, 9, 10, 11]], 0, atol=1e-6)
     assert np.linalg.norm(physics.state[3:6]) == pytest.approx(speed)
-    assert physics.params.mass == 22 and mapping.lift == ()
+    assert physics.params.mass == 24 and mapping.lift == ()
     assert physics.params.control_surface_limits_deg == (30, 30, 30)
-    # AMPX factory range 1050-1940 us with the 45 % output limit at 1450 us.
-    assert (mapping.pusher.minimum, mapping.pusher.maximum) == (1050, 1450)
+    # AMPX factory range 1050-1940 us with the 90 % simulation envelope at 1851 us.
+    assert (mapping.pusher.minimum, mapping.pusher.maximum) == (1050, 1851)
     params = prototype_forward_parameters(mapping, physics.state, trim)
     baseline = transition_parameters("first_transition_2026_10_09")
     for key in baseline:
@@ -62,10 +62,11 @@ def test_forward_and_hover_maneuvers_are_separate_and_old_hover_recording_surviv
 
 
 @pytest.mark.parametrize("setup,aircraft,speed,altitude,scenario", [
-    (FlightSetup(), "pt15", 0, 20, "quad_interactive"),
-    (FlightSetup(initial_point="custom_hover", altitude_m=32, duration_s=30, maneuver="hold"), "pt15", 0, 32, "quad_hover"),
+    (FlightSetup(), "pt15_190kv", 0, 20, "quad_interactive"),
+    (FlightSetup(initial_point="custom_hover", altitude_m=32, duration_s=30, maneuver="hold"), "pt15_190kv", 0, 32, "quad_hover"),
     (FlightSetup("pt15", "trim26", "hold", 60, 120, 26), "pt15", 26, 120, "fbwa"),
     (FlightSetup("pt15", "custom_trim", "roll_doublet", 45, 100, 25), "pt15", 25, 100, "roll_doublet"),
+    (FlightSetup("pt15_190kv", "custom_trim", "roll_doublet", 45, 100, 25), "pt15_190kv", 25, 100, "roll_doublet"),
 ])
 def test_selection_becomes_authoritative_runner_configuration(setup, aircraft, speed, altitude, scenario):
     config = setup.config()
@@ -101,7 +102,7 @@ def test_custom_hover_reaches_physics_and_manifest(tmp_path):
     path.write_text(yaml.safe_dump(config))
     physics, _, manifest = load_setup(path)
     assert physics.state[2] == -32
-    assert physics.params.mass == 22
+    assert physics.params.mass == 24
     assert manifest["config"]["altitude_m"] == 32
 
 
@@ -258,7 +259,7 @@ def test_wind_gust_and_failure_reach_the_runner_configuration(tmp_path):
     setup = FlightSetup(initial_point="hover20", maneuver="hold", wind_speed_m_s=6, wind_from_deg=270,
                         gust_m_s=3, failure="lift_fr_out", failure_time_s=30)
     config = setup.config()
-    assert config["wind"] == {"speed_m_s": 6., "from_deg": 270., "gusts": [
+    assert config["wind"] == {"speed_m_s": 6., "from_deg": 270., "onset": "release", "gusts": [
         {"start_s": 20., "duration_s": 3., "speed_m_s": 3., "from_deg": 270.}]}
     assert config["failure"] == {"kind": "lift_fr_out", "start_s": 30.}
     path = tmp_path / "conditions.yaml"; path.write_text(yaml.safe_dump(config))
@@ -286,7 +287,7 @@ def test_recordings_with_old_geometry_are_labelled(tmp_path):
     new = tmp_path / "new"; new.mkdir()
     old = tmp_path / "old"; old.mkdir()
     rectangle = [[.55, .55, .15], [-.85, .55, .15], [-.85, -.55, .15], [.55, -.55, .15]]
-    for name in ("pt15", "pt1_as_built"):   # the geometry the bundled profiles fly today
+    for name in ("pt15_190kv", "pt1_as_built"):   # the geometry the bundled profiles fly today
         summary = json.loads(json.dumps(aircraft_summary(load_aircraft_config(name))))
         (new / "manifest.json").write_text(json.dumps({"aircraft": summary}))
         assert recording_label("new", new) == "new"
@@ -313,4 +314,4 @@ def test_hover_hold_stops_20_m_above_its_start():
 def test_aircraft_selector_states_the_profile_mass():
     from spearhead.aircraft import load_aircraft_config
     from spearhead.gui.flight_setup import AIRCRAFT
-    assert AIRCRAFT == {"pt15": f"PT1.5 · {load_aircraft_config('pt15').mass:g} kg"}
+    assert AIRCRAFT == {"pt15_190kv": f"PT1.5 · {load_aircraft_config('pt15_190kv').mass:g} kg"}

@@ -58,8 +58,8 @@ def test_back_transition_arms_normally_in_q_mode_then_releases_fw_and_retains_th
     assert bootstrap_mode("back_transition", None, 25) == 17
     assert bootstrap_mode("back_transition", 25, 27.9) == 17
     assert bootstrap_mode("back_transition", 25, 28) == 5
-    assert back_transition_command(9, 5, .88) == (5, 1887)
-    assert back_transition_command(10, 5, .88) == (19, 1887)
+    assert back_transition_command(9, 5, .88) == (5, 1880)
+    assert back_transition_command(10, 5, .88) == (19, 1880)
     assert back_transition_command(10, 19, .88) == (19, 1500)
     params = {"Q_M_PWM_MIN": 1100, "Q_M_PWM_MAX": 1940, "Q_M_SPIN_ARM": .1}
     pwm = [1500, 1637, 1833, 1505]+[1184]*4
@@ -67,6 +67,20 @@ def test_back_transition_arms_normally_in_q_mode_then_releases_fw_and_retains_th
     assert not forward_release_ready(pwm, MAPPING, params, .88, False)
     assert not forward_release_ready(pwm[:4]+[1700]*4, MAPPING, params, .88, True)
     assert not forward_release_ready([1500, 1637, 1050, 1505]+[1184]*4, MAPPING, params, .88, True)
+
+
+def test_the_forward_leg_uses_the_same_throttle_stick_as_every_fbwa_flight():
+    """FBWA reads RC3 without its dead zone; the hover stick of the Q modes keeps it."""
+    from spearhead.sitl.fbwa_command import throttle_pwm
+    from spearhead.sitl.quad import quad_throttle_pwm
+    for share in (.55, .6, .72, .9):
+        rc3 = back_transition_command(5, 5, share)[1]
+        assert rc3 == round(throttle_pwm({}, share)) == round(1000+1000*share)
+        # At release the pusher may differ from the trim by 0.02. The earlier stick used 0.018 of it at a
+        # trim of 0.7 and exceeded it below 0.667.
+        assert abs((rc3-1000)/1000-share) <= .0005
+    assert back_transition_command(5, 5, .5, {"RC3_MIN": 1100, "RC3_MAX": 1900})[1] == 1500
+    assert quad_throttle_pwm(17, .5) == 1530
 
 
 def telemetry(path, mode_at, duration=60):

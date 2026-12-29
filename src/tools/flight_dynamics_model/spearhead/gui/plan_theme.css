@@ -60,6 +60,10 @@
 .fd-plan-stepper input::-webkit-inner-spin-button { appearance: none; }
 .fd-plan-step.q-btn { font-size: 20px; min-width: 40px; min-height: 32px; color: #dce7f2; }
 .fd-plan-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; width: 100%; }
+.fd-plan-derived { display: flex; align-items: center; height: 37px; color: #eef4fc; font-size: 14px; }
+.fd-plan-air { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; gap: 4px 10px; margin: 12px 0 0; }
+.fd-plan-air dt { color: #afbece; font-size: 11.5px; }
+.fd-plan-air dd { margin: 2px 0 0; color: #eef4fc; font-size: 13px; font-weight: 550; white-space: nowrap; }
 .fd-plan-gust-note { align-self: end; padding-bottom: 6px; }
 .fd-plan-switch .q-toggle__inner { color: #ff8a7e; }
 
@@ -153,7 +157,7 @@
   .fd-plan-group { padding: 11px 0; }
   .fd-plan-label { margin: 7px 0 4px; }
   .fd-plan-value { margin-top: 8px; }
-  .fd-plan-field.q-field--dense .q-field__control, .fd-plan-field.q-field--dense .q-field__marginal, .fd-plan-stepper { height: 33px; min-height: 33px; }
+  .fd-plan-field.q-field--dense .q-field__control, .fd-plan-field.q-field--dense .q-field__marginal, .fd-plan-stepper, .fd-plan-derived { height: 33px; min-height: 33px; }
   .fd-plan-seq { padding: 12px 4%; }
   .fd-plan-bar { min-height: 56px; }
   .fd-plan-top { min-height: 44px; }

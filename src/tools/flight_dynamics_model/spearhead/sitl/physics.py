@@ -9,7 +9,7 @@ from ..dynamics import dynamics
 from ..force_moment import compute_force_moment_breakdown, force_moment_totals
 from ..propulsion import LiftLoads
 from ..rotations import euler_body_to_ned
-from . import SITL_HOME, ardupilot_isa_density
+from . import ardupilot_isa_density, sitl_home
 
 
 def common_control_alpha_bounds(params):
@@ -101,8 +101,25 @@ def ardupilot_pitot_airspeed(x, params, wind_ned=None):
         pitot = 0.
     elif pitot_aoa > max_pitot_aoa:
         pitot *= math.cos((pitot_aoa - max_pitot_aoa)*(math.pi/2)/(math.radians(90) - max_pitot_aoa))
-    altitude_amsl = SITL_HOME[2] - float(x[2])
-    return pitot*math.sqrt(params.rho/ardupilot_isa_density(altitude_amsl))
+    height = -float(x[2])
+    altitude_amsl = sitl_home(params)[2] + height
+    return pitot*math.sqrt(params.density_at(height)/ardupilot_isa_density(altitude_amsl))
+
+
+def air_relative_velocity(x, wind_ned):
+    """Body-axis velocity through the air, from the inertial body velocity and the NED wind."""
+    return x[3:6] - euler_body_to_ned(*x[6:9]).T @ np.asarray(wind_ned, dtype=float)
+
+
+def inertial_state(trimmed, wind_ned):
+    """``trimmed`` (its velocity is air-relative) as an inertial state in a steady wind.
+
+    Ground velocity = velocity through the air + wind, in body axes. Attitude, and with it the
+    heading, is unchanged: the aircraft drifts with the wind, and no crab angle is added.
+    """
+    x = np.array(trimmed, dtype=float)
+    x[3:6] += euler_body_to_ned(*x[6:9]).T @ np.asarray(wind_ned, dtype=float)
+    return x
 
 
 class Physics:
@@ -115,15 +132,28 @@ class Physics:
         self.time, self.hold, self.max_step = 0., hold, max_step
         self.ground = ground
         self.battery = battery
-        # Wind starts at release so the stationary pitot calibration sees still air.
+        # The stationary pitot calibration sees still air; WindField.onset says when the wind begins.
         self.wind = None if wind is None or wind.calm else wind
+        self.airborne = False   # set by the air start, while the aircraft is still held
         self.release_time = None
         self._last_lift = None
 
+    def begin_air_start(self, state):
+        """Place the held aircraft in its airborne initial state, after the pitot calibration."""
+        self.state = state
+        self.airborne = True
+
     def wind_ned(self, t):
-        if self.wind is None or self.release_time is None:
+        if self.wind is None:
             return None
-        return self.wind.ned(t - self.release_time)
+        if self.release_time is not None:
+            return self.wind.ned(t - self.release_time)
+        return self.wind.steady() if self.airborne and self.wind.onset == "air_start" else None
+
+    def true_airspeed(self):
+        """Air-relative speed of the current state."""
+        wind = self.wind_ned(self.time)
+        return float(np.linalg.norm(self.state[3:6] if wind is None else air_relative_velocity(self.state, wind)))
 
     def derivative(self, t, x, control, lift_loads=None):
         result = dynamics(t, x, self.params, control, wind_ned=self.wind_ned(t), lift_loads=lift_loads)
@@ -136,17 +166,21 @@ class Physics:
     def _frame_lift_loads(self, control):
         """LiftLoads for this frame, or the previous frame's if its inputs were bit-identical.
 
-        Lift loads are a pure function of the lift commands and the parameters, so equal
-        inputs give the same result; in forward flight the commands stay at zero for
-        thousands of frames. The key holds the exact bits (float.hex keeps -0.0 apart from
-        0.0) and the parameter object itself; the cache belongs to this flight only.
+        Lift loads are a pure function of the lift commands, the parameters and the air
+        density, so equal inputs give the same result. The key holds the exact bits
+        (float.hex keeps -0.0 apart from 0.0) and the parameter object itself; the cache
+        belongs to this flight only. Stopped lift motors give no load in any air, so forward
+        flight reuses one result for thousands of frames although the density varies.
         """
         motors = control.lift_motor_throttles
-        key = (float(control.lift_throttle).hex(), None if motors is None else tuple(float(v).hex() for v in motors))
+        rho = self.params.density_at(-float(self.state[2]))
+        running = control.lift_throttle != 0 or any(motors or ())
+        key = (float(control.lift_throttle).hex(), None if motors is None else tuple(float(v).hex() for v in motors),
+               rho.hex() if running else None)
         last = self._last_lift
         if last is not None and last[0] is self.params and last[1] == key:
             return last[2]
-        loads = LiftLoads.evaluate(control, self.params)
+        loads = LiftLoads.evaluate(control, self.params, rho)
         self._last_lift = (self.params, key, loads)
         return loads
 

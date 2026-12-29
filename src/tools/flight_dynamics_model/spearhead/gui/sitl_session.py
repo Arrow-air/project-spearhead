@@ -15,7 +15,8 @@ import uuid
 
 import yaml
 
-from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE
+from ..aircraft import DEFAULT_AIRCRAFT, PT15_PROFILES
+from ..sitl import FIRMWARE_BINARY, RECORDING_FIRMWARE, integrity
 from ..sitl.backend import CONFIG_ROOT, verify_firmware
 from ..sitl.ground_control import MODE_NAMES, session_modes
 from ..sitl.lifecycle import SIMULATION_ENDED
@@ -83,9 +84,11 @@ class RunObserver:
         self.truth_tail = JsonlTail(self.directory / "truth.jsonl")
         self.telemetry_tail = JsonlTail(self.directory / "telemetry.jsonl")
         self.control_tail = JsonlTail(self.directory / "control-events.jsonl")
+        self.integrity_tail = JsonlTail(self.directory / integrity.EVENTS)
         self.notifications = deque(maxlen=200)
         self.status_texts = StatusTexts(self.notifications)
         self.last_command = None
+        self.timing_compromised = False
         self.last_heartbeat_wall = None
         self.history = deque(maxlen=history_limit)
         self.estimates = deque(maxlen=history_limit)
@@ -136,6 +139,8 @@ class RunObserver:
                         saved["transition_parameters"] = (self.manifest or {}).get("transition_plan", {}).get("parameter_set", "first_transition_2026_10_09")
                     if saved.get("initial_point") == "hover30":
                         saved["initial_point"] = "custom_hover"
+                    if saved.get("aircraft") == DEFAULT_AIRCRAFT and "atmosphere" not in saved:
+                        raise ValueError("Recorded without an atmosphere")   # never filled with today's default
                     self.flight_setup = FlightSetup(**saved).validate().as_dict()
             except (OSError, TypeError, ValueError):
                 pass  # Optional labels must not prevent observing/stopping a run.
@@ -185,6 +190,10 @@ class RunObserver:
                                        "severity": 4 if row["status"] in ("rejected", "timeout") else 6,
                                        "level": "Warning" if row["status"] in ("rejected", "timeout") else "Info",
                                        "text": row["text"]})
+        for row in self.integrity_tail.read():
+            self.timing_compromised = True
+            self.notifications.append({"time_s": row["time_s"], "source": "Flight Deck", "severity": 4,
+                                       "level": "Warning", "text": row["text"]})
         report = self.directory / "report.json"
         if report.exists():
             try:
@@ -235,6 +244,7 @@ class RunObserver:
                          "notifications": sorted(self.notifications, key=lambda r: r["time_s"]),
                          "flight_setup": self.flight_setup,
                          "command": self.last_command,
+                         "timing_compromised": self.timing_compromised or integrity.qualification(self.report) is not None,
                          "health": firmware_health({} if stale_mavlink else self.messages, t, live=active),
                          "ekf_flags": ekf.get("flags"), "error": error, "rows_seen": self.rows_seen,
                          # Planned end reached; age_s is the wall time since this page's server saw it.
@@ -277,14 +287,14 @@ class SITLManager:
     def start_configured(self, setup):
         if not isinstance(setup, FlightSetup):
             raise ValueError("Choose a valid flight setup")
-        setup.validate()
+        setup.validate_for_launch()
         return self.start(setup.scenario, setup=setup)
 
     def start(self, scenario, *, setup=None):
         if scenario not in SCENARIOS:
             raise ValueError("Choose a supported SITL scenario")
         if setup is not None:
-            setup.validate()
+            setup.validate_for_launch()
             if scenario != setup.scenario:
                 raise ValueError("Flight setup and runner scenario must agree")
         if os.name != "posix":
@@ -324,7 +334,7 @@ class SITLManager:
                 config_path = self.root / (directory.name+".setup.yaml")
                 config_path.write_text(yaml.safe_dump(setup.config(), sort_keys=False))
                 command += ["--config", str(config_path)]
-                if setup.aircraft == "pt15" and setup.is_forward:
+                if setup.aircraft in PT15_PROFILES and setup.is_forward:
                     command += ["--forward-parameters", setup.transition_parameters]
                 if "--duration" in command:
                     command[command.index("--duration")+1] = str(setup.duration_s)
@@ -626,5 +636,7 @@ def recording_label(run_id, directory):
         return run_id + " · aircraft not recorded"
     if aircraft.get("id") == "reference_design":
         return run_id + " · reference design"
+    if aircraft.get("id") in PT15_PROFILES and aircraft["id"] != DEFAULT_AIRCRAFT:
+        run_id += " · earlier aircraft"
     geometry = lift_geometry(aircraft.get("lift_positions_body_m"))
     return run_id + {"current": "", "legacy": " · legacy geometry (before 14 Oct)"}.get(geometry, " · lift geometry not confirmed")

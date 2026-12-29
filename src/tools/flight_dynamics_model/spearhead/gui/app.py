@@ -51,7 +51,7 @@ from .plotting import (
 )
 from .state import APP_STATE
 from ..config import ControlInputCommand, SimulationConfig
-from ..aircraft import aircraft_options, aerodynamic_options, load_aircraft_config
+from ..aircraft import DEFAULT_AIRCRAFT, aircraft_options, aerodynamic_options, load_aircraft_config
 
 
 FDM_ROOT = Path(__file__).resolve().parents[2]
@@ -1127,7 +1127,13 @@ def _register_flight_deck_page(ui) -> None:
                 render(force_plot=True)
 
         def select_aircraft() -> None:
-            options = scenario_options_for_aircraft(str(aircraft_select.value), str(aerodynamics_select.value))
+            try:
+                options = scenario_options_for_aircraft(str(aircraft_select.value), str(aerodynamics_select.value))
+            except ValueError as exc:   # e.g. tail increments that belong to another database
+                session.status, session.message = ERROR, f"Unsupported combination: {exc}"
+                ui.notify(session.message, type="negative")
+                render(force_plot=True)
+                return
             selected = scenario_select.value if scenario_select.value in options else next(iter(options), None)
             scenario_select.set_options(list(options), value=selected)
             load_scenario()
@@ -1707,7 +1713,7 @@ def _register_cg_sweep_page(ui) -> None:
                 with ui.row().classes("items-end gap-3"):
                     cg_x_input = ui.input("CG x values [mm, forward positive]", value="-70, -60, -50, -40, -30, -20, -10, 0").classes("min-w-96")
                     cg_z_input = ui.number("CG z [mm, down positive]", value=65, step=5).classes("w-48")
-                    pusher_input = ui.select(pusher_options("pt15"), value=selected_pusher_option("pt15"), label="Pusher motor").classes("min-w-64")
+                    pusher_input = ui.select(pusher_options(), value=selected_pusher_option(), label="Pusher motor").classes("min-w-64")
                     run_button = ui.button("Compute", on_click=lambda: compute()).props("color=primary")
                 status = ui.label("").classes("text-slate-600")
                 columns = [{"name": "x", "label": "CG x (mm)", "field": "x"},
@@ -1733,7 +1739,7 @@ def _register_cg_sweep_page(ui) -> None:
                 try:
                     for i, x in enumerate(xs, 1):
                         status.text = f"Computing {i}/{len(xs)} (trims can take several seconds)…"
-                        card = await run.cpu_bound(cg_card, "pt15", x, z, 30., pusher_input.value)
+                        card = await run.cpu_bound(cg_card, DEFAULT_AIRCRAFT, x, z, 30., pusher_input.value)
                         cruise = card["trims"].get(22.)
                         row = {"x": f"{1000*x:+.1f}",
                                "sm": "no trim" if card["static_margin_22"] is None else f"{100*card['static_margin_22']:+.1f}",

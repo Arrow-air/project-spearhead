@@ -1,11 +1,13 @@
 """Aircraft, geometry, and aerodynamic reference parameters."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 
 from .aircraft import BatterySpec, LiftSystem, PusherSystem
+from .atmosphere import Atmosphere
+from .tail_incidence import TailIncrement
 
 
 def default_aero_database_path() -> Path:
@@ -111,6 +113,10 @@ class AircraftParams:
     # True when the aircraft profile sets rho; selecting an AeroDB then keeps it.
     # Otherwise the flight density follows the AeroDB reference density.
     rho_from_profile: bool = False
+    # Air over the airfield. The body state's height above the ground then sets the density
+    # (``density_at``) and ``rho`` is the density at the airfield. None: ``rho`` everywhere, as in
+    # profiles and recordings from before the atmosphere model.
+    atmosphere: Atmosphere | None = None
     mass: float = 25.0
     inertia: np.ndarray = field(default_factory=lambda: np.diag([2.5, 4.0, 5.0]))
     Sref: float = 1.805
@@ -142,3 +148,18 @@ class AircraftParams:
     control_deflection_policy: str = "hold"
     # Elevator, aileron, rudder; provisional mechanical limits for extrapolation.
     control_surface_limits_deg: tuple[float, float, float] = (5., 5., 5.)
+    # Optional tail-incidence increments at the AeroDB origin (tail_incidence.TailIncrement).
+    tail_increment: TailIncrement | None = None
+    # Independent constant supply for offline pusher studies. No pack sag model.
+    pusher_voltage_v: float | None = None
+    # Optional per-rotor terminal voltages, in the same order as lift commands.
+    lift_voltages_v: tuple[float, ...] | None = None
+
+    def density_at(self, height_m: float) -> float:
+        """Air density at a height above the airfield, kg/m^3."""
+        return self.rho if self.atmosphere is None else self.atmosphere.density(height_m)
+
+
+def with_atmosphere(params: AircraftParams, atmosphere: Atmosphere) -> AircraftParams:
+    """The same aircraft in this air. The AeroDB reference density does not change."""
+    return replace(params, atmosphere=atmosphere, rho=atmosphere.density(0.), rho_from_profile=True)

@@ -69,12 +69,15 @@ def load_scenario(path: str | Path, params: AircraftParams | None = None, *, aer
     control = data.get("control")
     if control is not None:
         control = dict(control)
+        # Balanced in the air at the scenario's height (all profiles without an atmosphere: one density).
+        state = data.get("initial_state")
+        rho = params.density_at(0. if state is None else -float(state[2]))
         if control.get("lift_throttle") == "balanced_hover":
-            balanced = hover_trim_control(params)
+            balanced = hover_trim_control(params, rho)
             control["lift_throttle"] = balanced.lift_throttle
             control["lift_motor_throttles"] = balanced.lift_motor_throttles
         elif control.get("lift_throttle") == "hover":
-            control["lift_throttle"] = hover_collective(params)
+            control["lift_throttle"] = hover_collective(params, rho)
         control = as_control({"de": 0.0, "da": 0.0, "dr": 0.0, "throttle": 0.0, **control})
     return SimulationConfig(
         name=str(data.get("name", scenario_path.stem)),

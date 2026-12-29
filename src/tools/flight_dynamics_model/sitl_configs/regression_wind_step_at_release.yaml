@@ -1,0 +1,41 @@
+# Regression scenario: still-air trim, then the full steady wind in one step at release.
+# A wind step on an aircraft in flight, not a steady-wind flight; its attitude error is the response to the step.
+# This was how every forward start with wind began before the ambient start (onset: air_start).
+# Run: python -m spearhead.sitl.flight fbwa --config sitl_configs/regression_wind_step_at_release.yaml ...
+firmware: Plane-4.7.3
+aircraft: pt15_190kv
+aerodynamics: tail_update_2026_10_07
+flight_regime: fixed_wing
+cg_body_xyz_m:
+- -0.04
+- 0.0
+- 0.065
+speed_m_s: 22.0
+altitude_m: 100.0
+max_step_s: 0.0025
+physics_rate_hz: 200
+control_deflection_policy: linear
+channels:
+  aileron:
+    number: 1
+    travel_deg: 30
+  elevator:
+    number: 2
+    reverse: true
+    travel_deg: 30
+  pusher:
+    number: 3
+    minimum: 1050
+    maximum: 1851
+  rudder:
+    number: 4
+    travel_deg: 30
+wind:
+  speed_m_s: 5.0
+  from_deg: 90.0
+  gusts: []
+  onset: release
+atmosphere:
+  elevation_m: 1125.0
+  temperature_c: isa
+pusher: hobbywing190

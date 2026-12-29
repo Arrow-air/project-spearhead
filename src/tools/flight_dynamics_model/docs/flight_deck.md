@@ -5,7 +5,8 @@ the firmware and the FDM, shows the flight live and keeps the recording. Install
 with the [setup guide](setup_guide.md); how the firmware connection works is in
 [SITL integration](sitl_integration.md).
 
-The Flight Deck flies **PT1.5** (`pt15`, 22 kg) only. The 25 kg reference design stays available
+The Flight Deck flies **PT1.5** (`pt15_190kv`, estimated 24 kg) only. Recordings of the earlier
+22 kg profile open with the aircraft they flew and are marked "earlier aircraft". The 25 kg reference design stays available
 in Model Lab and on the command line. Results are simulations of a provisional model, not
 flight clearance.
 
@@ -31,12 +32,12 @@ approved Plan design (`Spearhead-Plan-Fly.html`) and edits the same `FlightSetup
 button submits; the backend validates it again when the flight starts.
 
 - **Left: the aircraft as simulated.** Mass, nominal pack voltage, lift and pusher hardware and
-  the pusher output limit come from the selected aircraft profile. The model applies one nominal
-  pack voltage to both the lift curve and the pusher estimate; the PT1.5 build has a separate
-  pusher battery, which the model does not represent separately. **Mass properties** lists the
+  the pusher output limit come from the selected aircraft profile. The mass is an estimate. The tail
+  incidence is the one set on the aircraft. Lift and pusher have separate 12S packs at nominal
+  voltage. **Mass properties** lists the
   CG cases with their x position and approximate static margin; the scale places the cases from
   aft to forward and is not a ranking. **Model details** gives the full CG, ESCs, limits,
-  inertia, AeroDB version, the CG summary computed for the selected CG and pusher, and how the
+  inertia, AeroDB version, Reynolds number, the CG summary computed for the selected CG, pusher and atmosphere, and how the
   3D model's hardware compares with the simulated hardware.
 - **Centre: the aircraft.** The Fly 3D view in a stationary planning state: no spinning rotors,
   no flight data, the same camera controls. Motor labels (M1 front right, M2 rear left, M3 front
@@ -50,7 +51,9 @@ button submits; the backend validates it again when the flight starts.
   requested modes are requests, and ground takeoff and landing are event-driven. Gust and failure
   markers sit on the same clock.
 - **Right: the flight.** Start position, test, duration (−/+ in 5 s steps within the test's
-  minimum and 600 s), starting conditions and forward parameters, wind, gust (fixed at 20 s for
+  minimum and 600 s), initial true airspeed and forward parameters, then the environment: atmosphere
+  preset, airfield elevation (m AMSL), air temperature, initial height (m AGL) and the resulting
+  altitude, density, density altitude and pressure; wind and gust (fixed at 20 s for
   3 s, added to the steady wind; a gust after the end of the flight is reported, not moved) and
   failure injection. Failures that the setup does not allow are listed with the reason; changing
   the setup so that a chosen failure no longer applies removes it and says so.
@@ -65,9 +68,9 @@ read-only with **Leave queue** and opens Fly when that flight starts. While a fl
 queued, Plan shows its configuration read-only. After a flight, Plan shows that flight's setup as
 an editable draft; **Fly again** in the flight line repeats it.
 
-**Saved plans** (`spearhead-flight-plan`, `format_version` 1) hold `setup` (exactly the
+**Saved plans** (`spearhead-flight-plan`, `format_version` 2, which adds the atmosphere) hold `setup` (exactly the
 `FlightSetup` fields; `FlightSetup(**setup)` rebuilds it), `described` (scenario, CG body xyz,
-forward parameters, duration limits, time and wind conventions, gust timing) and `model`
+forward parameters, duration limits, time, height, speed and wind conventions, the atmosphere with its derived values, gust timing) and `model`
 (aircraft id and label, AeroDB and geometry versions, pusher option, firmware). They contain no
 server paths, visitor identifiers or runtime state. The Flight Deck does not import plans.
 
@@ -88,7 +91,9 @@ server paths, visitor identifiers or runtime state. The Flight Deck does not imp
   0.75 s, pusher up to ±10 points for 2 s (limited symmetrically by the trim headroom). Input in
   MANUAL, recovery in FBWA; at least 45 s.
 - **Hover → forward:** 10 s hover, FBWA request, then a 5 s pusher ramp that starts at confirmed
-  FBWA; at least 60 s. Losing FBWA returns the pusher to neutral.
+  FBWA. After the firmware's handover the script moves to the 24 m/s trim throttle in 5 s, open loop: no
+  height or speed is held, so a slow climb or descent remains. At least 60 s. Losing FBWA returns the
+  pusher to neutral.
 - **Forward → hover:** settle 10 s at the forward trim, then QLOITER braking and position hold;
   at least 60 s.
 - **Takeoff → hover → land:** an AUTO mission (VTOL takeoff, VTOL-mode hold, timed loiter, VTOL
@@ -105,23 +110,31 @@ aerodynamic data stay visible in the result even when the checks pass.
 
 ## Starting conditions
 
-**Pusher motor.** HOBBYWING PLATINUM 5230SL 380KV with a MAD AMPX 80A and the APC 20×12, output
-limited to 45 % of the ESC range (SERVO3_MAX 1450 µs) because the motor is rated for 6–8S and runs
-on the 12S pack. It is currently the only option; the selector stays for future alternatives. See
-the [model reference](model_reference.md#pusher).
+**Atmosphere.** Choose a preset and fly, or edit the airfield elevation or temperature, which selects
+**Custom**. Heights are above the airfield and speeds are true airspeeds; the start conditions show the
+equivalent airspeed the firmware will see. Named start positions keep their height and speed in every
+atmosphere. Limits, equations and what the firmware does not know are in
+[Atmosphere](atmosphere.md).
+
+**Pusher motor.** HOBBYWING PLATINUM 5230SL 190KV with a MAD AMPX 80A V2.0 and a wooden 20×12
+propeller (APC map as a proxy), with a simulation output limit of 90 % of the ESC range. It is
+currently the only option; the selector stays for future alternatives. See the
+[model reference](model_reference.md#pusher).
 
 **CG.** The simulation CG (target, not measured) defaults to x −40 mm, z +65 mm from the CFD
 origin. Alternatives: PT1 logged x −47.5 mm, aft −60 mm, forward −25 mm and 0 mm. Below the
 choice the panel shows, for that CG, the static margin at 22 m/s, elevator trim at 20/22/24 m/s
-with ±30° travel (marked when beyond the measured ±15°), pusher command and current at 22 m/s for
-the chosen motor, and the busiest lift rotor's thrust as a fraction of its 95 % spin thrust. Forward trim is recomputed for the chosen CG; gains do not
+with ±30° travel (marked when beyond the measured ±15°), pusher command and current at 22 m/s in
+the chosen air, and the busiest lift rotor's thrust as a fraction of its 95 % spin thrust. Forward trim is recomputed for the chosen CG; gains do not
 change.
 
 **Wind and gusts.** Steady wind 0–15 m/s from a chosen direction (meteorological "from") and an
 optional 1-cosine gust up to 10 m/s in the same direction, starting 20 s after release and
 lasting 3 s. Aerodynamics, pusher inflow and the simulated pitot use the air-relative velocity.
-The field is uniform: no turbulence, shear or rotor wake. Forward starts are trimmed in still
-air and meet the wind at release.
+The field is uniform: no turbulence, shear or rotor wake. Forward starts fly
+in the steady wind from the start: trimmed relative to the air, heading unchanged, drifting with it.
+Hover and ground starts are at rest over the ground, and the wind reaches them in one step at release.
+Recordings from before this change had the step in forward starts too; Analyze names it.
 
 **Failure injection.** One failure at a chosen time after release:
 
@@ -199,10 +212,11 @@ labelled. On phones the aircraft comes first, then the instruments and the table
 shows only the hardware, CG and mass it recorded; what it lacks reads "not recorded".
 
 **Engineering view:** angle of attack and sideslip (hidden below 1 m/s true airspeed), true
-airspeed, groundspeed (horizontal) and inertial speed (3-D, the hover acceptance speed), FDM and
+airspeed, equivalent airspeed, air density, altitude above sea level, groundspeed (horizontal) and inertial speed (3-D, the hover acceptance speed), FDM and
 firmware roll, pitch and heading and their differences, body rates, the pusher's requested and
 delivered command, configured output limit, limited throttle and requested duty where the run
-records them, pusher current and thrust, wind, lift pack and the sample's aerodynamic coverage.
+records them, pusher current and thrust, wind, lift pack, the sample's aerodynamic coverage and how
+the tail increment was obtained (matched, interpolated or held).
 **Plots view:** the flight plots (see Review).
 
 **Live alerts:** elevator beyond the measured ±15° data (or any other control beyond measured
@@ -263,6 +277,19 @@ affected. A recording is indexed next to it (`analysis/v2/`, a few MB) in a sepa
 later looks read that index. The FDM part is prepared in the background as soon as a flight ends,
 at low CPU priority so live flights keep theirs; the DataFlash part is built only when someone
 first opens the Data Explorer. The recorded outcome is shown at once, before any index exists.
+
+**Passed** means that the acceptance criterion was met, not that the whole flight was uneventful. A
+transition or a flight with an injected failure also shows warnings: a firmware transition timeout, when
+the failure acted relative to the accepted interval, altitude lost afterwards and an end state outside
+the limits. The outcome then reads **Passed · with warnings**, with the event timeline below it. Older
+recordings show only what their own files state.
+
+**Simulation timing** is a separate line: Verified, Timing warnings, Timing compromised or Not assessed. It
+says whether the firmware and the flight dynamics stayed in step, not whether the aircraft flew well or the
+computer was fast. A compromised flight keeps its recorded outcome but is labelled **· timing compromised**
+in Fly and Analyze with the affected interval: do not use its result, fly it again. During the flight a
+warning appears in the alert line and in the messages. Recordings from before this check read Not assessed. See
+[SITL integration](sitl_integration.md#simulation-timing).
 
 While an index is prepared the page shows what the server is doing, from its own job state:
 waiting behind other recordings (how many, never whose), reading the flight recording or indexing

@@ -14,6 +14,7 @@ from spearhead.aircraft import load_aircraft_config
 from spearhead.controls import Control
 from spearhead.dynamics import dynamics
 from spearhead.propulsion import propulsion_model
+from spearhead.sitl import backend
 from spearhead.sitl.actuators import ActuatorMap, Channel
 from spearhead.sitl.backend import Session, load_setup, serve, verify_firmware
 from spearhead.sitl.physics import Physics, sensor_state
@@ -147,7 +148,7 @@ def test_stepped_shared_ode_matches_offline_for_ten_seconds(setup):
     assert np.linalg.norm(fine.state-offline.y[:, -1]) <= np.linalg.norm(error) * 1.1 + 1e-9
 
 
-def test_real_loopback_udp_round_trip_and_timeout(setup, tmp_path):
+def test_real_loopback_udp_round_trip_and_timeout(setup, tmp_path, monkeypatch):
     s = session(setup)
     stop, errors = threading.Event(), []
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as backend_socket:
@@ -167,8 +168,16 @@ def test_real_loopback_udp_round_trip_and_timeout(setup, tmp_path):
                 client.sendto(packet(), backend_socket.getsockname())
                 response, _ = client.recvfrom(4096)
                 assert json.loads(response)["timestamp"] == .005
+                # Repeated at once, the packet crossed the answer; after a full wait, the answer was lost.
+                client.settimeout(.05)
+                client.sendto(packet(), backend_socket.getsockname())
+                with pytest.raises(TimeoutError):
+                    client.recvfrom(4096)
+                monkeypatch.setattr(backend, "FIRMWARE_WAIT_S", 0.)
+                client.settimeout(2)
                 client.sendto(packet(), backend_socket.getsockname())
                 assert client.recvfrom(4096)[0] == response
+                assert s.physics.time == .005
             worker.join(timeout=2)
             assert not worker.is_alive() and len(errors) == 1
         finally:

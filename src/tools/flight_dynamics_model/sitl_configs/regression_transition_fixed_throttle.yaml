@@ -1,0 +1,51 @@
+# Regression scenario: hover-to-forward transition with the sticks left at the transition command.
+# The throttle stays at 90 % of the pusher channel after the handover, so the aircraft keeps climbing and
+# leaves the altitude envelope. This was the behaviour before the post-transition cruise command.
+# Run: python -m spearhead.sitl.quad --transition --config sitl_configs/regression_transition_fixed_throttle.yaml ...
+firmware: Plane-4.7.3
+aircraft: pt15_190kv
+aerodynamics: tail_update_2026_10_07
+flight_regime: hover
+cg_body_xyz_m:
+- -0.04
+- 0.0
+- 0.065
+hover_trim: independent_rotors
+speed_m_s: 0.0
+altitude_m: 80.0
+max_step_s: 0.0025
+physics_rate_hz: 200
+control_deflection_policy: linear
+channels:
+  aileron:
+    number: 1
+    travel_deg: 30
+  elevator:
+    number: 2
+    reverse: true
+    travel_deg: 30
+  pusher:
+    number: 3
+    minimum: 1050
+    maximum: 1851
+  rudder:
+    number: 4
+    travel_deg: 30
+  lift:
+  - number: 5
+    minimum: 1100
+    maximum: 1940
+  - number: 8
+    minimum: 1100
+    maximum: 1940
+  - number: 6
+    minimum: 1100
+    maximum: 1940
+  - number: 7
+    minimum: 1100
+    maximum: 1940
+atmosphere:
+  elevation_m: 1125.0
+  temperature_c: isa
+pusher: hobbywing190
+post_transition: fixed_throttle

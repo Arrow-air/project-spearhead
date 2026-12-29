@@ -5,6 +5,10 @@ RK4 stage, in the sensor loads and in the battery current, as before. The refere
 stepping below is the frame loop as it was before the reuse (commit 9197184): it calls
 the standalone functions, which evaluate lift propulsion themselves. Bit-identity
 holds on every platform because the reuse only skips repeated, identical calls.
+
+In an atmosphere the lift density belongs to the altitude where the frame starts, so there the
+reference evaluates lift anew for every consumer at that density. How little the density changes
+within a frame is tested separately (test_density_at_the_frame_start_is_enough).
 """
 
 from dataclasses import replace
@@ -27,9 +31,15 @@ from spearhead.sitl.failures import Failure
 from spearhead.sitl.physics import sensor_state
 
 
-def reference_advance(physics, dt, control):
+def reference_advance(physics, dt, control, *, stage_density=False):
     """Physics.advance as of 9197184: no reuse, every consumer evaluates lift itself."""
     x = physics.state.copy()
+    params = physics.params
+    rho = params.density_at(-x[2])
+
+    def lift():
+        """A fresh evaluation, or None to let the consumer evaluate at its own state."""
+        return None if params.atmosphere is None or stage_density else LiftLoads.evaluate(control, params, rho)
     if not physics.hold and physics.release_time is None:
         spinning = control.lift_throttle > 0 or any(v > 0 for v in (control.lift_motor_throttles or ()))
         if physics.ground is None or spinning:
@@ -41,21 +51,21 @@ def reference_advance(physics, dt, control):
         h = dt / n
         for i in range(n):
             t = physics.time + i*h
-            k1 = physics.derivative(t, x, control)
-            k2 = physics.derivative(t+h/2, x+h*k1/2, control)
-            k3 = physics.derivative(t+h/2, x+h*k2/2, control)
-            k4 = physics.derivative(t+h, x+h*k3, control)
+            k1 = physics.derivative(t, x, control, lift())
+            k2 = physics.derivative(t+h/2, x+h*k1/2, control, lift())
+            k3 = physics.derivative(t+h/2, x+h*k2/2, control, lift())
+            k4 = physics.derivative(t+h, x+h*k3, control, lift())
             x += h*(k1+2*k2+2*k3+k4)/6
             if not np.isfinite(x).all() or abs(x[7]) >= math.radians(85) or x[2] >= (0 if physics.ground is None else .05):
                 raise ValueError("Physics diverged, reached ground, or approached Euler singularity")
     physics.state, physics.time = x, physics.time + dt
     reading = None
     if physics.battery is not None:
-        current = physics.battery.pack_current(control, physics.params)
+        current = physics.battery.pack_current(control, params, lift(), rho)
         physics.battery.consume(current, dt)
         reading = physics.battery.reading(current)
     return sensor_state(physics.time, x, physics.params, control, hold=physics.hold, ground=physics.ground,
-                        battery=reading, wind_ned=physics.wind_ned(physics.time))
+                        battery=reading, wind_ned=physics.wind_ned(physics.time), lift_loads=lift())
 
 
 def pair(tmp_path, name="quad_hover.yaml", **changes):
@@ -242,6 +252,27 @@ def test_loads_for_other_commands_or_aircraft_are_refused(tmp_path):
     state = physics.state.copy()
     with pytest.raises(ValueError, match="other lift commands"):
         dynamics(0., state, params, other, lift_loads=loads)
+
+
+def test_the_november_profile_is_bit_identical_without_any_atmosphere(tmp_path):
+    from spearhead.gui.flight_setup import FlightSetup
+    config = FlightSetup("pt15", "hover20", "hold").config()
+    optimized, reference, trim = pair(tmp_path, **config)
+    assert optimized.params.atmosphere is None
+    optimized.hold = reference.hold = False
+    assert_same_flight(optimized, reference, commands(trim, 150, 5))
+
+
+def test_density_at_the_frame_start_is_enough(tmp_path):
+    """Against density taken at every RK4 stage: a 2 s climb differs by far less than any model error."""
+    frame, stage, trim = pair(tmp_path)
+    frame.hold = stage.hold = False
+    climb = replace(trim, lift_motor_throttles=tuple(v+.05 for v in trim.lift_motor_throttles))
+    for _ in range(400):
+        frame.advance(.005, climb)
+        reference_advance(stage, .005, climb, stage_density=True)
+    assert frame.state[5] < -1.5
+    np.testing.assert_allclose(frame.state, stage.state, atol=2e-5)
 
 
 def test_reused_loads_cannot_be_modified():
