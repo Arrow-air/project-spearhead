@@ -20,6 +20,7 @@ from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator
 from .ground_control import ModeCommands
 from .doublets import DOUBLETS, doublet_plan, doublet_delta, doublet_mode, analyse_doublet
 from .back_transition import back_transition_command, analyse_back_transition, forward_release_ready, HOVER_MODE
+from .fbwa_command import throttle_pwm
 from .flight_record import add_flight_record
 from .integrity import warn_integrity
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
@@ -390,10 +391,10 @@ def run(args):
                         last_mode = now
                     rc = [1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500]
                     if armed_at is not None:
-                        rc[2] = round(1000+1000*trim.throttle)
+                        rc[2] = round(throttle_pwm(params, trim.throttle))
                         if back_transition:
                             _, rc[2] = back_transition_command(0 if release_at is None else now-release_at,
-                                                               telemetry["HEARTBEAT"]["custom_mode"], trim.throttle)
+                                                               telemetry["HEARTBEAT"]["custom_mode"], trim.throttle, params)
                             if release_at is None and telemetry["HEARTBEAT"]["custom_mode"] == 17:
                                 from .quad import quad_throttle_pwm
                                 rc[2] = quad_throttle_pwm(17, params["Q_M_THST_HOVER"])

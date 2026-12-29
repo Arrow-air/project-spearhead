@@ -55,7 +55,7 @@ Two passes need care; both reports now say so.
 **Full length.** Two 600 s FBWA holds (Ankara ISA and 35 °C) and a 600 s hover passed. FBWA holds
 attitude, not height: the aircraft drifted up by 8–10 m.
 
-**Tests.** 1408 passed with compiled kernels, 1403 with `SPEARHEAD_JIT=0`, 1396 without Numba. In hosted
+**Tests.** 1444 passed with compiled kernels, 1439 with `SPEARHEAD_JIT=0`, 1432 without Numba. In hosted
 mode two visitors flew at once in different air and wind while a third waited; each flight kept its own.
 Three recordings of the earlier aircraft open and read "air not recorded" and "Not assessed".
 
@@ -76,7 +76,8 @@ must: true airspeed starts at 22.000 m/s, sideslip at 0, and nothing moves at re
 **Gusts along the flight path fail the criterion.** The gust above blows from the side. The same 3 m/s gust gives
 0.94° from ahead, 1.05° from behind and 0.81° from 215°, the last one with or without steady wind (previous aircraft
 0.61°). True airspeed changes by about 2 m/s and the firmware holds pitch at a fixed throttle. This is the response of
-the aircraft and its unchanged gains to the gust, not of the start. The 0.5° criterion is unchanged.
+the aircraft and its unchanged gains to the gust, not of the start. The 0.5° criterion is unchanged for every gust
+direction. It is an engineering comparison value of these tests, not an approved requirement for the aircraft.
 
 **After hover → forward.** The transition itself gains 1–2 m. FBWA then holds pitch, not height. The test script
 used to leave the throttle at 90 % of the pusher channel (an earlier version of this page said 80 %, which is the
@@ -113,13 +114,14 @@ range for most of the flight. A pass here does not validate those loads.
 
 **The failed high-altitude flight.** One forward → hover flight at 3000 m/45 °C descended to 5 m while the
 computer ran out of memory, with 37 "No JSON sensor message received, resending servos" lines in the firmware's
-console. The cause was not the slow computer. The simulation answered each of the 37 repeated packets, and the
-firmware took each extra answer for its next frame, so it flew on sensor data 185 ms old. Reproduced on
-purpose: a 41 s pause with the 37 repeats, and 37 extra answers without any pause, both lose 75.0 m. The same
-pause now passes with the result of an undisturbed flight (0.26 m lost), because repeats are no longer answered.
-The original recording is lost; these are new flights. Ten extra answers (50 ms) changed no outcome in this scenario.
-Each report now states its [simulation timing](sitl_integration.md#simulation-timing). Slow answers (10 ms each,
-half real-time speed) and pauses of 5 to 41 s on either side are verified, as they should be.
+console. The simulation used to answer each repeated packet, and the firmware takes every extra answer for its
+next frame. Experiments demonstrate the effect: a 41 s pause with 37 repeats, and 37 extra answers without any
+pause, both leave the firmware on sensor data 185 ms old and lose 75.0 m, and they closely reproduce the original
+flight. The original raw record is no longer available, so its historical cause cannot be established
+independently with certainty. Repeats are no longer answered, and the same pause now gives the result of an
+undisturbed flight (0.26 m lost). Ten extra answers (50 ms) changed no outcome in this scenario. Each report states
+its [simulation timing](sitl_integration.md#simulation-timing). Slow answers (10 ms each, half real-time speed) and
+pauses of 5 to 41 s on either side are verified, as they should be.
 
 **Still unknown.** Take-off mass (24 kg is an estimate), CG as flown, the wooden propeller, the nose-up
 moment under loaded lift rotors, aileron and rudder effects away from 25 m/s, tail increments outside
