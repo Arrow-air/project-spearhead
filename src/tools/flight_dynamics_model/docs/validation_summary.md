@@ -37,22 +37,49 @@ the last row below. The 14 others:
 
 | Case | Flights | What happened | Kind |
 |---|---|---|---|
-| FBWA hold with wind and gusts | 4 | Attitude error 0.57–0.68° RMS against 0.5°; height within 2 m, 22 m/s held | Acceptance criterion: the limit is for still air. The previous aircraft passed it, so this one responds more to the same gust |
+| FBWA hold with wind and gusts | 4 | Pitch error 0.57–0.68° RMS against 0.5°; roll within the limit; height within 2 m | Acceptance criterion, unchanged. About 71 % of the squared pitch error comes from the steady wind appearing at release, not from the gust; see below |
 | FBWA hold, pusher failed | 4 | Glides, loses about 55 m in the scenario; attitude error 1.0–1.3° RMS | Physically infeasible: level flight needs thrust. Same on the previous aircraft |
 | Hover, one lift motor failed | 5 | Leaves the attitude envelope within a second | Physically infeasible for a quad-X. Same on the previous aircraft |
-| Forward → hover, 3000 m/45 °C | 1 | Start-up does not hand over: 22 m/s true is 17.3 m/s equivalent, below `AIRSPEED_MIN` 18 | Firmware limit; the Plan page now warns before the flight |
+| Forward → hover, 3000 m/45 °C | 1 | Start-up does not hand over: 22 m/s true is 17.3 m/s equivalent, below `AIRSPEED_MIN` 18 | Firmware limit. The Flight Deck now refuses this setup before the flight |
 
-Two passes need care. Hover → forward at 3000 m/45 °C passed on the firmware's second attempt,
-after "Transition failed, exceeded time limit". Hover → forward with a pusher failure passed
-because the forward criterion was met before the failure took effect; the aircraft then glided
-to 32 m.
+Two passes need care; both reports now say so.
+
+- **Hover → forward with the pusher cut at 25 s** met the 10 s criterion **after** the failure, not before
+  it. The lift motors reached armed idle at 25.46 s and the aircraft glided within the 20–30 m/s and ±15 m
+  limits until 37.12 s, when it had sunk 15 m. It ended at 32 m and 17.3 m/s, sinking at 1.5 m/s. This is not
+  a recovery.
+- **Hover → forward at 3000 m/45 °C** timed out in the firmware at 30.0 s ("Transition failed, exceeded time
+  limit"), which switched to QRTL. The test script requested FBWA again and the transition completed at
+  41.7 s.
 
 **Full length.** Two 600 s FBWA holds (Ankara ISA and 35 °C) and a 600 s hover passed. FBWA holds
 attitude, not height: the aircraft drifted up by 8–10 m.
 
-**Tests.** 1334 passed with compiled kernels, 1329 with `SPEARHEAD_JIT=0`, 1322 without Numba. In
+**Tests.** 1347 passed with compiled kernels, 1342 with `SPEARHEAD_JIT=0`, 1335 without Numba. In
 hosted mode two visitors flew at once in different air while a third waited; each flight kept its own
 air. Three recordings of the earlier aircraft open and read "air not recorded".
+
+**Gust hold: what fails.** Forward starts are trimmed in still air, and the 5 m/s crosswind appears in one
+step at release. Pitch error RMS over the flight:
+
+| Case, 1.021 kg/m³ | Previous aircraft | Default aircraft |
+|---|---|---|
+| Still air | 0.01° | 0.02° |
+| Gust only (+3 m/s at 20 s for 3 s) | 0.13° | 0.20° |
+| Steady crosswind only | 0.35° | **0.55°** |
+| Crosswind and gust | 0.41° | **0.65°** |
+
+The steady wind alone fails the default aircraft. From 10 s on, wind and gust together give 0.39°. The
+difference from the previous aircraft is the tail setting: adding only the −2° tail to it gives 0.61°,
+only the mass 0.42°, only the pusher 0.41°. The sideslip moment is nearly the same (9.1 and 9.5 N m), but
+the elevator is trimmed near −4° instead of −19°, where the CFD data give it 17–20 % less effect.
+
+**Height gain in hover → forward.** The transition itself gains 1–2 m. The rest is a climb in FBWA, which
+holds pitch, not height, while the test script keeps 80 % throttle. At 1.021 kg/m³ the aircraft is at
+81.9 m when the lift motors stop (previous aircraft 80.2 m) and then climbs steadily at 0.64 m/s
+(0.31 m/s) at constant speed. It does not level off. At 60 s that is 103.6 m against 89.0 m. The
+higher thrust of the 190 KV pusher with its 90 % envelope accounts for +12.0 m of the difference (−0.3 m
+when its envelope is cut to the old static thrust), the tail for +3.5 m and the mass for −1.5 m.
 
 **Trend with density.** From −20 °C at sea level to 45 °C at 3000 m the mean hover lift command
 rises from 60 to 76 % and the peak pusher thrust in the transition falls from 82 to 52 N, so lift
@@ -62,6 +89,15 @@ motors stop at 22.5 s and 42 s. The firmware's equivalent airspeed followed the 
 **Outside the data.** All forward-flight samples are flagged: aileron and rudder effects were
 computed at 25 m/s only, and the −2° tail increment is held at the edge of its speed and alpha
 range for most of the flight. A pass here does not validate those loads.
+
+**Host overload.** One forward → hover flight at 3000 m/45 °C descended to 5 m while the computer ran out
+of memory. ArduPilot had logged 37 "No JSON sensor message received, resending servos" lines. The same
+setup passed in all four flights on an idle computer. A result from a run whose `sitl.log` has these
+lines is not reliable; the Flight Deck does not flag them yet.
+
+**Still unknown.** Take-off mass (24 kg is an estimate), CG as flown, the wooden propeller, the nose-up
+moment under loaded lift rotors, aileron and rudder effects away from 25 m/s, tail increments outside
+their CFD range, rotor wake on the airframe, and Reynolds-number effects.
 
 ## Firmware update to ArduPlane 4.7.3 (December 2026)
 

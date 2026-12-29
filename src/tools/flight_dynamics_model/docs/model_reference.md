@@ -153,7 +153,7 @@ Paths inside a profile resolve from the profile folder. `AircraftParams()` witho
 the original 25 kg ADB v1.1 parameter set.
 
 **`pt15_190kv` is the default PT1.5** of the Flight Deck, the SITL configurations and the CG tools. It
-describes the aircraft of the December 2026 flight tests with the best available evidence:
+estimates the PT1.5 configuration of the December 2026 flight tests from the available evidence:
 
 | Item | Value | Status |
 |---|---|---|
@@ -270,9 +270,21 @@ channel spans the ESC minimum to `minimum + output_limit × range`.
 
 The output limit is a simulation envelope from component data. It is the highest duty at which a
 full 50.4 V pack stays within the 80 A continuous ESC rating at every airspeed up to 30 m/s in
-sea-level standard air (79.7 A at the worst speed). In denser air the model's 80 A limit acts, and the
-record marks the frame as limited. The motor's own continuous rating and the wooden propeller's RPM
-limit are not known.
+sea-level standard air (79.7 A at the worst speed). It is not a validated hardware operating limit. The
+motor's own continuous rating and the wooden propeller's RPM limit are not known.
+
+Largest demand at full command over 0–30 m/s, without and with the model's 80 A limit:
+
+| Air | Pack | Without limit | Applied | Thrust there |
+|---|---|---|---|---|
+| 0 m, −20 °C (1.394 kg/m³) | 50.4 V | 89.0 A, 8,020 RPM | **80.0 A**, 7,760 RPM, 87 % duty, from 6 to 30 m/s | 118 → 108 N at 20.5 m/s |
+| 0 m, −20 °C | 44.4 V | 69.6 A | not limited | 92 N at 18 m/s |
+| 0 m, ISA (1.225 kg/m³) | 50.4 V | 79.7 A, 8,080 RPM | not limited | 106 N at 20.5 m/s |
+| 1125 m, ISA (1.098 kg/m³) | 50.4 V | 72.6 A | not limited | 95 N at 21 m/s |
+| 3000 m, 45 °C (0.768 kg/m³) | 50.4 V | 53.3 A | not limited | 69 N at 21 m/s |
+
+With a full pack the limit starts to act above about 1.23 kg/m³. Flights use a constant 44.4 V, where it
+never acts in the supported atmosphere (69.6 A at most). A frame where it acts is recorded as limited.
 
 The endpoints recorded in flight (`SERVO3_MAX` 1495 and 1940 µs) are configurations, not limits. The
 flight-test reconstruction replaces the envelope with the recorded endpoint, so a limit is never
