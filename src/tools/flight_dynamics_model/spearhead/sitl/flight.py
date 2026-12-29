@@ -512,6 +512,7 @@ def run(args):
                           ground_home_confirmed=home_confirmed)
             event("failed", error=repr(exc))
         finally:
+            ended_at = physics.time if ended_at is None else ended_at   # stopped or failed: the flight ends here
             stop.set()
             report["firmware_shutdown"] = stop_firmware(process)
             worker.join(timeout=2)

@@ -115,7 +115,7 @@ def run(args):
     stop, errors, events = threading.Event(), [], []
     telemetry, observed = {}, {}
     process = link = None
-    armed_at = takeoff_at = None
+    armed_at = takeoff_at = ended_at = None
     version = arm_ack = home_requested = home_confirmed = disarmed = False
     last_rc = last_mode = last_arm = -100.
     phase = None
@@ -188,6 +188,7 @@ def run(args):
                                 if phase != "LANDING" or not session.last_record["ground"]["contact"]:
                                     raise RuntimeError("Unexpected disarm before ground landing")
                                 disarmed = True; set_phase("LANDED")
+                                ended_at = now
                                 break
                         elif kind == "AUTOPILOT_VERSION":
                             if msg.flight_sw_version != FIRMWARE_SW_VERSION:
@@ -255,6 +256,7 @@ def run(args):
         except Exception as exc:
             report["error"] = repr(exc); event("failed", error=repr(exc)); set_phase("FAILED")
         finally:
+            ended_at = physics.time if ended_at is None else ended_at   # stopped or failed: the flight ends here
             stop.set()
             shutdown = stop_firmware(process)
             worker.join(timeout=3)
@@ -262,7 +264,7 @@ def run(args):
             report.update(firmware_shutdown=shutdown, normal_arm=arm_ack, mission_accepted=mission.accepted, firmware_disarmed=disarmed,
                           observed_parameters=observed, ground_home_confirmed=home_confirmed,
                           flight_start_s=takeoff_at, wall_s=time.monotonic()-started, simulated_s=physics.time,
-                          integrity=session.integrity.assess(physics.release_time, loop_rate_hz=params.get("SCHED_LOOP_RATE")),
+                          integrity=session.integrity.assess(physics.release_time, ended_at, loop_rate_hz=params.get("SCHED_LOOP_RATE")),
                           errors=errors, final_mode=telemetry.get("HEARTBEAT",{}).get("custom_mode"))
             if physics.failure is not None:
                 add_flight_record(report, output, physics.release_time, events=events, failure=manifest["failure"])

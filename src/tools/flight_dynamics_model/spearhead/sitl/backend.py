@@ -388,7 +388,7 @@ def _serve(sock, session, output, stop, *, timeout_s=10., duration_s=None, relea
                 session.integrity.repeats_covered += 1
             sock.sendto(reply, peer)
             last_rx = answered = time.monotonic()
-            session.integrity.exchanged(received, last_rx, session.physics.time, not session.physics.hold)
+            session.integrity.exchanged(received, last_rx, session.physics.time, session.physics.release_time is not None)
             log.write(json.dumps(session.last_record, allow_nan=False) + "\n")
             if duration_s is not None and session.physics.time >= duration_s:
                 return

@@ -395,6 +395,7 @@ def run(args):
         except Exception as exc:
             report["error"] = repr(exc); event("failed", error=repr(exc))
         finally:
+            ended_at = physics.time if ended_at is None else ended_at   # stopped or failed: the flight ends here
             stop.set()
             shutdown = stop_firmware(process)
             worker.join(timeout=3)

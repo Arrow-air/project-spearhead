@@ -210,14 +210,18 @@ never changes, and from speed.
 
 | State | Meaning |
 |---|---|
-| Verified | The firmware clock and the stick commands were followed through the flight and showed none of the faults below |
+| Verified | The firmware clock and the stick commands were followed from release to the end of the flight and showed none of the faults below |
 | Timing warnings | Sensor data late by no more than one controller period (1/`SCHED_LOOP_RATE`), or no stick command for more than 0.25 s, half of the shortest scripted pulse |
 | Timing compromised | Sensor data late by more than one controller period, or by an unknown amount; or no stick command for `RC_OVERRIDE_TIME` (3 s), after which the firmware drops the input. The outcome is not reliable |
-| Not assessed | No evidence: a recording from before this check, or an aircraft that was never released |
+| Not assessed | Not enough evidence: the firmware clock was not followed for more than 1.5 s, the flight is too short, the aircraft was never released, or the recording is older than this check |
 
 - **Sensor delay** comes from the firmware's own clock. In step, a MAVLink message arrives one frame (5 ms)
   after its `time_boot_ms`. Each answer the firmware takes too early adds 5 ms for good. The check uses the
   smallest difference of every simulated second, so the reading delay of single messages does not count.
+- **Coverage** counts from release to the end the runner recorded: the planned end, the landing, Stop or a failure.
+  Gaps at the start, inside and at the end count alike. What happened before release proves nothing about the
+  flight. A missing firmware clock is no evidence of a fault, so it leads to Not assessed. Missing stick commands
+  are: the script itself reports each one. A fault that was seen stays, whatever else is missing.
 - **Pauses and speed** are recorded under `performance` only. In lockstep a slow or paused computer slows both
   sides: a flight at half speed is verified.
 - Packet repeats are counted under `evidence`. They are not a fault by themselves.

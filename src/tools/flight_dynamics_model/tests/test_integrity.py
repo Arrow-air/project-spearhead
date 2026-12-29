@@ -27,7 +27,7 @@ class FakeSession:
 
     def __init__(self, delay=None):
         self.accepted, self.last_record, self.physics = 0, {}, self
-        self.time, self.hold = 0., False
+        self.time, self.hold, self.release_time = 0., False, 0.
         self.integrity, self.delay = Monitor(200), delay or {}
         self.last_count = self.last_reply = None
 
@@ -208,7 +208,120 @@ def test_stick_commands():
     late = flown(commands=lambda t: not 60 <= t < 61).assess(40, 100)
     lost = flown(commands=lambda t: not 60 <= t < 64).assess(40, 100)
     assert (late["state"], lost["state"]) == (WARNINGS, COMPROMISED)
-    assert "dropped its input" in lost["findings"][0]["text"]
+    assert "longer than the firmware keeps the last one" in lost["findings"][0]["text"]
+
+
+@pytest.mark.parametrize("mode, state, kinds, reason", [
+    ("preonly", COMPROMISED, ["late_commands"], "not observed during the flight"),
+    ("missingclock", NOT_ASSESSED, [], "not observed during the flight"),
+    ("missingsticks", COMPROMISED, ["late_commands"], None),
+    ("normal", VERIFIED, [], None)])
+def test_evidence_must_cover_the_released_flight(mode, state, kinds, reason):
+    """The review's four examples: 10 s of preparation, a 60 s flight, evidence that ends early."""
+    m = Monitor(200)
+    for i in range(1, 14001):
+        t = i*.005
+        m.exchanged(t, t, t, t >= 10)
+        if t < 10 or mode in ("normal", "missingsticks"):
+            m.telemetry({"time_boot_ms": 5*i}, t)
+        if i % 10 == 0 and (t < 12 or mode in ("normal", "missingclock")) and (t < 10 or mode != "preonly"):
+            m.command(t)
+    result = m.assess(10, 70)
+    assert (result["state"], [f["kind"] for f in result["findings"]]) == (state, kinds)
+    assert result["reason"] is None if reason is None else reason in result["reason"]
+    if mode == "missingsticks":
+        assert result["findings"][0]["text"].startswith("The test script sent no stick command from 2.0 s to the end")
+
+
+def seen(clock=lambda t: True, sticks=lambda t: True, *, end=60., preparation=40.):
+    """A nominal flight, 100 stamped messages and 20 commands per second, with stretches left out (s after release)."""
+    m = Monitor(200)
+    for i in range(round((preparation+end)*200)+1):
+        at = i*FRAME-preparation
+        m.exchanged(i, i, i*FRAME, at >= 0)
+        if i % 2 == 0 and clock(at):
+            m.telemetry({"time_boot_ms": round(1000*(i-1)*FRAME)}, i*FRAME)
+        if i % 10 == 0 and sticks(at):
+            m.command(i*FRAME)
+    return m.assess(preparation, preparation+end)
+
+
+@pytest.mark.parametrize("missing, state", [
+    ((0, 1.), VERIFIED), ((0, 4), NOT_ASSESSED), ((30, 30.9), VERIFIED), ((30, 34), NOT_ASSESSED), ((59, 61), VERIFIED), ((55, 61), NOT_ASSESSED),
+    ((2, 61), NOT_ASSESSED), ((-30, -5), VERIFIED), ((-30, 1), VERIFIED), ((-30, 3), NOT_ASSESSED)])
+def test_clock_gaps_at_the_start_inside_and_at_the_end(missing, state):
+    result = seen(clock=lambda t: not missing[0] <= t < missing[1])
+    assert result["state"] == state and result["findings"] == []                 # a missing clock proves no fault
+    gaps = result["evidence"]["coverage"]["firmware_clock_missing_s"]
+    assert (gaps == []) == (state == VERIFIED)
+    if gaps:
+        assert gaps[0] == pytest.approx([max(0, missing[0]), min(60, missing[1])], abs=1.1)
+
+
+@pytest.mark.parametrize("missing, state", [
+    ((0, .2), VERIFIED), ((-.5, .1), WARNINGS), ((0, 1), WARNINGS), ((0, 4), COMPROMISED), ((30, 30.2), VERIFIED), ((30, 31), WARNINGS), ((30, 34), COMPROMISED),
+    ((59.8, 61), VERIFIED), ((59, 61), WARNINGS), ((56, 61), COMPROMISED), ((-30, -5), VERIFIED)])
+def test_stick_gaps_at_the_start_inside_and_at_the_end(missing, state):
+    assert seen(sticks=lambda t: not missing[0] <= t < missing[1])["state"] == state
+
+
+@pytest.mark.parametrize("length, state", [(.03, NOT_ASSESSED), (.5, VERIFIED), (2., VERIFIED)])
+def test_short_flights(length, state):
+    """An early end or Stop: the part that was flown counts, and too short a part is not assessed."""
+    assert seen(end=length)["state"] == state
+
+
+def test_a_short_flight_without_its_own_clock_is_not_verified():
+    assert seen(clock=lambda t: t < 0, end=1.)["state"] == NOT_ASSESSED
+
+
+def test_nothing_is_missed_after_the_end():
+    m = flown()
+    assert m.assess(40, 60)["state"] == VERIFIED                                 # evidence goes on after the end
+    assert seen(end=60)["state"] == VERIFIED
+    m = flown(commands=lambda t: t < 70)
+    assert m.assess(40, 70)["state"] == VERIFIED and m.assess(40)["state"] == COMPROMISED     # without an end: the last frame
+
+
+def test_a_seen_fault_outweighs_missing_evidence_and_that_outweighs_a_warning():
+    late = lambda t: not 20 <= t < 24
+    both = seen(clock=lambda t: t < 30, sticks=late)
+    assert both["state"] == COMPROMISED and "30 to 60 s" in both["reason"]
+    mild = seen(clock=lambda t: t < 30, sticks=lambda t: not 20 <= t < 21)
+    assert mild["state"] == NOT_ASSESSED and len(mild["findings"]) == 1
+    text = integrity.timing_text({"integrity": mild})
+    assert "Not assessed" in text and "30 to 60 s" in text and "no stick command" in text
+
+
+def test_a_short_delay_is_recognized_by_the_request_ahead():
+    """Times after release and simulation times must not be mixed."""
+    m = flown(delay_frames=lambda t: 37 if 60 <= t < 62 else 0)
+    m.request_ahead(60.); m.request_ahead(60.9); m.request_ahead(61.8)
+    assert m.assess(40, 100)["state"] == COMPROMISED
+
+
+def test_memory_stays_bounded_and_untraceable_evidence_is_not_verified():
+    m = Monitor(200)
+    for i in range(200*400):
+        t = i*FRAME
+        m.exchanged(t, t, t, t >= 10)
+        if i % 2 == 0:
+            m.telemetry({"time_boot_ms": 5*(i-1)}, t)
+        if i % 10 == 0 and t % 2 < 1:                                           # 1 s of silence every 2 s
+            m.command(t)
+    assert len(m.sticks.spans) == integrity.MAX_ITEMS and len(m.clock.spans) == 1
+    result = m.assess(10, 400)
+    assert result["state"] == NOT_ASSESSED and "too often" in result["reason"]
+    assert all(f["level"] == WARNINGS for f in result["findings"])               # no invented loss to the end
+
+
+def test_an_interrupted_preparation_does_not_use_up_the_memory():
+    assert seen(sticks=lambda t: t >= -1 or t % 1 < .5, preparation=100.)["state"] == VERIFIED
+
+
+def test_a_round_3_verified_is_read_as_not_assessed():
+    old = {"integrity": {"state": VERIFIED, "label": "Verified", "findings": [], "evidence": {}}}
+    assert integrity.recorded(old)["state"] == NOT_ASSESSED
 
 
 def test_verified_needs_evidence():
@@ -231,7 +344,8 @@ def test_one_live_notice_only_after_release():
 
 def report(state, passed=True):
     finding = {"level": state, "kind": "sensor_delay", "start_s": 5, "end_s": 60, "text": "The firmware worked with sensor data up to 185 ms old from 5 to 60 s."}
-    record = {"state": state, "label": integrity.LABELS[state], "reason": None, "findings": [] if state == VERIFIED else [finding]}
+    record = {"state": state, "label": integrity.LABELS[state], "reason": None, "findings": [] if state == VERIFIED else [finding],
+              "evidence": {"coverage": {}}}
     return {"test_kind": "back_transition", "passed": passed, "free_duration_s": 60, "longest_hover_s": 20, "release_at_s": 40., "integrity": record}
 
 
