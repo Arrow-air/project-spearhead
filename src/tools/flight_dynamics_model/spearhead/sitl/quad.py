@@ -19,6 +19,7 @@ from .transition import transition_parameters, transition_command, analyse_trans
 from ..aircraft import PT15_PROFILES
 from ..propulsion import lift_curve, lift_propulsion
 
+from .flight_record import add_flight_record
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
@@ -384,6 +385,9 @@ def run(args):
                 report["firmware_transition_done"] = any(e.get("text") == "Transition done" for e in events)
                 if report.get("error") or errors:
                     report.update(passed=False, transition_completed=False)
+            if transition or physics.failure is not None:
+                add_flight_record(report, output, release_at, events=events, failure=manifest["failure"],
+                                  required_s=10. if transition else None)
             (output / "events.json").write_text(json.dumps(events,indent=2)+"\n")
             (output / "report.json").write_text(json.dumps(report,indent=2)+"\n")
             print(json.dumps(report,indent=2),flush=True)

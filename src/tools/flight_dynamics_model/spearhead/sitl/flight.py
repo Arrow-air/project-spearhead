@@ -20,6 +20,7 @@ from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator
 from .ground_control import ModeCommands
 from .doublets import DOUBLETS, doublet_plan, doublet_delta, doublet_mode, analyse_doublet
 from .back_transition import back_transition_command, analyse_back_transition, forward_release_ready, HOVER_MODE
+from .flight_record import add_flight_record
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
 
@@ -515,6 +516,9 @@ def run(args):
                 report.update(analysis)
                 if report.get("error") or failures:
                     report["passed"] = False
+            if back_transition or physics.failure is not None:
+                add_flight_record(report, output, release_at, events=events, failure=manifest["failure"],
+                                  required_s=10. if back_transition else None)
             (output / "events.json").write_text(json.dumps(events, indent=2) + "\n")
             (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
             print(json.dumps(report, indent=2), flush=True)

@@ -284,7 +284,7 @@ def test_back_transition_acceptance_math_uses_inertial_speed_in_wind(tmp_path):
     path = tmp_path / "truth.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in rows))
     result = back_transition.analyse_back_transition(path, 0., 60., 50., 19)
-    speed_ok = result["final_true_airspeed_m_s"]
+    speed_ok = result["final_inertial_speed_m_s"]
     assert speed_ok == pytest.approx(.2)                       # 3-D inertial magnitude, not the 5 m/s TAS
 
 

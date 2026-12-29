@@ -169,8 +169,14 @@ proposal); servo trims are derived from the computed physical trim. The ground s
 | `truth.jsonl` | FDM state, PWM, controls, sensors, alpha/beta, airspeed, wind, battery and pusher data at 200 Hz |
 | `telemetry.jsonl` | MAVLink messages from the firmware |
 | `logs/*.BIN` | Firmware DataFlash log, written in 4 KiB blocks; the last partial block is lost when SITL stops (see Runners) |
-| `events.json`, `report.json` | Run events and the pass/fail analysis |
+| `events.json`, `report.json` | Run events and the pass/fail analysis. Transitions and flights with a failure add `flight_record` |
 | `simulation-ended.json` | Written when the flight loop reaches its planned end (not by failed or stopped runs); the Flight Deck shows "finishing" from it |
+
+`flight_record` never changes the verdict. It holds every qualifying interval with its start and end and
+whether it lies before, across or after the failure; the firmware's transition messages; when the
+failure first acted; altitude lost after it; the final state; warnings; and a timeline. Reports name the
+speed they used (`speed_source`): recordings without true airspeed are judged on inertial speed, as
+before, and that value is stored as `final_inertial_speed_m_s`, not as true airspeed.
 
 A 45 s run is about 50 MB. Recordings stay under `.sitl/`, which Git ignores; curated figures
 and metrics for published results go into the information note that uses them.

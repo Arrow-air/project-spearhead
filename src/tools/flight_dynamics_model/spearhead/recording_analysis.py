@@ -238,7 +238,7 @@ def recording_outcome(directory):
     if not isinstance(report, dict):
         status = "stopped" if stopped else "unavailable"
         return {"status": status, "label": "Stopped · no report" if stopped else "Report unavailable",
-                "passed": None, "checks": {}, "errors": [], "acceptance": None, "ended": ended}
+                "passed": None, "checks": {}, "errors": [], "warnings": [], "timeline": [], "acceptance": None, "ended": ended}
     passed = report.get("passed")
     errors = [str(e) for e in report.get("errors") or []]
     events = _read_json(directory / "events.json")
@@ -250,12 +250,13 @@ def recording_outcome(directory):
             errors.append((match.group(2) if match else text) + (f" (recorded at {when - report['release_at_s']:.2f} s)"
                                                                  if _finite(when) and _finite(report.get("release_at_s")) else ""))
     checks = {k: v for k, v in (report.get("checks") or {}).items() if isinstance(v, bool)}
+    warnings, timeline = _flight_warnings(directory, report, events)
     if stopped:
         status, label = "stopped", "Stopped by user"
     elif report.get("test_kind") == "interactive_session" and passed is True:
         status, label = "completed", "Completed · interactive"
     elif passed is True:
-        status, label = "passed", "Passed"
+        status, label = "passed", "Passed · with warnings" if warnings else "Passed"
     elif errors:
         status, label = "failed", "Failed · " + errors[0][:140]
     elif passed is False:
@@ -264,8 +265,36 @@ def recording_outcome(directory):
         status, label = "incomplete", "Incomplete · no verdict"
     return {"status": status, "label": label, "passed": passed if isinstance(passed, bool) else None,
             "checks": checks, "errors": errors, "acceptance": report.get("acceptance"),
+            "warnings": warnings, "timeline": timeline,
             "test_kind": report.get("test_kind"), "ended": ended,
             "release_at_s": report.get("release_at_s") if _finite(report.get("release_at_s")) else None}
+
+
+def _flight_warnings(directory, report, events):
+    """What else happened in the flight: (warnings, timeline), from the runner's flight record.
+
+    Reports from before that record get the facts their own files state, and no reconstruction.
+    """
+    record = report.get("flight_record")
+    if isinstance(record, dict):
+        timeline = [{"time_s": row["time_s"], "event": str(row["event"])} for row in record.get("timeline") or []
+                    if isinstance(row, dict) and _finite(row.get("time_s")) and row.get("event")]
+        return [str(text) for text in record.get("warnings") or []], timeline
+    warnings = []
+    release = report.get("release_at_s")
+    for event in events if isinstance(events, list) else []:
+        if isinstance(event, dict) and str(event.get("text", "")).startswith("Transition failed"):
+            when = f" at {event['time_s']-release:.1f} s" if _finite(event.get("time_s")) and _finite(release) else ""
+            warnings.append(f"Firmware message{when}: {event['text']}.")
+    failure = (_read_json(directory / "manifest.json") or {}).get("failure")
+    if isinstance(failure, dict) and failure.get("kind") and _finite(failure.get("start_s")):
+        from .sitl.flight_record import failure_label
+        warnings.append(f"Failure set for {failure['start_s']:g} s: {failure_label(failure['kind'])}. "
+                        "This older report does not relate it to the accepted interval.")
+    loss = report.get("altitude_loss_m")
+    if report.get("passed") is True and _finite(loss) and loss >= 10:
+        warnings.append(f"The aircraft went {loss:.0f} m below its starting altitude.")
+    return warnings, []
 
 
 # ---------------------------------------------------------------------------------- stage: fdm

@@ -456,6 +456,12 @@ export default {
         box.appendChild(more);
       }
       for (const e of out.errors || []) box.appendChild(el("p", "fa-bad", e));
+      for (const w of out.warnings || []) box.appendChild(el("p", "fa-warn", "! " + w));
+      if ((out.timeline || []).length) {
+        const more = el("details", "fa-note"); more.append(el("summary", "", "Event timeline"));
+        for (const row of out.timeline) more.appendChild(el("p", "", `${fmt(row.time_s, 2)} s · ${row.event}`));
+        box.appendChild(more);
+      }
       box.appendChild(el("p", "fa-note", "The verdict is the runner's report; nothing here is recomputed."));
     },
     renderModes() {

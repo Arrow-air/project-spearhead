@@ -274,6 +274,12 @@ later looks read that index. The FDM part is prepared in the background as soon 
 at low CPU priority so live flights keep theirs; the DataFlash part is built only when someone
 first opens the Data Explorer. The recorded outcome is shown at once, before any index exists.
 
+**Passed** means that the acceptance criterion was met, not that the whole flight was uneventful. A
+transition or a flight with an injected failure also shows warnings: a firmware transition timeout, when
+the failure acted relative to the accepted interval, altitude lost afterwards and an end state outside
+the limits. The outcome then reads **Passed · with warnings**, with the event timeline below it. Older
+recordings show only what their own files state.
+
 While an index is prepared the page shows what the server is doing, from its own job state:
 waiting behind other recordings (how many, never whose), reading the flight recording or indexing
 the DataFlash log (a percentage of bytes read), or preparing the plots. There is no estimated time.

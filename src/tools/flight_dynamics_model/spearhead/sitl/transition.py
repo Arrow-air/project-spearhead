@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .flight_record import qualifying_intervals
 from .truth_log import free_records
 
 
@@ -90,13 +91,30 @@ def confirmed_forward_samples(times, telemetry_path, max_age_s=2.):
     return confirmed_mode_samples(times, telemetry_path, 5, max_age_s)
 
 
+def _speeds(speed, recorded):
+    """Largest and final speed under the name of what was measured."""
+    recorded = np.array(recorded)
+    source = "true airspeed" if recorded.all() else "inertial speed" if not recorded.any() else "mixed"
+    air = speed[recorded]
+    result = {"speed_source": source,
+              "max_true_airspeed_m_s": float(air.max()) if len(air) else None,
+              "final_true_airspeed_m_s": float(speed[-1]) if recorded[-1] else None}
+    if source != "true airspeed":
+        inertial = speed[~recorded]
+        result.update(max_inertial_speed_m_s=float(inertial.max()),
+                      final_inertial_speed_m_s=None if recorded[-1] else float(speed[-1]))
+    return result
+
+
 def analyse_transition(path, release_at, duration, initial_altitude, final_mode, idle_lift_pwm=1185,
                        *, telemetry_path=None):
-    times, x, pwm, speed = [], [], [], []
+    times, x, pwm, speed, recorded = [], [], [], [], []
     for r in free_records(path):
         times.append(r["time_s"]); x.append(r["state"]); pwm.append(r["pwm"])
-        # Air-relative speed when recorded (wind runs); inertial speed for older recordings.
-        speed.append(r["true_airspeed_m_s"] if r.get("true_airspeed_m_s") is not None else float(np.linalg.norm(r["state"][3:6])))
+        # Air-relative speed when recorded. Older recordings have none: their acceptance keeps using the
+        # inertial speed it was defined with, and the report names it as that.
+        recorded.append(r.get("true_airspeed_m_s") is not None)
+        speed.append(r["true_airspeed_m_s"] if recorded[-1] else float(np.linalg.norm(r["state"][3:6])))
     if not times or release_at is None:
         return {"passed": False, "transition_completed": False,
                 "reason": "No released physics frames"}
@@ -124,8 +142,8 @@ def analyse_transition(path, release_at, duration, initial_altitude, final_mode,
             "transition_completed": all(checks.values()),
             "free_duration_s": float(t[-1]),
             "longest_forward_without_lift_s": float(longest),
-            "max_true_airspeed_m_s": float(speed.max()),
-            "final_true_airspeed_m_s": float(speed[-1]),
+            "qualifying_intervals": qualifying_intervals(t, forward),
+            **_speeds(speed, recorded),
             "altitude_range_m": [float(altitude.min()), float(altitude.max())],
             "pitch_range_deg": [float(tilt[:, 1].min()), float(tilt[:, 1].max())],
             "peak_abs_pitch_deg": float(abs(tilt[:, 1]).max()),

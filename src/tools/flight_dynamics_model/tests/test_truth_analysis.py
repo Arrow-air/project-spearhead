@@ -89,6 +89,29 @@ ANALYSES = {
 SKIPS_BLANK_LINES = {"doublet", "back_transition", "hover_doublet"}
 
 
+def original_names(result):
+    """A report under the original's names: it held inertial speeds as true airspeed and no interval list."""
+    kind, text = result
+    report = json.loads(text) if kind == "report" else {}
+    if "speed_source" not in report:
+        return kind, report or text
+    assert [i["duration_s"] for i in report["qualifying_intervals"]] == [] or max(
+        i["duration_s"] for i in report["qualifying_intervals"]) == pytest.approx(
+        report.get("longest_hover_s", report.get("longest_forward_without_lift_s")), abs=1e-9)
+    for name in ("speed_source", "qualifying_intervals"):
+        report.pop(name)
+    for name in ("max", "final"):
+        values = [report.pop(f"{name}_{kind}_m_s", None) for kind in ("true_airspeed", "inertial_speed")]
+        values = [value for value in values if value is not None]
+        if values:
+            report[f"{name}_true_airspeed_m_s"] = max(values)
+    return kind, report
+
+
+def parsed(result):
+    return result[0], json.loads(result[1]) if result[0] == "report" else result[1]
+
+
 @pytest.fixture(scope="module")
 def logs(tmp_path_factory):
     made = {}
@@ -104,7 +127,7 @@ def test_reports_are_identical_to_the_original_analyses(logs, analysis):
     results = {}
     for log in ("flight", "blank", "short"):
         results[log] = outcome(old, logs[log], *args, **kwargs)
-        assert outcome(new, logs[log], *args, **kwargs) == results[log], (analysis, log)
+        assert original_names(outcome(new, logs[log], *args, **kwargs)) == parsed(results[log]), (analysis, log)
     assert results["flight"][0] == "report"  # the full log is analysed, not rejected
     # Blank lines are skipped by the doublet and back-transition analyses only, as before.
     assert (results["blank"][0] == "report") == (analysis in SKIPS_BLANK_LINES)
@@ -128,7 +151,7 @@ def _variant(source, directory, kind):
 def test_incomplete_and_empty_logs_behave_as_before(logs, tmp_path, analysis, kind):
     path = _variant(logs["flight"], tmp_path / kind, kind)
     new, old, args, kwargs = ANALYSES[analysis]
-    assert outcome(new, path, *args, **kwargs) == outcome(old, path, *args, **kwargs)
+    assert original_names(outcome(new, path, *args, **kwargs)) == parsed(outcome(old, path, *args, **kwargs))
 
 
 def test_release_unknown_still_reads_the_whole_log(logs, tmp_path):

@@ -13,6 +13,7 @@ import numpy as np
 from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .flight import parameters_match
+from .flight_record import add_flight_record
 from .lifecycle import handle_stop_signals, stop_firmware
 from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home, sitl_home_argument
 from .quad import quad_parameters, ground_home_matches
@@ -255,6 +256,8 @@ def run(args):
                           observed_parameters=observed, ground_home_confirmed=home_confirmed,
                           flight_start_s=takeoff_at, wall_s=time.monotonic()-started, simulated_s=physics.time,
                           errors=errors, final_mode=telemetry.get("HEARTBEAT",{}).get("custom_mode"))
+            if physics.failure is not None:
+                add_flight_record(report, output, physics.release_time, events=events, failure=manifest["failure"])
             (output / "events.json").write_text(json.dumps(events,indent=2)+"\n")
             (output / "report.json").write_text(json.dumps(report,indent=2)+"\n")
             print(json.dumps(report,indent=2),flush=True)

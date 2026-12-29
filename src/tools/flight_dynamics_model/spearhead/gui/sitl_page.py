@@ -122,6 +122,12 @@ def startup_activity(view):
     return {"title": title, "detail": detail, "elapsed_s": elapsed, "estimate": estimate}
 
 
+def flight_warnings(result):
+    """The warnings of the runner's flight record; older reports have none."""
+    record = (result or {}).get("flight_record")
+    return [str(text) for text in record.get("warnings") or []] if isinstance(record, dict) else []
+
+
 def flight_story(view):
     """Plain-language context from recorded state, never a second test verdict."""
     result = view.get("report") or {}
@@ -144,6 +150,9 @@ def flight_story(view):
                               f"{_reported(result.get('longest_hover_s'), ' s')} met the hover checks.")
                 else:
                     detail = "The recorded run met its simulation checks. Review the plots and detailed results below."
+                warnings = flight_warnings(result)
+                if warnings:
+                    return "Passed · with warnings", " ".join([detail, *warnings]), "warning", 2
                 return "Simulation checks passed", detail, "success", 2
             return "Simulation checks failed", "The aircraft did not meet all test criteria. Review the result and messages below.", "error", 2
         if view.get("run_id"):
@@ -382,7 +391,10 @@ def _signed(value, unit=""):
 
 
 def final_speed_label(result, row):
-    """Name the quantity behind a transition report's ``final_true_airspeed_m_s``.
+    """Name the quantity behind a transition report's final speed.
+
+    Current reports state it: ``speed_source``, with inertial speed under ``final_inertial_speed_m_s``.
+    Earlier reports hold every speed under ``final_true_airspeed_m_s``:
 
     - Forward to hover (``analyse_back_transition``): always inertial speed, the 3-D velocity
       magnitude, despite the historical key name.
@@ -393,6 +405,9 @@ def final_speed_label(result, row):
     """
     if result.get("test_kind") == "back_transition":
         return "Final inertial speed"
+    if result.get("speed_source") is not None:
+        return ("Final true airspeed" if result.get("final_true_airspeed_m_s") is not None else
+                "Final inertial speed (true airspeed not recorded)")
     if not isinstance(row, dict) or row.get("hold") is not False:
         return "Final speed"
     if row.get("true_airspeed_m_s") is not None:
@@ -404,14 +419,17 @@ def transition_result_text(result, row=None):
     """One-line transition verdict. Speeds are named for what the analysis measured.
 
     The forward-to-hover check uses inertial speed (the 3-D velocity magnitude): holding
-    position in a steady wind is a hover even though the true airspeed equals the wind. Its
-    report keeps the historical key ``final_true_airspeed_m_s`` for that value. See
-    ``final_speed_label`` for the forward transition. Values the report lacks are shown as
+    position in a steady wind is a hover even though the true airspeed equals the wind. Reports
+    from before ``final_inertial_speed_m_s`` hold that value under ``final_true_airspeed_m_s``.
+    See ``final_speed_label`` for the forward transition. Values the report lacks are shown as
     "unavailable"; a measured zero stays zero.
     """
-    label, final = final_speed_label(result, row), _reported(result.get("final_true_airspeed_m_s"), " m/s", digits=2)
+    speed = result.get("final_inertial_speed_m_s")
+    speed = result.get("final_true_airspeed_m_s") if speed is None else speed
+    label, final = final_speed_label(result, row), _reported(speed, " m/s", digits=2)
     outcome = "PASSED" if result.get("passed") else "FAILED"
     reason = f" · {result['reason']}" if isinstance(result.get("reason"), str) and result["reason"] else ""
+    reason += "".join(f" · {text}" for text in flight_warnings(result))
     if result.get("test_kind") == "back_transition":
         return (f"{outcome} · Accepted hover: {_reported(result.get('longest_hover_s'), ' s')} (requires 10 s) · "
                 f"{label} {final} · Pusher {_reported(result.get('final_pusher_fraction'), '%', scale=100)}{reason}")
