@@ -9,7 +9,7 @@ from ..dynamics import dynamics
 from ..force_moment import compute_force_moment_breakdown, force_moment_totals
 from ..propulsion import LiftLoads
 from ..rotations import euler_body_to_ned
-from . import SITL_HOME, ardupilot_isa_density
+from . import ardupilot_isa_density, sitl_home
 
 
 def common_control_alpha_bounds(params):
@@ -101,8 +101,9 @@ def ardupilot_pitot_airspeed(x, params, wind_ned=None):
         pitot = 0.
     elif pitot_aoa > max_pitot_aoa:
         pitot *= math.cos((pitot_aoa - max_pitot_aoa)*(math.pi/2)/(math.radians(90) - max_pitot_aoa))
-    altitude_amsl = SITL_HOME[2] - float(x[2])
-    return pitot*math.sqrt(params.rho/ardupilot_isa_density(altitude_amsl))
+    height = -float(x[2])
+    altitude_amsl = sitl_home(params)[2] + height
+    return pitot*math.sqrt(params.density_at(height)/ardupilot_isa_density(altitude_amsl))
 
 
 class Physics:

@@ -14,11 +14,14 @@ import time
 import numpy as np
 import yaml
 
-from . import DATASET, FIRMWARE_COMMIT, FIRMWARE_TAG, FIRMWARE_VERSION
+from . import DATASET, FIRMWARE_COMMIT, FIRMWARE_TAG, FIRMWARE_VERSION, sitl_home
 from .actuators import ActuatorMap, Channel
 from .physics import Physics, full_trim
 from .protocol import ServoFrame, encode_sensor
 from ..aircraft import PT15_PROFILES, aircraft_summary, load_aircraft_config
+from ..atmosphere import Atmosphere, equivalent_airspeed
+from ..params import with_atmosphere
+from ..propulsion import lift_curve
 
 CONFIG_ROOT = Path(__file__).resolve().parents[2] / "sitl_configs"
 # Startup (calibration, EKF, arming, motor start) takes about 50 simulated seconds.
@@ -89,7 +92,7 @@ def load_setup(path=None):
     config = yaml.safe_load(path.read_text())
     required = {"firmware", "aircraft", "aerodynamics", "cg_body_xyz_m", "speed_m_s",
                 "altitude_m", "max_step_s", "physics_rate_hz", "channels"}
-    if not isinstance(config, dict) or not required <= set(config) or set(config)-required-{"control_deflection_policy", "flight_regime", "ground_contact", "hover_trim", "wind", "failure", "pusher"}:
+    if not isinstance(config, dict) or not required <= set(config) or set(config)-required-{"control_deflection_policy", "flight_regime", "ground_contact", "hover_trim", "wind", "failure", "pusher", "atmosphere"}:
         raise ValueError("Invalid SITL configuration fields")
     if config["firmware"] != FIRMWARE_TAG or config["aerodynamics"] != DATASET:
         raise ValueError(f"This integration requires {FIRMWARE_TAG} and the new AeroDB")
@@ -99,8 +102,13 @@ def load_setup(path=None):
     # Optional pusher option of the profile; default is the profile's selected option.
     params = replace(load_aircraft_config(config["aircraft"], aerodynamics=DATASET, pusher=config.get("pusher")),
                      cg_body_xyz=cg)
+    if "atmosphere" in config:
+        params = with_atmosphere(params, Atmosphere.from_config(config["atmosphere"]))
+        lift_curve(params)   # refuses a lift curve that is valid at one density only
     if params.atmosphere is None:
         params = replace(params, rho=SITE_RHO)
+    else:
+        config["atmosphere"] = params.atmosphere.as_config()   # recorded even when the profile's default applies
     if (not params.use_aero_database or params.deflection_database_path is None
             or params.aerodb_reference.rho != AERO_REFERENCE_RHO
             or not np.array_equal(params.aerodb_reference.moment_center_body_xyz, [0, 0, 0])):
@@ -179,7 +187,14 @@ def load_setup(path=None):
                 "limitations": ["simulation CG (target, not measured); not a physical flight recommendation",
                                 "assumed unmeasured servo travel; provisional rates/inertia/pusher",
                                 "bootstrap hold is a protocol test, not controlled flight",
-                                "AP atmosphere is standard; FDM rho is fixed at 1.021"]}
+                                "AP atmosphere is standard; FDM rho is fixed at 1.021" if params.atmosphere is None else
+                                "Firmware barometer, EAS/TAS ratio and motor compensation use the standard atmosphere at "
+                                "every airfield temperature; the FDM and the pitot pressure use the selected air"]}
+    if params.atmosphere is not None:
+        manifest["atmosphere"] = {**params.atmosphere.record(), "home_lat_lon_elevation_m": list(sitl_home(params)),
+                                  "initial": params.atmosphere.at(-float(state[2])).as_dict(),
+                                  "initial_height_agl_m": -float(state[2]),
+                                  "requested_height_agl_m": float(config["altitude_m"])}
     source_root = Path(__file__).resolve().parents[1]
     if ground is not None:
         manifest["ground_contact"] = {"provisional": True, "datum_ned_z_m": 0, **asdict(ground)}
@@ -271,16 +286,21 @@ class Session:
                             "control_coverage": coverage,
                             "control_coverage_exceeded": coverage is not None and not coverage["within_measured_coverage"],
                             "alpha_deg": alpha, "beta_deg": beta, "true_airspeed_m_s": float(speed),
+                            "equivalent_airspeed_m_s": equivalent_airspeed(float(speed), rho),
+                            "air_density_kg_m3": rho,
                             "wind_ned_m_s": None if wind_ned is None else wind_ned.tolist(),
                             "failure_active": failure is not None and failure.active(self.physics),
                             "battery_consumed_mah": None if self.physics.battery is None else self.physics.battery.consumed_ah*1000}
+        if params.tail_increment is not None:
+            self.last_record["tail_increment_coverage"] = params.tail_increment.coverage(float(speed), alpha)
         if control is not commanded:
             self.last_record["commanded_control"] = asdict(commanded)
         if params.pusher_installed and params.pusher_system is not None:
             from ..propulsion import pusher_performance
             pusher = pusher_performance(control, params, float(v_air[0]), rho)
             self.last_record["pusher"] = {
-                "thrust_n": pusher["thrust_n"], "current_a": pusher["current_a"],
+                "thrust_n": pusher["thrust_n"], "current_a": pusher["current_a"], "rpm": pusher["rpm"],
+                "duty": pusher["effective_duty"], "limited": bool(pusher["limited"]),
                 "sustainable_current_a": params.pusher_system.sustainable_current_a,
                 "current_limit_label": params.pusher_system.current_limit_label,
                 "above_sustainable_current": bool(pusher.get("above_sustainable_current", False))}

@@ -25,7 +25,8 @@ def replay(directory, *, max_seconds=None):
     # Source mismatches must be visible even if the trajectory still agrees.
     source_match = current["fdm_source_sha256"] == manifest["fdm_source_sha256"]
     physical_modules = ["aero.py", "aerodb.py", "deflections.py", "aircraft.py", "controls.py", "dynamics.py",
-                        "force_moment.py", "params.py", "propulsion.py", "rotations.py",
+                        "force_moment.py", "params.py", "propulsion.py", "rotations.py", "atmosphere.py", "lift_motor.py",
+                        "pusher.py", "tail_incidence.py",
                         "sitl/physics.py", "sitl/actuators.py"]
     physics_source_match = all(current["fdm_source_sha256"][name] ==
                                manifest["fdm_source_sha256"].get(name) for name in physical_modules)

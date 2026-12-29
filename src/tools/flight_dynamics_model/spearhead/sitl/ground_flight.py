@@ -14,8 +14,8 @@ from .backend import CONFIG_ROOT, Session, load_setup, serve, sha256, verify_fir
 from .__main__ import telemetry_record
 from .flight import parameters_match
 from .lifecycle import handle_stop_signals, stop_firmware
-from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, sitl_home_argument
-from .quad import GROUND_HOME, quad_parameters, ground_home_matches
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home, sitl_home_argument
+from .quad import quad_parameters, ground_home_matches
 from .lifecycle import mark_simulation_ended
 from .truth_log import records
 
@@ -46,7 +46,7 @@ class GroundMission:
             common = (link.target_system, link.target_component, seq)
             # Plane accepts INT items even when its legacy request message is used.
             link.mav.mission_item_int_send(*common, 6, command, 0, 1, dwell, 0, 0, 0,
-                                          round(GROUND_HOME[0]*1e7), round(GROUND_HOME[1]*1e7), altitude)
+                                          round(SITL_HOME[0]*1e7), round(SITL_HOME[1]*1e7), altitude)
             self.sent.add(seq)
         elif kind == "MISSION_ACK":
             if message.type != 0 or self.sent != set(range(len(self.items))):
@@ -93,7 +93,7 @@ def run(args):
     output = Path(args.output).resolve(); output.mkdir(parents=True, exist_ok=False)
     firmware = verify_firmware(args.binary)
     params = quad_parameters(manifest["trim_control"]["lift_throttle"], CONFIG_ROOT / "quad_hover_controller.json",
-                            ardupilot_density_ratio(-physics.state[2]))
+                            ardupilot_density_ratio(-physics.state[2], physics.params))
     params.update(SERVO3_FUNCTION=70, SERVO3_MIN=mapping.pusher.minimum,
                   SERVO3_MAX=mapping.pusher.maximum, SERVO3_TRIM=mapping.pusher.minimum,
                   Q_GUIDED_MODE=1, Q_OPTIONS=65536, Q_NAVALT_MIN=2,
@@ -101,10 +101,11 @@ def run(args):
     overlay = output / "quad.parm"
     overlay.write_text((CONFIG_ROOT / PARAMETER_FILE).read_text()+"\n"+
                        "\n".join(f"{key} {value}" for key, value in params.items())+"\n")
+    ground_home = sitl_home(physics.params)
     mission = GroundMission(manifest["config"]["altitude_m"], args.duration)
     manifest.update(firmware=firmware, test_kind="quad_ground", interactive=False,
                     scenario_options={"hover_duration_s": args.duration}, parameter_overlay=params,
-                    parameter_sha256=sha256(overlay), ground_home_lat_lon_alt_m=list(GROUND_HOME),
+                    parameter_sha256=sha256(overlay), ground_home_lat_lon_alt_m=list(ground_home),
                     mission=mission.items, forced_arm=False, bootstrap="Free ground physics from first frame; normal arm; AUTO VTOL mission",
                     limitations=manifest["limitations"]+["No battery sag, rotor transient, ground effect or measured gear calibration"])
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
@@ -144,7 +145,7 @@ def run(args):
         worker = threading.Thread(target=backend, daemon=True); worker.start()
         try:
             with (output / "sitl.log").open("x") as slog, (output / "telemetry.jsonl").open("x") as tlog:
-                command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1", "--home", sitl_home_argument(),
+                command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1", "--home", sitl_home_argument(params=physics.params),
                            "--rate", "200", "--speedup", "1", "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(overlay), "--wipe"]
                 if args.rc_in_port is not None:
@@ -192,7 +193,7 @@ def run(args):
                         elif kind == "PARAM_VALUE" and msg.param_id in params:
                             observed[msg.param_id] = msg.param_value
                         elif kind == "HOME_POSITION" and home_requested:
-                            home_confirmed = ground_home_matches(msg.to_dict())
+                            home_confirmed = ground_home_matches(msg.to_dict(), physics.params)
                         elif kind == "COMMAND_ACK" and msg.command == 400:
                             arm_ack = msg.result == 0; event("arm_ack", result=msg.result)
                         elif kind == "STATUSTEXT":
@@ -206,7 +207,7 @@ def run(args):
                         continue
                     if now > 22 and not home_requested:
                         link.mav.command_int_send(link.target_system,link.target_component,0,179,0,0,0,0,0,0,
-                                                  round(GROUND_HOME[0]*1e7),round(GROUND_HOME[1]*1e7),GROUND_HOME[2])
+                                                  round(ground_home[0]*1e7),round(ground_home[1]*1e7),ground_home[2])
                         home_requested = True; event("ground_home_requested")
                     if home_confirmed and not mission.accepted:
                         mission.update(link, msg, now)

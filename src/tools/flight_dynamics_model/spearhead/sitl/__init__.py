@@ -23,10 +23,26 @@ DATASET = "tail_update_2026_10_07"
 SITL_HOME = (39.858200, 32.546000, 1125.0)  # latitude deg, longitude deg, altitude m AMSL
 
 
-def sitl_home_argument(heading_deg=0):
-    """Return the ArduPilot --home argument for the configured test field."""
-    latitude, longitude, altitude = SITL_HOME
-    return f"{latitude:.6f},{longitude:.6f},{altitude:g},{heading_deg:g}"
+def sitl_home(params=None):
+    """(latitude, longitude, elevation) of the simulated airfield.
+
+    The elevation is the one of the aircraft's atmosphere, so that firmware, sensors and FDM share
+    one height above sea level. Latitude and longitude stay at the Ankara field: the FDM has flat
+    ground, constant gravity and no terrain, so they only place the origin.
+    """
+    atmosphere = getattr(params, "atmosphere", None)
+    return SITL_HOME if atmosphere is None else (*SITL_HOME[:2], atmosphere.elevation_m)
+
+
+def sitl_home_argument(heading_deg=0, params=None):
+    """Return the ArduPilot --home argument for the simulated airfield."""
+    latitude, longitude, altitude = sitl_home(params)
+    return f"{latitude:.6f},{longitude:.6f},{altitude:.8g},{heading_deg:g}"
+
+
+def home_altitude_matches(altitude_mm, params=None):
+    """HOME_POSITION altitude against the airfield; the firmware truncates it to a centimetre."""
+    return abs(altitude_mm-sitl_home(params)[2]*1000) < 11
 
 
 def ardupilot_isa_density(altitude_amsl_m):
@@ -37,10 +53,13 @@ def ardupilot_isa_density(altitude_amsl_m):
     return 1.225*(temperature/288.15)**(9.80665/(0.0065*287.053072) - 1.0)
 
 
-def ardupilot_density_ratio(height_above_home_m):
-    """AHRS air-density ratio ArduPlane 4.7 uses for motor compensation at a height above SITL_HOME.
+def ardupilot_density_ratio(height_above_home_m, params=None):
+    """AHRS air-density ratio ArduPlane 4.7 uses for motor compensation at a height above the airfield.
+
+    The firmware takes the density of the standard atmosphere at its altitude above sea level. It has
+    no input for the air temperature, so on a hot day this is not the density the FDM flies in.
 
     AP_Motors multiplies VTOL throttle and attitude outputs by 1/ratio (density
     compensation), so hover thrust derived for the FDM must include this factor.
     """
-    return ardupilot_isa_density(SITL_HOME[2] + height_above_home_m)/1.225
+    return ardupilot_isa_density(sitl_home(params)[2] + height_above_home_m)/1.225

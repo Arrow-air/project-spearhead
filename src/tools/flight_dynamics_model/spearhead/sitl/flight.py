@@ -13,7 +13,7 @@ import numpy as np
 from ..aircraft import PT15_PROFILES
 from ..controls import Control
 from ..dynamics import dynamics
-from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, home_altitude_matches, sitl_home, sitl_home_argument
 from .backend import CONFIG_ROOT, Session, fdm_commit, default_wall_timeout, load_setup, serve, sha256, verify_firmware
 from .__main__ import telemetry_record
 from .metrics import analyse_truth, analyse_elevator_truth, command_at, elevator_at
@@ -152,6 +152,19 @@ def firmware_pitot_speed(telemetry, timestamps, observed, now, max_age_s=2.):
     return None
 
 
+def minimum_release_pitot(params, height_m):
+    """Firmware airspeed (equivalent) that shows a valid pitot before release.
+
+    The check means 20 m/s of true airspeed; every forward start is at 22 m/s or more. Setups without
+    an atmosphere keep the fixed number they were flown with (20.0 m/s EAS is 21.9 m/s TAS at their
+    1.021 kg/m^3).
+    """
+    if params.atmosphere is None:
+        return 20.
+    from ..atmosphere import equivalent_airspeed
+    return equivalent_airspeed(20., params.density_at(height_m))
+
+
 def run(args):
     from pymavlink import mavutil
     default_config = "elevator_demo.yaml" if args.scenario == "elevator" else "fixed_wing_control.yaml"
@@ -159,6 +172,7 @@ def run(args):
     if manifest["config"].get("flight_regime", "fixed_wing") != "fixed_wing":
         raise ValueError("Fixed-wing runner requires a forward-trim initial point")
     initial = physics.state.copy()
+    home = sitl_home(physics.params)
     stationary, air_start_state = startup_states(initial, args.perturb_roll, args.perturb_pitch)
     trim = Control(**manifest["trim_control"])
     firmware = verify_firmware(args.binary)
@@ -182,7 +196,7 @@ def run(args):
         from .transition import transition_parameters
         forward_params = params
         params = quad_parameters(hover_collective(physics.params, physics.params.density_at(-physics.state[2])), CONFIG_ROOT / "quad_hover_controller.json",
-                                ardupilot_density_ratio(-physics.state[2]))
+                                ardupilot_density_ratio(-physics.state[2], physics.params))
         params.update(transition_parameters(parameter_set))
         params.update({key: value for key, value in forward_params.items() if not key.startswith(
             ("RC", "FLTMODE", "ARMING", "AHRS", "EK3"))})
@@ -268,7 +282,7 @@ def run(args):
         try:
             with (output / "sitl.log").open("x") as sitl_log, (output / "telemetry.jsonl").open("x") as tlog:
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1",
-                           "--home", sitl_home_argument(), "--rate", "200",
+                           "--home", sitl_home_argument(params=physics.params), "--rate", "200",
                            "--speedup", "1", "--instance", str(args.instance), "--sim-port-out", str(args.port),
                            "--base-port", str(args.mavlink_port), "--defaults", str(parameter_path), "--wipe"]
                 if args.rc_in_port is not None:
@@ -326,7 +340,7 @@ def run(args):
                             if msg.flags & 63 != 63 or msg.flags & (1024 | 32768):
                                 raise RuntimeError("EKF lost navigation validity during flight")
                         elif kind == "HOME_POSITION" and home_requested:
-                            home_confirmed = abs(msg.altitude-SITL_HOME[2]*1000) < 10
+                            home_confirmed = home_altitude_matches(msg.altitude, physics.params)
                         elif kind == "COMMAND_ACK" and msg.command == 400:
                             arm_ack = msg.result == 0
                             event("arm_ack", result=msg.result)
@@ -350,9 +364,9 @@ def run(args):
                         raise RuntimeError("Stationary pitot calibration not confirmed")
                     if now > 22 and not home_requested:
                         link.mav.command_long_send(link.target_system, link.target_component, 179, 0,
-                                                  0, 0, 0, 0, SITL_HOME[0], SITL_HOME[1], SITL_HOME[2])
+                                                  0, 0, 0, 0, *home)
                         home_requested = True
-                        event("ground_home_requested", altitude_m=SITL_HOME[2])
+                        event("ground_home_requested", altitude_m=home[2])
                     # Keep controllers reset in MANUAL during artificial hold;
                     # holding a nonzero FBWA error for 25 s would wind up I.
                     desired_mode = bootstrap_mode(args.scenario, armed_at, now)
@@ -407,7 +421,7 @@ def run(args):
                             raise RuntimeError("Arming ACK not confirmed before release")
                         pitot_speed = (firmware_pitot_speed(telemetry, telemetry_times, observed, now) if prototype else
                                        telemetry.get("AIRSPEED", {}).get("airspeed"))
-                        if air_started_at is None or pitot_speed is None or pitot_speed < 20:
+                        if air_started_at is None or pitot_speed is None or pitot_speed < minimum_release_pitot(physics.params, -initial[2]):
                             raise RuntimeError("Pitot airspeed invalid before release")
                         if args.scenario == "manual" and (len(signs) != 6 or not all(r["passed"] for r in signs.values())):
                             raise RuntimeError("Manual surface direction check failed")

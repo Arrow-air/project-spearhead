@@ -22,9 +22,7 @@ from ..propulsion import lift_curve, lift_propulsion
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
 
-from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, SITL_HOME, ardupilot_density_ratio, sitl_home_argument
-
-GROUND_HOME = SITL_HOME
+from . import FIRMWARE_SW_VERSION, PARAMETER_FILE, ardupilot_density_ratio, home_altitude_matches, sitl_home, sitl_home_argument
 
 PARAMETER_RENAMES = {"Q_P_JERK_NE": "Q_P_NE_JERK", "Q_P_JERK_D": "Q_P_D_JERK"}
 
@@ -73,11 +71,12 @@ def quad_throttle_pwm(mode, hover_thrust, *, minimum=1000, maximum=2000, dead_zo
     return round(low+(maximum-low)*hover_thrust) if mode in (17, 23) else 1500
 
 
-def ground_home_matches(message):
+def ground_home_matches(message, params=None):
     """Check HOME_POSITION against the ground datum, allowing float32 lat/lon rounding."""
-    return (abs(message.get("latitude", 0)/1e7-GROUND_HOME[0]) < 2e-6
-            and abs(message.get("longitude", 0)/1e7-GROUND_HOME[1]) < 2e-6
-            and abs(message.get("altitude", 0)-GROUND_HOME[2]*1000) < 10)
+    latitude, longitude, _ = sitl_home(params)
+    return (abs(message.get("latitude", 0)/1e7-latitude) < 2e-6
+            and abs(message.get("longitude", 0)/1e7-longitude) < 2e-6
+            and home_altitude_matches(message.get("altitude", 0), params))
 
 
 def hover_hold_ceiling(start_altitude):
@@ -137,7 +136,8 @@ def run(args):
     firmware = verify_firmware(args.binary)
     collective = manifest["trim_control"]["lift_throttle"]
     baseline = CONFIG_ROOT / "quad_hover_controller.json"
-    params = quad_parameters(collective, baseline, ardupilot_density_ratio(-physics.state[2]))
+    params = quad_parameters(collective, baseline, ardupilot_density_ratio(-physics.state[2], physics.params))
+    ground_home = sitl_home(physics.params)
     plan = hover_doublet_plan(doublet, params) if doublet else None
     forward_params = {}
     if transition:
@@ -153,7 +153,7 @@ def run(args):
     manifest.update(firmware=firmware, test_kind="interactive_session" if interactive else "quad_hover", interactive=interactive,
                     scenario_options={"duration_s": args.duration},
                     requires_controls_ready=interactive, commandable_modes=QUADPLANE_MODES,
-                    ground_home_lat_lon_alt_m=list(GROUND_HOME),
+                    ground_home_lat_lon_alt_m=list(ground_home),
                     parameter_overlay=params, parameter_sha256=sha256(overlay),
                     controller_log_path=str(baseline), controller_log_sha256=sha256(baseline),
                     parameter_renames=PARAMETER_RENAMES,
@@ -226,7 +226,7 @@ def run(args):
         try:
             with (output / "sitl.log").open("x") as slog, (output / "telemetry.jsonl").open("x") as tlog:
                 command = [str(Path(args.binary).resolve()), "--model", "JSON:127.0.0.1",
-                           "--home", sitl_home_argument(), "--rate", "200", "--speedup", "1",
+                           "--home", sitl_home_argument(params=physics.params), "--rate", "200", "--speedup", "1",
                            "--sim-port-out", str(args.port), "--base-port", str(args.mavlink_port),
                            "--defaults", str(overlay), "--wipe"]
                 if args.rc_in_port is not None:
@@ -278,7 +278,7 @@ def run(args):
                         elif kind == "PARAM_VALUE" and msg.param_id in critical:
                             observed[msg.param_id] = msg.param_value
                         elif kind == "HOME_POSITION" and home_requested:
-                            home_confirmed = ground_home_matches(msg.to_dict())
+                            home_confirmed = ground_home_matches(msg.to_dict(), physics.params)
                             if release_at is not None and not home_confirmed:
                                 raise RuntimeError("Firmware ground home changed unexpectedly")
                         elif kind == "COMMAND_ACK" and msg.command == 400:
@@ -293,9 +293,9 @@ def run(args):
                     now = physics.time
                     if now > 22 and not home_requested:
                         link.mav.command_int_send(link.target_system, link.target_component, 0, 179, 0, 0,
-                                                  0,0,0,0,round(GROUND_HOME[0]*1e7),round(GROUND_HOME[1]*1e7),GROUND_HOME[2])
+                                                  0,0,0,0,round(ground_home[0]*1e7),round(ground_home[1]*1e7),ground_home[2])
                         home_requested = True
-                        event("ground_home_requested", latitude=GROUND_HOME[0], longitude=GROUND_HOME[1], altitude_m=GROUND_HOME[2])
+                        event("ground_home_requested", latitude=ground_home[0], longitude=ground_home[1], altitude_m=ground_home[2])
                     desired_mode = 18 if release_at is not None and now-release_at >= 3 else 17
                     if transition and release_at is not None and now-release_at >= 3:
                         desired_mode, _ = transition_command(now-release_at, telemetry["HEARTBEAT"]["custom_mode"], forward_confirmed_at)
