@@ -173,6 +173,8 @@ def run(args):
     if manifest["config"].get("flight_regime", "fixed_wing") != "fixed_wing":
         raise ValueError("Fixed-wing runner requires a forward-trim initial point")
     initial = physics.state.copy()
+    # Firmware settings and the trim record refer to the flight through the air, not over the ground.
+    trimmed = physics.trimmed_state.copy()
     home = sitl_home(physics.params)
     stationary, air_start_state = startup_states(initial, args.perturb_roll, args.perturb_pitch)
     trim = Control(**manifest["trim_control"])
@@ -189,8 +191,8 @@ def run(args):
     if back_transition and (not prototype or len(mapping.lift) != 4):
         raise ValueError("Forward-to-hover requires PT1.5 with four mapped lift motors")
     parameter_set = getattr(args, "forward_parameters", None) or "first_transition_2026_10_09"
-    params = (prototype_forward_parameters(mapping, initial, trim, parameter_set) if prototype else
-              flight_parameters(mapping, initial, trim))
+    params = (prototype_forward_parameters(mapping, trimmed, trim, parameter_set) if prototype else
+              flight_parameters(mapping, trimmed, trim))
     if back_transition:
         from .quad import quad_parameters
         from ..propulsion import hover_collective
@@ -214,8 +216,8 @@ def run(args):
                     fdm_commit=fdm_commit())
     if prototype:
         manifest["forward_parameter_set"] = parameter_set
-        manifest["forward_trim"] = {"speed_m_s": float(np.linalg.norm(initial[3:6])),
-                                    "state": initial.tolist(), "control": manifest["trim_control"]}
+        manifest["forward_trim"] = {"speed_m_s": float(np.linalg.norm(trimmed[3:6])),
+                                    "state": trimmed.tolist(), "control": manifest["trim_control"]}
         manifest["limitations"].append("Forward trim air start with lift off; only fixed-wing mode commands available")
     if plan:
         manifest.update(test_kind="control_doublet", doublet_plan=plan)
@@ -251,7 +253,7 @@ def run(args):
                    round(mapping.pusher.minimum+(mapping.pusher.maximum-mapping.pusher.minimum)*trim.throttle),
                    params["SERVO4_TRIM"], *([0]*12)]
     neutral_control = mapping.control(neutral_pwm)
-    base_accel = dynamics(0, initial, physics.params, neutral_control)[9:12]
+    base_accel = dynamics(0, trimmed, physics.params, neutral_control)[9:12]
     mode = 0 if args.scenario in ("manual", "elevator") else 5
     started = time.monotonic()
 
@@ -399,7 +401,7 @@ def run(args):
                                 key = f"{channel+1}:{sign:+d}"
                                 if stage_time-phase > .6 and key not in signs:
                                     actual = mapping.control(session.last_frame.pwm)
-                                    acceleration = dynamics(0, initial, physics.params, actual)[9:12] - base_accel
+                                    acceleration = dynamics(0, trimmed, physics.params, actual)[9:12] - base_accel
                                     axis = {0: 0, 1: 1, 3: 2}[channel]
                                     signs[key] = {"passed": bool(acceleration[axis]*sign > 0),
                                                   "rc_channel": channel+1, "rc_delta_us": sign*20,
@@ -467,8 +469,8 @@ def run(args):
                         x = physics.state.copy()
                         if abs(np.rad2deg(x[6])) > (60 if interactive or back_transition else 20) or abs(np.rad2deg(x[7])) > (60 if back_transition else 45 if interactive else 15):
                             raise RuntimeError("Diagnostic attitude envelope exceeded")
-                        if back_transition and (not 5 < -x[2] < 120 or np.linalg.norm(x[3:6]) > 30):
-                            raise RuntimeError("Forward-to-hover diagnostic altitude/speed envelope exceeded")
+                        if back_transition and (not 5 < -x[2] < 120 or physics.true_airspeed() > 30):
+                            raise RuntimeError("Forward-to-hover diagnostic altitude/airspeed envelope exceeded")
                         if now-release_at >= args.duration:
                             break
                 else:

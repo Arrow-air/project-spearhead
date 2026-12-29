@@ -267,7 +267,10 @@ class FlightSetup:
             if self.maneuver != "back_transition":
                 data["channels"].pop("lift")
         if self.wind_speed_m_s or self.gust_m_s:
+            # Forward starts fly in the wind from the air start. Hover and ground starts keep their
+            # ground-relative initial condition, so the wind reaches them at release.
             data["wind"] = {"speed_m_s": float(self.wind_speed_m_s), "from_deg": float(self.wind_from_deg),
+                            "onset": "air_start" if self.is_forward else "release",
                             "gusts": [{"start_s": GUST_START_S, "duration_s": GUST_DURATION_S,
                                        "speed_m_s": float(self.gust_m_s), "from_deg": float(self.wind_from_deg)}]
                             if self.gust_m_s else []}

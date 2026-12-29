@@ -87,6 +87,12 @@ def check_pusher_endpoints(channel, system):
                          f"output limit {system.output_limit:.0%}); got {channel.minimum}-{channel.maximum} us")
 
 
+WIND_INITIALIZATION = {
+    "air_start": "ambient: present from the air start, before release; ground velocity = trimmed velocity through the air + "
+                 "steady wind; heading unchanged",
+    "release": "step: still air until release, then the full steady wind at once"}
+
+
 def load_setup(path=None):
     path = Path(path or CONFIG_ROOT / "fixed_wing_new.yaml").resolve()
     config = yaml.safe_load(path.read_text())
@@ -164,9 +170,16 @@ def load_setup(path=None):
     from .battery import BatteryModel
     from ..wind import WindField
     wind = WindField.from_config(config.get("wind"))
+    trimmed = state
+    if wind is not None and wind.onset == "air_start":
+        if regime != "fixed_wing":
+            raise ValueError("Wind from the air start needs an airborne forward start; hover and ground starts use onset release")
+        from .physics import inertial_state
+        state = inertial_state(trimmed, wind.steady())
     physics = Physics(params, state, hold=regime != "ground", max_step=config["max_step_s"], ground=ground,
                       battery=BatteryModel.from_params(params) if params.lift_system is not None else None,
                       wind=wind)
+    physics.trimmed_state = trimmed   # velocity relative to the air; equals the state without an ambient wind
     from .failures import Failure
     physics.failure = Failure.from_config(config.get("failure"))
     if physics.failure is not None and physics.failure.kind.startswith("lift_") and not mapping.lift:
@@ -176,6 +189,7 @@ def load_setup(path=None):
                 "database_sha256": sha256(params.aero_database_path),
                 "deflections_sha256": sha256(params.deflection_database_path),
                 "initial_state": state.tolist(), "trim_control": asdict(control),
+                **({"initial_air_relative_velocity_m_s": trimmed[3:6].tolist()} if trimmed is not state else {}),
                 "control_model": {"deflection_policy": policy,
                                   "assumed_travel_deg": {name: getattr(mapping, name).travel_deg
                                                          for name in ("elevator", "aileron", "rudder")},
@@ -183,6 +197,7 @@ def load_setup(path=None):
                                   "extrapolation": "continue measured endpoint slopes; alpha/beta held"},
                 "failure": None if physics.failure is None else {**physics.failure.as_config(), "time_reference": "seconds after release (ground: after lift spin-up)"},
                 "wind": None if wind is None or wind.calm else {**wind.as_config(), "time_reference": "seconds after release (ground: after lift spin-up)",
+                                                                 "initialization": WIND_INITIALIZATION[wind.onset],
                                                                  "model": "uniform steady wind plus 1-cosine gusts; no turbulence or shear"},
                 "limitations": ["simulation CG (target, not measured); not a physical flight recommendation",
                                 "assumed unmeasured servo travel; provisional rates/inertia/pusher",
@@ -245,7 +260,7 @@ class Session:
         control = self.mapping.control(frame.pwm)
         air_start_applied = self.pending_air_start is not None
         if air_start_applied:
-            self.physics.state = self.pending_air_start
+            self.physics.begin_air_start(self.pending_air_start)
             self.pending_air_start = None
         released = self.release_requested.is_set() and self.physics.hold
         if released:

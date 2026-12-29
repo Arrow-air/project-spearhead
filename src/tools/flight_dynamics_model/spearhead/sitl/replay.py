@@ -54,7 +54,7 @@ def replay(directory, *, max_seconds=None):
             if row.get("bootstrap_air_start"):
                 if not previous["hold"]:
                     raise ValueError("Unexpected air-start in free flight")
-                physics.state = np.array(manifest["bootstrap_air_start_state"])
+                physics.begin_air_start(np.array(manifest["bootstrap_air_start_state"]))
             if not previous["hold"] and row["hold"]:
                 raise ValueError("Hold cannot resume after release")
             physics.hold = row["hold"]

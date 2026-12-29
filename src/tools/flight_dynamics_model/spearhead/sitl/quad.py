@@ -346,8 +346,8 @@ def run(args):
                         x = physics.state.copy()
                         if np.max(abs(np.rad2deg(x[6:8]))) > (60 if interactive or transition else 20) or not 5 < -x[2] < (120 if interactive or transition or plan else hold_ceiling):
                             raise RuntimeError("QuadPlane diagnostic envelope exceeded (attitude or altitude; ground contact is not modelled)")
-                        if transition and np.linalg.norm(x[3:6]) > 30:
-                            raise RuntimeError("Transition diagnostic exceeded the 30 m/s test-speed limit")
+                        if transition and physics.true_airspeed() > 30:
+                            raise RuntimeError("Transition diagnostic exceeded the 30 m/s true-airspeed limit")
                         if now-release_at >= args.duration:
                             break
                 else:

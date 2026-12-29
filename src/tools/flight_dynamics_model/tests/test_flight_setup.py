@@ -259,7 +259,7 @@ def test_wind_gust_and_failure_reach_the_runner_configuration(tmp_path):
     setup = FlightSetup(initial_point="hover20", maneuver="hold", wind_speed_m_s=6, wind_from_deg=270,
                         gust_m_s=3, failure="lift_fr_out", failure_time_s=30)
     config = setup.config()
-    assert config["wind"] == {"speed_m_s": 6., "from_deg": 270., "gusts": [
+    assert config["wind"] == {"speed_m_s": 6., "from_deg": 270., "onset": "release", "gusts": [
         {"start_s": 20., "duration_s": 3., "speed_m_s": 3., "from_deg": 270.}]}
     assert config["failure"] == {"kind": "lift_fr_out", "start_s": 30.}
     path = tmp_path / "conditions.yaml"; path.write_text(yaml.safe_dump(config))

@@ -1053,7 +1053,7 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
                     with ui.element("div").classes("fd-plan-group"):
                         with ui.row().classes("items-center gap-1 no-wrap"):
                             rail_title("air", "Environment")
-                            info_note(ui, "Environment information", f"The air follows the 1976 standard atmosphere up from the airfield. A temperature other than standard shifts the whole profile; the airfield keeps the standard pressure of its elevation (QNH 1013.25 hPa). Density then follows the aircraft's height during the flight. Wind from is meteorological: the direction the wind blows from, clockwise from north. From 0° the air moves south. The gust is a 1-cosine gust added to the steady wind in the same direction; it starts {GUST_START_S:g} s after release (ground starts: after lift spin-up) and lasts {GUST_DURATION_S:g} s. Its timing is fixed.")
+                            info_note(ui, "Environment information", f"The air follows the 1976 standard atmosphere up from the airfield. A temperature other than standard shifts the whole profile; the airfield keeps the standard pressure of its elevation (QNH 1013.25 hPa). Density then follows the aircraft's height during the flight. Wind from is meteorological: the direction the wind blows from, clockwise from north. From 0° the air moves south. A forward start is trimmed in the moving air and drifts with it; hover and ground starts meet the wind in one step at release. The gust is a 1-cosine gust added to the steady wind in the same direction; it starts {GUST_START_S:g} s after release (ground starts: after lift spin-up) and lasts {GUST_DURATION_S:g} s. Its timing is fixed.")
                         rail_label("Atmosphere")
                         atmosphere = ui.select(ATMOSPHERES, value=preset.atmosphere).props(field + ' aria-label="Atmosphere preset"').classes("w-full fd-plan-field")
                         with ui.element("div").classes("fd-plan-pair"):
@@ -1943,7 +1943,9 @@ def register_sitl_page(ui, pool, render_shell, *, public=False):
             if wind or gust.value:
                 frm = (wind_from.value or 0) % 360
                 names = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
-                put(wind_text, f"From {frm:g}° ({names[round(frm/45) % 8]}) · the air moves toward {names[round((frm+180)/45) % 8]} · world frame")
+                put(wind_text, f"From {frm:g}° ({names[round(frm/45) % 8]}) · the air moves toward {names[round((frm+180)/45) % 8]} · world frame · " +
+                    ("present from the start: the aircraft starts trimmed in the moving air" if setup is not None and setup.is_forward else
+                     "begins in one step at release"))
             else:
                 put(wind_text, "Calm")
             gust_event = next((e for e in events["events"] if e["kind"] == "gust"), None)
