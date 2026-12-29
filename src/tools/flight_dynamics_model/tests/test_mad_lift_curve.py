@@ -58,6 +58,7 @@ def test_rebuilt_curve_reproduces_the_sheet_and_the_stored_files(tmp_path):
     ankara = builder.operating_point(model, 48., .65, 1.021)
     assert ankara["thrust_n"] < .9*sea["thrust_n"] and ankara["rpm"] > sea["rpm"]
     assert ankara["current_a"] < sea["current_a"]
+    assert stored["diameter_m"] == model["diameter_m"]
 
 
 def test_profile_uses_the_curve_over_the_12s_range():

@@ -35,7 +35,7 @@ def moment_budget(params, state, control, wind_ned=(0., 0., 0.)):
     cg = params.cg_body_xyz
     rho = params.density_at(-float(state[2]))
     budget = {}
-    _, _, samples = lift_propulsion(control, params)
+    _, _, samples = lift_propulsion(control, params, rho)
     lift = params.lift_system
     for name, position, sign, sample in zip(ROTORS, lift.positions_body_m, lift.reaction_torque_signs, samples):
         force = np.array([0., 0., -sample["thrust_n"]])

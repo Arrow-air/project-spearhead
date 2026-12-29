@@ -35,7 +35,7 @@ def test_hover_setup_balances_actual_four_motor_wrench_with_pusher_off():
     assert control.throttle == 0
     assert [channel.number for channel in mapping.lift] == [5, 8, 6, 7]
     assert physics.params.mass == 24.0
-    assert control.lift_throttle == pytest.approx(.6736606510969568)
+    assert control.lift_throttle == pytest.approx(.6547825994551444)  # 24 kg at 1145 m, standard air
     np.testing.assert_allclose(dynamics(0, physics.state, physics.params, control), 0, atol=1e-12)
     assert manifest["config"]["flight_regime"] == "hover"
 

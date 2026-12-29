@@ -136,17 +136,21 @@ class Physics:
     def _frame_lift_loads(self, control):
         """LiftLoads for this frame, or the previous frame's if its inputs were bit-identical.
 
-        Lift loads are a pure function of the lift commands and the parameters, so equal
-        inputs give the same result; in forward flight the commands stay at zero for
-        thousands of frames. The key holds the exact bits (float.hex keeps -0.0 apart from
-        0.0) and the parameter object itself; the cache belongs to this flight only.
+        Lift loads are a pure function of the lift commands, the parameters and the air
+        density, so equal inputs give the same result. The key holds the exact bits
+        (float.hex keeps -0.0 apart from 0.0) and the parameter object itself; the cache
+        belongs to this flight only. Stopped lift motors give no load in any air, so forward
+        flight reuses one result for thousands of frames although the density varies.
         """
         motors = control.lift_motor_throttles
-        key = (float(control.lift_throttle).hex(), None if motors is None else tuple(float(v).hex() for v in motors))
+        rho = self.params.density_at(-float(self.state[2]))
+        running = control.lift_throttle != 0 or any(motors or ())
+        key = (float(control.lift_throttle).hex(), None if motors is None else tuple(float(v).hex() for v in motors),
+               rho.hex() if running else None)
         last = self._last_lift
         if last is not None and last[0] is self.params and last[1] == key:
             return last[2]
-        loads = LiftLoads.evaluate(control, self.params)
+        loads = LiftLoads.evaluate(control, self.params, rho)
         self._last_lift = (self.params, key, loads)
         return loads
 

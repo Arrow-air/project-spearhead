@@ -181,7 +181,7 @@ def run(args):
         from ..propulsion import hover_collective
         from .transition import transition_parameters
         forward_params = params
-        params = quad_parameters(hover_collective(physics.params), CONFIG_ROOT / "quad_hover_controller.json",
+        params = quad_parameters(hover_collective(physics.params, physics.params.density_at(-physics.state[2])), CONFIG_ROOT / "quad_hover_controller.json",
                                 ardupilot_density_ratio(-physics.state[2]))
         params.update(transition_parameters(parameter_set))
         params.update({key: value for key, value in forward_params.items() if not key.startswith(

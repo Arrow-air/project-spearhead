@@ -35,6 +35,7 @@
   ],
   "equations": "The manufacturer sheet (`data/propulsion/mad_v8013_150_fluxer26_source.json`)\ngives one 48 V throttle sweep at sea level and 25 C. The FDM lift lookup takes\nbattery voltage and throttle and applies no density correction, so this script\nrebuilds the curve at the profile density (1.021 kg/m^3, Ankara hot day) over a\nbattery-voltage grid:",
   "kv_rpm_per_v": 150.0,
+  "diameter_m": 0.6604,
   "esc_efficiency_assumed": 0.97,
   "equivalent_resistance_ohm": 0.11088319355266425,
   "no_load_current_a": 2.4224957204671203,

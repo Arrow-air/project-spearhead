@@ -44,17 +44,24 @@ class TailIncrement:
     planes: tuple   # ((speed, ((alpha, dcx, dcz, dcm), ...)), ...), both increasing
     kinds: tuple = ()   # per plane, the PLANES kind of each point
 
+    def __post_init__(self):
+        object.__setattr__(self, "_speeds", tuple(plane[0] for plane in self.planes))
+
     def at(self, speed_m_s, alpha_deg):
-        """((dcx, dcz, dcm), covered)."""
-        speeds = [plane[0] for plane in self.planes]
+        """((dcx, dcz, dcm), covered). Runs in every integration stage, so it is written out."""
+        speeds = self._speeds
         covered = speeds[0] <= speed_m_s <= speeds[-1]
         speed = min(max(speed_m_s, speeds[0]), speeds[-1])
-        high = next(i for i, value in enumerate(speeds) if value >= speed)
-        low = high if speeds[high] == speed else high-1
-        (first, inside_low), (second, inside_high) = (_in_plane(self.planes[i][1], alpha_deg) for i in (low, high))
-        fraction = 0. if low == high else (speed-speeds[low])/(speeds[high]-speeds[low])
-        return (tuple(a+(b-a)*fraction for a, b in zip(first, second)), covered and inside_low and inside_high)
-
+        high = 0
+        while speeds[high] < speed:
+            high += 1
+        (a0, a1, a2), inside_high = _in_plane(self.planes[high][1], alpha_deg)
+        if speeds[high] == speed:
+            return (a0, a1, a2), covered and inside_high
+        low = high-1
+        (b0, b1, b2), inside_low = _in_plane(self.planes[low][1], alpha_deg)
+        fraction = (speed-speeds[low])/(speeds[high]-speeds[low])
+        return ((b0+(a0-b0)*fraction, b1+(a1-b1)*fraction, b2+(a2-b2)*fraction), covered and inside_low and inside_high)
 
     def coverage(self, speed_m_s, alpha_deg):
         """How the value ``at`` returns was obtained: (kind, reasons).
@@ -82,12 +89,16 @@ class TailIncrement:
 
 
 def _in_plane(points, alpha):
-    if alpha <= points[0][0]:
-        return points[0][1:], alpha == points[0][0]
-    for a, b in zip(points, points[1:]):
-        if alpha <= b[0]:
-            fraction = (alpha-a[0])/(b[0]-a[0])
-            return tuple(x+(y-x)*fraction for x, y in zip(a[1:], b[1:])), True
+    previous = points[0]
+    if alpha <= previous[0]:
+        return previous[1:], alpha == previous[0]
+    for point in points:
+        if alpha <= point[0]:
+            a0, x0, y0, z0 = previous
+            a1, x1, y1, z1 = point
+            fraction = (alpha-a0)/(a1-a0)
+            return (x0+(x1-x0)*fraction, y0+(y1-y0)*fraction, z0+(z1-z0)*fraction), True
+        previous = point
     return points[-1][1:], False
 
 

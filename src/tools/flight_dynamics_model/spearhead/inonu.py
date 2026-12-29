@@ -6,6 +6,7 @@ from dataclasses import replace
 import math
 
 from .aircraft import load_aircraft_config
+from .propulsion import lift_curve
 from .pusher import estimate_pusher
 from .tail_incidence import minus_two_degrees
 
@@ -14,15 +15,9 @@ def inonu_pt15(*, servo3_max_us, mass_kg, rho=1.140, pusher_voltage_v=44.4, tail
     """Produce AircraftParams for the shared FDM. Supply the endpoint from the recording.
 
     ``tail_delta`` applies the -2 deg tail (tail_incidence.py): CFD increments for 17-28 m/s and small
-    alpha, held outside. The October derivatives, control increments, inertia and CG remain estimates.
+    alpha, held outside. ``rho`` is one density for the whole recording. The October derivatives, control increments, inertia and CG remain estimates.
     """
     base = load_aircraft_config("pt15_190kv")
-    if rho not in (1.021, 1.140):
-        raise ValueError("No matching MAD lift curve at this density")
-    lift = base.lift_system
-    if rho == 1.140:
-        lift = replace(lift, performance_path=lift.performance_path.with_name(
-            "mad_v8013_150_fluxer26_rho1140.csv"))
     old = base.pusher_system
     low, high = old.esc["pwm_range_us"]
     if not low < servo3_max_us <= high:
@@ -32,12 +27,14 @@ def inonu_pt15(*, servo3_max_us, mass_kg, rho=1.140, pusher_voltage_v=44.4, tail
     # The recorded endpoint replaces the profile's simulation envelope; it is never applied on top of it.
     system = replace(old, output_limit=(servo3_max_us - low) / (high - low))
     ref = base.aerodb_reference
-    return replace(base, aircraft_id="pt15_inonu", aircraft_label="PT1.5 İnönü (research)",
+    params = replace(base, aircraft_id="pt15_inonu", aircraft_label="PT1.5 İnönü (research)",
                    aircraft_description="190KV estimate, APC proxy, assumed CG and inertia. "
                                         + ("Local -2 deg tail increment." if tail_delta else "October tail."),
-                   rho=rho, mass=mass_kg, lift_system=lift, pusher_system=system, pusher_voltage_v=pusher_voltage_v,
+                   atmosphere=None, rho=rho, mass=mass_kg, pusher_system=system, pusher_voltage_v=pusher_voltage_v,
                    tail_increment=minus_two_degrees(ref.S, ref.c) if tail_delta else None,
                    Tmax=estimate_pusher(system, pusher_voltage_v, 1, 0, rho)["thrust_n"])
+    lift_curve(params)   # refuses densities outside the lift model
+    return params
 
 
 # Motor numbers in FR/RR/RL/FL order. ESC instances 4..7 correspond to C5..8.

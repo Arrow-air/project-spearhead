@@ -17,7 +17,7 @@ from .flight import parameters_match
 from .ground_control import ModeCommands, QUADPLANE_MODES
 from .transition import transition_parameters, transition_command, analyse_transition, forward_trim_parameters
 from ..aircraft import PT15_PROFILES
-from ..propulsion import load_static_performance, lift_propulsion
+from ..propulsion import lift_curve, lift_propulsion
 
 from .hover_doublets import HOVER_DOUBLETS, hover_doublet_plan, hover_doublet_command, analyse_hover_doublet
 from .lifecycle import handle_stop_signals, mark_simulation_ended, stop_firmware
@@ -171,7 +171,7 @@ def run(args):
             "cg_policy": "retain configured prototype CG; no diagnostic trim relocation"})
         manifest["forward_trim"] = {"speed_m_s": 24, "state": forward_state.tolist(),
                                     "control": asdict(forward_control), "firmware_parameters": forward_params}
-    curve = load_static_performance(physics.params.lift_system.performance_path)
+    curve = lift_curve(physics.params, physics.params.density_at(-physics.state[2]))
     manifest["static_lift_to_weight"] = 4*curve.lookup(44.4, 1)["thrust_n"]/(physics.params.mass*physics.params.g)
     manifest["limitations"] += ["No ground/contact, battery sag on thrust, rotor transient or propwash model; air-start only",
                                  "Logged VTOL gains are a simulation starting point, not a PT1.5 hardware tune"]
@@ -333,7 +333,8 @@ def run(args):
                     if armed_at is not None and release_at is None and now-armed_at >= 4:
                         if not arm_ack or not home_confirmed or telemetry["HEARTBEAT"]["custom_mode"] != 17 or telemetry.get("EKF_STATUS_REPORT",{}).get("flags",0)&63 != 63:
                             continue
-                        force, moment, _ = lift_propulsion(mapping.control(session.last_frame.pwm), physics.params)
+                        force, moment, _ = lift_propulsion(mapping.control(session.last_frame.pwm), physics.params,
+                                                          physics.params.density_at(-physics.state[2]))
                         if abs(-force[2]/(physics.params.mass*physics.params.g)-1) > .05:
                             if now-armed_at > 15:
                                 raise RuntimeError("Quad motor outputs did not reach static hover support")

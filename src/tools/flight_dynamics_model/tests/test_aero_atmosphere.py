@@ -19,8 +19,9 @@ DENSITIES = (.77, 1.0008, 1.021, 1.0981, 1.14, 1.225, 1.39)
 
 
 def _params(**changes):
-    return replace(load_aircraft_config("pt15_190kv"), control_deflection_policy="linear",
-                   control_surface_limits_deg=(30., 30., 30.), **changes)
+    """The default aircraft at one fixed density (1.021 kg/m^3) unless a test selects the air."""
+    return replace(load_aircraft_config("pt15_190kv"), **{"atmosphere": None, "rho": 1.021, "control_deflection_policy": "linear",
+                                                          "control_surface_limits_deg": (30., 30., 30.), **changes})
 
 
 def _air(speed, alpha=2., beta=0.):

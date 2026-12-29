@@ -62,8 +62,9 @@ def verify_firmware(path):
             "identity": expected.decode(), "binary_sha256": sha256(path)}
 
 
-# The SITL home is the Ankara test field; every simulated aircraft flies at its
-# hot-day density. The AeroDB keeps its own reference density (CFD run condition).
+# Density of the profiles without an atmosphere (their lift curves are valid at this density only), at
+# every altitude, as their recordings were flown. The AeroDB keeps its own reference density (CFD run
+# condition).
 SITE_RHO = 1.021
 AERO_REFERENCE_RHO = 1.092
 
@@ -97,11 +98,13 @@ def load_setup(path=None):
         raise ValueError("CG must contain three finite values")
     # Optional pusher option of the profile; default is the profile's selected option.
     params = replace(load_aircraft_config(config["aircraft"], aerodynamics=DATASET, pusher=config.get("pusher")),
-                     cg_body_xyz=cg, rho=SITE_RHO)
+                     cg_body_xyz=cg)
+    if params.atmosphere is None:
+        params = replace(params, rho=SITE_RHO)
     if (not params.use_aero_database or params.deflection_database_path is None
-            or params.rho != SITE_RHO or params.aerodb_reference.rho != AERO_REFERENCE_RHO
+            or params.aerodb_reference.rho != AERO_REFERENCE_RHO
             or not np.array_equal(params.aerodb_reference.moment_center_body_xyz, [0, 0, 0])):
-        raise ValueError("Unexpected AeroDB, deflections, flight or reference density, or source moment center")
+        raise ValueError("Unexpected AeroDB, deflections, reference density, or source moment center")
     channels = dict(config["channels"])
     if set(channels) not in ({"aileron", "elevator", "rudder", "pusher"},
                              {"aileron", "elevator", "rudder", "pusher", "lift"}):
@@ -128,8 +131,11 @@ def load_setup(path=None):
             raise ValueError("Hover requires four lift channels, zero initial speed and positive altitude")
         state = np.zeros(12)
         state[2] = -config["altitude_m"]
-        control = (hover_trim_control(params) if hover_trim == "independent_rotors" else
-                   Control(0, 0, 0, 0, lift_throttle=hover_collective(params)))
+        # Trim for the air where the flight starts: at the initial height, or on the ground.
+        rho = params.density_at(0. if regime == "ground" else config["altitude_m"])
+        control = (hover_trim_control(params, rho) if hover_trim == "independent_rotors" else
+                   Control(0, 0, 0, 0, lift_throttle=hover_collective(params, rho)))
+        state[2] = 0. if regime == "ground" else state[2]
         if np.linalg.norm(dynamics(0, state, params, control)[3:]) > 1e-6:
             raise ValueError("Symmetric collective does not balance the configured hover CG")
         if regime == "ground":
@@ -251,6 +257,7 @@ class Session:
         from ..deflections import load_deflection_database_cached
         coverage = None
         params = self.physics.params
+        rho = params.density_at(-float(self.physics.state[2]))
         if params.deflection_database_path is not None and speed >= 1e-6:
             _, coverage = load_deflection_database_cached(params.deflection_database_path, params.aerodb_reference).increments_at(
                 alpha, beta, control, deflection_policy=params.control_deflection_policy,
@@ -271,7 +278,7 @@ class Session:
             self.last_record["commanded_control"] = asdict(commanded)
         if params.pusher_installed and params.pusher_system is not None:
             from ..propulsion import pusher_performance
-            pusher = pusher_performance(control, params, float(v_air[0]))
+            pusher = pusher_performance(control, params, float(v_air[0]), rho)
             self.last_record["pusher"] = {
                 "thrust_n": pusher["thrust_n"], "current_a": pusher["current_a"],
                 "sustainable_current_a": params.pusher_system.sustainable_current_a,

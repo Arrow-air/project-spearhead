@@ -10,7 +10,10 @@ aircraft:
   # Unchanged October/November component build-up (+/-20 %). Not rescaled to 24 kg: where the extra
   # mass sits is unknown.
   inertia: [[4.67, 0.0, -0.31], [0.0, 4.51, 0.0], [-0.31, 0.0, 8.78]]
-  rho: 1.021
+# Default air: the Ankara test field on a standard day. A flight setup replaces it (spearhead/atmosphere.py).
+atmosphere:
+  elevation_m: 1125
+  temperature_c: isa
 geometry:
   tail_chord: null
   tail_area: null
@@ -117,5 +120,5 @@ propulsion:
     # Order FR, RR, RL, FL = ArduPilot motors 1, 4, 2, 3.
     positions_body_m: [[0.675, 0.55, -0.043], [-0.750, 0.55, -0.043], [-0.750, -0.55, -0.043], [0.675, -0.55, -0.043]]
     reaction_torque_signs: [1, -1, 1, -1]
-    # MAD 48 V sheet rebuilt at 1.021 kg/m3 over 36-50.4 V (scripts/build_mad_lift_curve.py).
-    performance_path: ../data/propulsion/mad_v8013_150_fluxer26_rho1021.csv
+    # Fit of the MAD 48 V sheet, solved at the density of the air around the aircraft (spearhead/lift_motor.py).
+    performance_model_path: ../data/propulsion/mad_v8013_150_fluxer26_fit.json

@@ -78,9 +78,14 @@ class LiftSystem:
     propeller: dict[str, Any] = field(default_factory=dict)
     positions_body_m: tuple[tuple[float, float, float], ...] = ()
     reaction_torque_signs: tuple[int, ...] = ()
+    # One of: a bench curve valid at the profile's one density, or the motor and propeller fit that
+    # lift_motor.py solves at any density.
     performance_path: Path | None = None
+    performance_model_path: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.performance_path is not None and self.performance_model_path is not None:
+            raise ValueError("Configure a fixed-density lift curve or a lift performance model, not both")
         positions = np.asarray(self.positions_body_m, dtype=float)
         if positions.ndim != 2 or positions.shape[1] != 3 or not np.all(np.isfinite(positions)):
             raise ValueError("Lift rotor positions must have shape (N, 3) and be finite")
@@ -215,7 +220,7 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
     if not path.is_file():
         path = AIRCRAFT_CONFIGS / f"{name_or_path}.yaml"
     data = yaml.safe_load(path.read_text())
-    allowed = {"id", "label", "description", "aircraft", "geometry", "aerodynamics", "battery", "propulsion"}
+    allowed = {"id", "label", "description", "aircraft", "geometry", "aerodynamics", "battery", "propulsion", "atmosphere"}
     if not isinstance(data, dict) or set(data) - allowed:
         raise ValueError(f"Invalid aircraft profile: {path}")
     values = dict(data.get("aircraft", {}))
@@ -265,9 +270,9 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
     if supply_voltage is not None:
         values["pusher_voltage_v"] = float(supply_voltage)
     lift = dict(propulsion.get("lift", {}))
-    curve = lift.pop("performance_path", None)
-    if curve is not None:
-        lift["performance_path"] = (path.parent / curve).resolve()
+    for key in ("performance_path", "performance_model_path"):
+        if lift.get(key) is not None:
+            lift[key] = (path.parent / lift[key]).resolve()
     for key in ("positions_body_m", "reaction_torque_signs"):
         if key in lift:
             lift[key] = tuple(tuple(row) if isinstance(row, list) else row for row in lift[key])
@@ -284,6 +289,12 @@ def load_aircraft_config(name_or_path: str | Path = "reference_design", *, aerod
         Tmax=float(pusher_block.get("max_thrust_n", 120.0)),
         lift_system=LiftSystem(**lift) if lift else None,
     )
+    if "atmosphere" in data:
+        if "rho" in values:
+            raise ValueError("A profile sets a fixed density or an atmosphere, not both")
+        from .atmosphere import Atmosphere
+        air = Atmosphere.from_config(data["atmosphere"])
+        values.update(atmosphere=air, rho=air.density(0.), rho_from_profile=True)
     if "path" in aero:
         values["aero_database_path"] = (path.parent / aero["path"]).resolve()
         if not values["aero_database_path"].is_file():
@@ -341,6 +352,7 @@ def aircraft_summary(params) -> dict[str, Any]:
         "aero_database_path": str(params.aero_database_path),
         "aero_dataset_id": params.aero_dataset_id,
         "rho_kg_m3": params.rho,
+        **({"atmosphere": params.atmosphere.record()} if params.atmosphere is not None else {}),
         "aero_reference_rho_kg_m3": params.aerodb_reference.rho,
         "moment_center_body_xyz_m": params.aerodb_reference.moment_center_body_xyz.tolist(),
         "deflection_database_path": None if params.deflection_database_path is None else str(params.deflection_database_path),
@@ -377,4 +389,8 @@ def aircraft_summary(params) -> dict[str, Any]:
         "lift_esc": None if lift is None else lift.esc,
         "lift_propeller": None if lift is None else lift.propeller,
         "lift_performance_path": None if lift is None or lift.performance_path is None else str(lift.performance_path),
+        **({"lift_performance_model": {"path": str(lift.performance_model_path),
+                                       "sha256": hashlib.sha256(lift.performance_model_path.read_bytes()).hexdigest(),
+                                       "model": "static motor and propeller equilibrium at the flight density (lift_motor.py)"}}
+           if lift is not None and lift.performance_model_path is not None else {}),
     }

@@ -50,11 +50,12 @@ def test_density_consistent(tmp_path):
     from scripts.build_mad_lift_curve import load_sheet, fit, write_curve
     data, sheet = load_sheet()
     path = tmp_path / "lift.csv"
-    write_curve(path, fit(data, sheet), sheet, 1.14)
-    assert path.read_bytes() == field().lift_system.performance_path.read_bytes()
-    assert hover_collective(field()) < hover_collective(field(rho=1.021))
-    with pytest.raises(ValueError):
-        field(rho=1.2)
+    write_curve(path, fit(data, sheet), 1.14, .3)
+    assert path.read_bytes() == (ROOT / "data/propulsion/mad_v8013_150_fluxer26_rho1140.csv").read_bytes()
+    collectives = [hover_collective(field(rho=rho)) for rho in (1.021, 1.08, 1.14, 1.2)]
+    assert collectives == sorted(collectives, reverse=True)
+    with pytest.raises(ValueError, match="outside the lift model range"):
+        field(rho=.4)
 
 
 def test_tail_increment_origin_and_cg():
@@ -88,14 +89,14 @@ def test_log45_has_insufficient_predicted_thrust_at_22(mass):
 
 def test_replay_preserves_order_supply_and_moment():
     from spearhead.inonu import replay_frame
-    from spearhead.propulsion import LiftLoads, load_static_performance
+    from spearhead.propulsion import LiftLoads, lift_curve
     base = field(servo3_max_us=1940)
     p, c = replay_frame(base, 1495, [1600, 1700, 1800, 1900], [40, 41, 42, 43])
     assert c.lift_motor_throttles == (.6, .9, .7, .8)
     assert c.throttle == .5 and p.lift_voltages_v == (40, 43, 41, 42)
     assert pusher_performance(c, p) == pusher_performance(c, base)
     loads = LiftLoads.evaluate(c, p)
-    curve = load_static_performance(p.lift_system.performance_path)
+    curve = lift_curve(p)
     expected = [curve.lookup(v, u) for v, u in zip((40, 43, 41, 42), (.6, .9, .7, .8))]
     assert list(loads.samples) == expected
     force = np.array([[0, 0, -s["thrust_n"]] for s in expected])

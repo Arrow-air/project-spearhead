@@ -15,7 +15,7 @@ import numpy as np
 
 from .aircraft import load_aircraft_config
 from .force_moment import compute_force_moment_breakdown
-from .propulsion import hover_trim_control, load_static_performance
+from .propulsion import has_lift_curve, hover_trim_control, lift_curve
 
 TRIM_SPEEDS_M_S = (20., 22., 24.)
 MEASURED_ELEVATOR_DEG = 15.
@@ -43,7 +43,7 @@ def static_margin(params, state, control, step_rad=1e-3):
 
 def hover_headroom(params):
     control = hover_trim_control(params)
-    curve = load_static_performance(params.lift_system.performance_path)
+    curve = lift_curve(params)
     voltage = params.battery.voltage_v
     maximum = curve.lookup(voltage, SPIN_MAX)["thrust_n"]
     loaded = max(curve.lookup(voltage, command)["thrust_n"] for command in control.lift_motor_throttles)
@@ -75,7 +75,7 @@ def cg_card(aircraft_id, cg_x_m, cg_z_m, travel_deg=30., pusher=None):
         if speed == 22.:
             margin = static_margin(params, state, control)
     try:
-        headroom = hover_headroom(params) if params.lift_system is not None else None
+        headroom = hover_headroom(params) if has_lift_curve(params.lift_system) else None
     except ValueError:
         headroom = None
     system = params.pusher_system

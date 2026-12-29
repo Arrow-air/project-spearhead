@@ -48,11 +48,11 @@ class BatteryModel:
     def open_circuit_voltage(self):
         return self.cells*float(np.interp(self.state_of_charge, SOC_POINTS, CELL_OCV_V))
 
-    def pack_current(self, control, params, lift_loads=None):
+    def pack_current(self, control, params, lift_loads=None, rho=None):
         """Avionics plus lift motor current; ``lift_loads`` reuses the frame's lift loads."""
         if lift_loads is None:
             from ..propulsion import lift_propulsion
-            _, _, samples = lift_propulsion(control, params)
+            _, _, samples = lift_propulsion(control, params, rho)
         else:
             lift_loads.check(control, params)
             samples = lift_loads.samples
